@@ -12,7 +12,8 @@ from .store import Store
 from .usage import usage_report
 
 MAX_BYTES = 4_000_000_000
-ROOTS = {"state.json", "receipts", "product.git", "initialization.json", "initialization-ready.json"}
+MAX_MANIFEST_BYTES = 8_000_000
+ROOTS = {"state.json", "archive", "receipts", "product.git", "initialization.json", "initialization-ready.json"}
 
 
 def backup(root, output):
@@ -42,7 +43,11 @@ def backup(root, output):
                         for chunk in iter(lambda: source.read(1_048_576), b""):
                             hasher.update(chunk); size += len(chunk); target.write(chunk)
                     manifest["files"][name] = {"sha256": hasher.hexdigest(), "bytes": size}
-                archive.writestr("backup-manifest.json", canonical(manifest))
+                content = canonical(manifest)
+                if (len(content) > MAX_MANIFEST_BYTES or
+                        sum(row["bytes"] for row in manifest["files"].values()) + len(content) > MAX_BYTES):
+                    raise Closed("Backup including manifest exceeds byte limit")
+                archive.writestr("backup-manifest.json", content)
             with open(temporary, "rb") as stream: os.fsync(stream.fileno())
             os.link(temporary, output)  # No overwrite if another exporter won.
             directory = os.open(output.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -64,7 +69,7 @@ def restore(archive_path, root):
             rows = archive.infolist(); names = [row.filename for row in rows]
             if len(names) > 50_001 or len(names) != len(set(names)) or sum(row.file_size for row in rows) > MAX_BYTES:
                 raise Closed("Duplicate paths or oversized backup")
-            if archive.getinfo("backup-manifest.json").file_size > 8_000_000:
+            if archive.getinfo("backup-manifest.json").file_size > MAX_MANIFEST_BYTES:
                 raise Closed("Backup manifest exceeds limit")
             manifest = loads(archive.read("backup-manifest.json"))
             if manifest.get("schema") != 1 or set(names) != set(manifest["files"]) | {"backup-manifest.json"}:

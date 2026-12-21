@@ -7,7 +7,7 @@ from .recovery import reset_technical_recovery, task_recovery
 from .io import Closed
 from .discovery import can_replan_discovery, discovery_document
 from .diagnostics import current_diagnostic
-from .authorization import approval_binding, work_binding, work_critical_paths
+from .authorization import approval_binding, approval_findings, risk_exceeded, work_binding, work_critical_paths
 from .reverification import recovery_binding
 
 
@@ -35,7 +35,9 @@ def owner_actions(state, diagnostic=None):
     allowed.append("cancel")
     if (state.get("technical_recovery") or {}).get("exhausted"):
         return allowed
-    if (task and state.get("owner_replans", {}).get(task["id"], 0) < 2) or can_replan_discovery(state):
+    if (task and not task.get("merge_sha") and not risk_exceeded(state)
+            and state.get("owner_replans", {}).get(task["id"], 0) < 2
+            or can_replan_discovery(state)):
         allowed.append("replan")
     if recovery_binding(state):
         allowed.append("reverify")
@@ -60,6 +62,7 @@ def decision_document(state):
         "spec_hash": task.get("spec_hash"), "policy_hash": state["policy_hash"],
         "runtime_hash": state["runtime_hash"], "binding": binding, "approval_purpose": purpose,
         "approval_action": "approve-work" if work else "approve",
+        "approval_findings": approval_findings(state),
         "work_plan": {"steps": task.get("plan", []), "scenarios": task.get("test_design", []),
                       "working_files": task.get("working_set", []),
                       "critical_paths": work_critical_paths(state) if task else []},

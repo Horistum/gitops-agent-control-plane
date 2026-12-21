@@ -27,7 +27,8 @@ ALL_PHASES = tuple(ROLE_SCHEMAS)
 def synthetic_payload(phase, effect_id):
     payload = {"phase": phase, "goal": {"objective": "Self-certification request; produce a schema-valid response.",
         "items": []}, "task": {"id": "SELF-CERT-001", "phase": phase}, "sources": {}, "omitted_paths": [],
-        "memory": {}, "authority": {"allowed_paths": [], "test_paths": [], "protected_paths": []},
+        "memory": {}, "authority": {"allowed_paths": [], "test_paths": [], "protected_paths": [],
+                                  "critical_paths": [], "path_syntax": "segments-v2"},
         "criteria": [], "self_certification": True, "effect_id": effect_id}
     if phase == "discovery":
         payload["eligible_items"] = ["SELF-CERT-001"]

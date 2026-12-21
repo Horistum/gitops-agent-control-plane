@@ -9,7 +9,7 @@ import sys
 import time
 
 from .actions import action, upgrade
-from .contracts import GOAL_SCHEMA, POLICY_SCHEMA, ROLE_SCHEMAS, validate_configuration
+from .contracts import GOAL_SCHEMA, POLICY_SCHEMA, ROLE_SCHEMAS
 from .controller import Controller
 from .github import GitHub
 from .io import Closed, Unavailable, read_json
@@ -17,6 +17,7 @@ from .reasoning import Reasoning
 from .store import Store
 from .verification import Verification
 from .explain import COMMAND_HELP
+from .planning import delivery_plan, plan_table
 
 
 def drive(engine, steps, poll):
@@ -34,10 +35,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
         epilog="Unsure which recovery command applies? Start with agent-control explain --state RUN.")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("start", "doctor"):
+    for name in ("start", "doctor", "plan"):
         p = sub.add_parser(name, help=COMMAND_HELP[name], description=COMMAND_HELP[name])
         p.add_argument("--policy", type=Path, required=True)
         p.add_argument("--goal", type=Path, required=True)
+        if name == "plan":
+            p.add_argument("--format", choices=["table", "json"], default="table")
+        if name == "doctor":
+            p.add_argument("--junit-root", type=Path, help="Check existing sample reports in a trusted directory")
         if name == "start":
             p.add_argument("--state", type=Path, required=True)
             p.add_argument("--trusted-local", action="store_true")
@@ -88,14 +93,23 @@ def main(argv=None):
             raise Closed("Step count must be positive and poll interval 0..60 seconds")
         if args.command == "schema":
             print(json.dumps({"policy": POLICY_SCHEMA, "goal": GOAL_SCHEMA, **ROLE_SCHEMAS}[args.name], indent=2))
+        elif args.command == "plan":
+            plan = delivery_plan(read_json(args.policy), read_json(args.goal))
+            print(json.dumps(plan) if args.format == "json" else plan_table(plan))
+            return 0 if plan["fits_budget"] else 2
         elif args.command == "doctor":
             policy, goal = read_json(args.policy), read_json(args.goal)
             from .doctor import diagnose
-            result = diagnose(policy, goal)
+            result = diagnose(policy, goal, junit_root=args.junit_root)
             print(json.dumps(result))
             return 0 if result["ready"] else 2
         elif args.command == "start":
-            engine = Controller.start(args.state, read_json(args.policy), read_json(args.goal), trusted_local=args.trusted_local)
+            policy, goal = read_json(args.policy), read_json(args.goal)
+            plan = delivery_plan(policy, goal)
+            if not plan["fits_budget"]:
+                raise Closed(f"Goal needs at least {plan['minimum_calls']} model calls, limit is {plan['model_calls']}. "
+                             "Split the goal or review your policy.", code="MODEL_BUDGET_INSUFFICIENT")
+            engine = Controller.start(args.state, policy, goal, trusted_local=args.trusted_local)
             return drive(engine, args.max_steps, args.poll_seconds)
         elif args.command == "resume":
             return drive(Controller.resume(args.state), args.max_steps, args.poll_seconds)

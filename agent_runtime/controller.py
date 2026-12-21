@@ -9,16 +9,17 @@ from control_plane_core import (CoreError, context_checkpoint, context_files, co
     evaluate_goal_conditions, fingerprint, goal_projection, recovery_actions,
     risk_rank)
 from control_plane_core.schema import SchemaValidationError
-from .context import requested_context, role_view
+from .context import context_revision, requested_context, resolve_context, role_view
 from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize_role_output
 from .discovery import initial_discovery
+from .authorization import risk_exceeded
 from .git import GitRepository
 from .github import GitHub
 from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_json
 from .reasoning import Reasoning
 from .store import Store, runtime_fingerprint, validate_authority
 from .diagnostics import record, safe_text
-from .verification import Verification
+from .verification import ObservationRejected, Verification
 
 
 class Controller:
@@ -150,10 +151,12 @@ class Controller:
 
     def model(self, phase, task, extra=None):
         limits = self.policy["limits"]
+        if "context_retrieval" in task:
+            resolve_context(self, task, phase)
+            return None
         if task.get("context_rounds", 0) >= limits["context_rounds"]:
             raise Closed("Context/protocol round budget exhausted", code="CONTEXT_LIMIT")
-        revision = fingerprint({key: task.get(key) for key in ("head", "base", "spec_hash", "goal_hash")} |
-                               {"authority": self.state["policy_hash"]})
+        revision = context_revision(task, self.state["policy_hash"])
         memory = task.setdefault("memory", {})
         previous = context_view(memory, phase, revision)
         required = task.get("context", [])
@@ -170,7 +173,9 @@ class Controller:
         sources = self.repo.context(task["head"], paths, limits["context_bytes"])
         payload = {"phase": phase, "goal": self.goal, "task": role_view(task, phase),
                    "sources": sources, "omitted_paths": omitted, "memory": previous,
-                   "authority": {key: self.policy[key] for key in ("allowed_paths", "test_paths", "protected_paths")},
+                   "authority": {"path_syntax": self.policy.get("path_syntax", "legacy-v1"),
+                                 **{key: self.policy[key] for key in
+                                    ("allowed_paths", "test_paths", "protected_paths", "critical_paths")}},
                    "criteria": criteria(self.item()) if self.task else [], **(extra or {})}
         if self.policy["reasoning"].get("worker") is not None:
             from .worker import binding
@@ -189,7 +194,7 @@ class Controller:
         task["turn"] = task.get("turn", 0) + 1
         if result.get("protocol_error"):
             task["context_rounds"] = task.get("context_rounds", 0) + 1
-            task.setdefault("feedback", []).append({"kind": "protocol", "detail": result["protocol_error"]})
+            task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
             self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="model", phase=phase)
@@ -207,13 +212,11 @@ class Controller:
         if output["verdict"] == "need_context":
             if memory[phase]["repeats"] >= 2:
                 raise Closed("Context request makes no progress", code="CONTEXT_LIMIT")
-            try:
-                requested_context(self, task, output)
-            except Closed as exc:
-                task.setdefault("feedback", []).append({"kind": "context_protocol", "detail": str(exc)})
-            task["context_rounds"] = task.get("context_rounds", 0) + 1
+            requested_context(self, task, phase, output)
             return None
         task["requested_files"], task["context_rounds"] = [], 0
+        task.pop("external_facts", None)
+        task.pop("search_results", None)
         task.setdefault("role_results", {})[phase] = {"summary": output["summary"], "head": task["head"],
                                                      "verdict": output["verdict"], "base": task["base"],
                 "spec_hash": task.get("spec_hash"), "acceptance_evidence": output["acceptance_evidence"],
@@ -226,6 +229,8 @@ class Controller:
         projection = goal_projection([row["id"] for row in self.goal["items"]], self.state["completed"], self.goal["items"])
         self.state["projection"] = projection
         if projection["satisfied"]:
+            from .retained import require_goal_revision
+            require_goal_revision(self)
             result = evaluate_goal_conditions(self.goal["machine_conditions"], self.state)
             self.state["goal_evidence"] = result
             if not result["passed"]:
@@ -234,6 +239,9 @@ class Controller:
             return
         if not projection["eligible_items"]:
             raise Closed("No dependency-ready authorized item")
+        if risk_exceeded(self.state):
+            raise Closed("Carried risk exceeds hard goal ceiling. Cancel and review scope before a new run.",
+                         code="RISK_CEILING")
         if self.state["discovery"] is None:
             head = self.repo.remote_base() if self.github else self.repo.resolve(self.policy["base_branch"])
             if self.github:
@@ -309,6 +317,11 @@ class Controller:
                     else:
                         self.state.update(status="WAITING_EXTERNAL", reason=safe_text(exc))
                         self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="tick", phase=phase)
+            except ObservationRejected as exc:
+                from control_plane_core.reverification import PHASES
+                self.state.pop("technical_recovery", None)
+                self.hold(str(exc), exc=exc, phase=phase,
+                          verification_receipt=exc.details if phase in PHASES and not self.state["pending"] else None)
             except (Closed, CoreError, SchemaValidationError, ValueError) as exc:
                 self.hold(str(exc), kind="BLOCKED_POLICY", exc=exc, phase=phase)
             except Exception as exc:

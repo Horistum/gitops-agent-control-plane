@@ -44,6 +44,12 @@ def decision_table(value):
             ("Pending effect", value["pending_effect"]),
             ("Owner actions", ", ".join(value["actions"]) or "none")]
     lines = [table(rows)]
+    if value.get("approval_findings"):
+        lines.append("\nThis item requires owner approval of the exact candidate after severe findings.")
+        for record in value["approval_findings"]:
+            lines.append("  " + _text(
+                f"Attempt {record['attempt']} / {record['phase']} / {', '.join(record['severities'])} "
+                f"({', '.join(record['kinds'])}) on {record['head']}"))
     if value.get("approval_purpose") == "work-plan":
         lines.append("\nWork plan: " + _text(value["work_plan"]))
     for role, review in value["reviews"].items():

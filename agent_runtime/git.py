@@ -7,12 +7,13 @@ from pathlib import Path
 import re
 import tempfile
 
-from control_plane_core import path_allowed, require_merge_identity
+from control_plane_core import require_merge_identity
 from .io import Closed, digest, run
+from .paths import LEGACY, may_write, valid_path
 
 
 def safe_path(path):
-    if not path_allowed(path, ["*"]):
+    if not valid_path(path):
         raise Closed("Unsafe repository path")
     return path
 
@@ -164,7 +165,8 @@ class GitRepository:
                 target.chmod(0o755 if mode == "100755" else 0o644)
             yield root
 
-    def validate_edits(self, parent, edits, *, allowed, protected, working_set=None, additions_only=False, maximum=1_000_000):
+    def validate_edits(self, parent, edits, *, allowed, protected, path_syntax=LEGACY,
+                       working_set=None, additions_only=False, maximum=1_000_000):
         """Pure, side-effect-free rejection. Callers dispatch a durable pending
         effect only for the actual write below; a proposal that fails this
         check must never mark one, or a deterministic rejection (the same
@@ -186,7 +188,7 @@ class GitRepository:
             raise Closed("Edit byte limit exceeded")
         for row in edits:
             path = row["path"]
-            if not path_allowed(path, allowed, protected, [".github/*", ".agent-control/*", "AGENTS.md"]):
+            if not may_write(path, allowed=allowed, protected=protected, path_syntax=path_syntax):
                 raise Closed("Edit exceeds path authority: " + path)
             if working_set is not None and path not in working_set:
                 raise Closed("Edit exceeds architect working set: " + path)
@@ -198,10 +200,11 @@ class GitRepository:
             if (row["delete"] and old is None) or (not row["delete"] and old == row["content"].encode()):
                 raise Closed("No-op edit")
 
-    def commit(self, parent, edits, effect, *, allowed, protected, working_set=None, additions_only=False, maximum=1_000_000):
+    def commit(self, parent, edits, effect, *, allowed, protected, path_syntax=LEGACY,
+               working_set=None, additions_only=False, maximum=1_000_000):
         # Re-validate here too: a caller that skips the pre-check has no privileged bypass.
         self.validate_edits(parent, edits, allowed=allowed, protected=protected, working_set=working_set,
-                            additions_only=additions_only, maximum=maximum)
+                            additions_only=additions_only, maximum=maximum, path_syntax=path_syntax)
         tree = self.tree(parent)
         with tempfile.TemporaryDirectory(prefix="agent-index-") as temporary:
             env = {"GIT_INDEX_FILE": str(Path(temporary) / "index")}

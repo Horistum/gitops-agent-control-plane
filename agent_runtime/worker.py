@@ -7,12 +7,13 @@ from agent_worker import AppServerWorker, SourceBroker, WorkerError
 from agent_worker.protocol import source_identity
 from control_plane_core import fingerprint
 from .io import Closed, canonical
+from .paths import edit_scope
 
 
 def authority_identity():
     return source_identity(Path(__file__).parent.parent, (
         "agent_runtime/worker.py", "agent_runtime/git.py", "agent_runtime/io.py", "agent_runtime/contracts.py",
-        "control_plane_core/decisions.py"))
+        "agent_runtime/paths.py", "control_plane_core/decisions.py"))
 
 
 def smoke_configuration(policy):
@@ -60,8 +61,7 @@ class ReferenceWorker:
             frozen = {row["path"] for row in (task.get("frozen_tests") or {}).get("edits", [])}
             if any(row["path"] in frozen for row in edits): raise WorkerError("Worker cannot modify frozen independent tests")
             engine.repo.validate_edits(task["head"], native_edits(edits),
-                allowed=engine.policy["test_paths"] if tester else engine.policy["allowed_paths"],
-                protected=engine.policy["protected_paths"] + ([] if tester else engine.policy["test_paths"]),
+                **edit_scope(engine.policy, tester=tester),
                 working_set=None if tester else task.get("working_set", []), additions_only=tester,
                 maximum=engine.policy["limits"]["edit_bytes"])
         broker = SourceBroker(read, search, authorize, writable=phase in {"developer", "tester"},

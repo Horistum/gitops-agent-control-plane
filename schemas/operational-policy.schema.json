@@ -505,6 +505,13 @@
     },
     "adaptive_agent_graph": {
       "type": "boolean"
+    },
+    "path_syntax": {
+      "type": "string",
+      "enum": [
+        "legacy-v1",
+        "segments-v2"
+      ]
     }
   },
   "required": [

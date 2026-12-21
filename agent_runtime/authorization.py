@@ -1,5 +1,6 @@
 """Purpose-bound owner authority normalized for the portable core."""
-from control_plane_core import candidate_authorization, path_allowed, work_authorization
+from control_plane_core import candidate_authorization, risk_rank, work_authorization
+from .paths import is_critical
 
 
 def _policy(state):
@@ -10,7 +11,7 @@ def _policy(state):
 def work_critical_paths(state):
     task = state["task"]
     working = task.get("working_set", [])
-    planned = [path for path in working if path_allowed(path, state["policy"]["critical_paths"])]
+    planned = [path for path in working if is_critical(path, state["policy"])]
     return sorted(set(planned) | set(task.get("candidate_critical_paths", [])))
 
 
@@ -21,8 +22,28 @@ def work_binding(state):
         critical_paths=work_critical_paths(state))
 
 
+def risk_exceeded(state):
+    """Replanning cannot lower a risk that survives retirement of the attempt."""
+    task = state.get("task")
+    if task:
+        return "risk" in task and risk_rank(task["risk"]) > risk_rank(state["goal"]["risk_ceiling"])
+    return any(risk_rank(risk) > risk_rank(state["goal"]["risk_ceiling"])
+               for item, risk in state.get("carried_risks", {}).items()
+               if item not in state["completed"])
+
+
+def approval_findings(state):
+    """Keep severe finding history scoped to the item, outside role inputs."""
+    item = (state.get("task") or {}).get("id")
+    return state.get("approval_findings", {}).get(item, [])
+
+
 def approval_binding(state):
-    return candidate_authorization(state["task"], policy=_policy(state), goal=state["goal"],
+    policy = _policy(state)
+    findings = approval_findings(state)
+    if findings:
+        policy["approval_findings"] = findings
+    return candidate_authorization(state["task"], policy=policy, goal=state["goal"],
         critical_paths=state["task"].get("candidate_critical_paths", []))
 
 

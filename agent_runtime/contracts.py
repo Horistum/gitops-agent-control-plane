@@ -8,6 +8,7 @@ from control_plane_core import (acceptance_contract, goal_projection, risk_rank,
 from control_plane_core.schema import validate_instance
 from . import PROFILE
 from .io import Closed
+from .paths import LEGACY, SEGMENTS, validate_patterns
 
 
 def obj(properties):
@@ -95,6 +96,7 @@ POLICY_SCHEMA = obj({
                          "token_env": text(128), "required_checks": array(obj({"name": text(200, 1), "app_id": integer(1, 2**31)}), 32)}),
 })
 POLICY_SCHEMA["properties"]["adaptive_agent_graph"] = {"type": "boolean"}
+POLICY_SCHEMA["properties"]["path_syntax"] = enum(LEGACY, SEGMENTS)
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
     "reference": text(1000, 1), "timeout": integer(1, 60)},
@@ -124,6 +126,7 @@ GOAL_SCHEMA = obj({"schema": {"type": "integer", "const": 1}, "id": text(128, 1)
 def validate_configuration(policy, goal):
     validate_instance(policy, POLICY_SCHEMA)
     validate_instance(goal, GOAL_SCHEMA)
+    validate_patterns(policy)
     from .credentials import validate_provider_credentials, validate_reference
     validate_provider_credentials(policy["reasoning"])
     if "worker" in policy["reasoning"]:

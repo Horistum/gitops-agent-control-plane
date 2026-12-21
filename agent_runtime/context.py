@@ -1,36 +1,149 @@
 """Bounded retrieval and independent role views, never execution authority."""
 import copy
 import re
-from .io import Closed
+
+from control_plane_core import fingerprint
+from .contracts import normalize_role_output
+from .io import Closed, canonical
 
 
-def requested_context(engine, task, output):
-    files = output.get("requested_files", [])
-    searches = output.get("requested_searches", [])
-    facts = output.get("requested_facts", [])
+def context_revision(task, policy_hash):
+    return fingerprint({key: task.get(key) for key in ("head", "base", "spec_hash", "goal_hash")} |
+                       {"authority": policy_hash})
+
+
+def requested_context(engine, task, phase, output):
+    """Charge one context round. Only the read-only retrieval can be retried."""
+    task["context_rounds"] = task.get("context_rounds", 0) + 1
+    files, searches, facts = (output[key] for key in ("requested_files", "requested_searches", "requested_facts"))
+    reason = None
     if not (files or searches or facts):
-        raise Closed("need_context requires files, literal searches or supported facts")
-    found = engine.repo.search(task["head"], searches)
-    observations = {}
-    for fact in facts:
-        if not engine.github or not re.fullmatch(r"pr:[1-9][0-9]{0,8}", fact):
-            raise Closed("Supported facts are pr:N in the configured GitHub repository")
+        reason = "need_context requires files, literal searches or supported facts"
+    elif any(not engine.github or not re.fullmatch(r"pr:[1-9][0-9]{0,8}", fact) for fact in facts):
+        reason = "Supported facts are pr:N in the configured GitHub repository"
+    elif any("\n" in term or "\0" in term for term in searches):
+        reason = "Search terms must be bounded literal single-line strings"
+    if reason:
+        task.setdefault("feedback", []).append({"phase": phase, "kind": "context_protocol", "detail": reason})
+        return
+    task["context_retrieval"] = {"effect_id": engine.store.last_effect_id, "facts": {}}
+    resolve_context(engine, task, phase)
+
+
+def resolve_context(engine, task, phase):
+    """Recover the request from its model receipt, including after a restart."""
+    cursor = task["context_retrieval"]
+    identity = cursor["effect_id"]
+    receipt = engine.store.read_receipt(identity)
+    request = receipt["request"]
+    state = engine.state
+    expected = {"kind": "model", "policy_hash": state["policy_hash"], "runtime_hash": state["runtime_hash"],
+                "epoch": state["effect_epoch"], "item": task.get("id"), "attempt": task.get("attempt")}
+    payload = request["payload"]
+    original = payload["task"]
+    output = normalize_role_output(receipt["output"]["result"])
+    if (state["pending"] or receipt["output_hash"] != state["receipts"].get(identity, {}).get("output_hash")
+            or any(request.get(key) != value for key, value in expected.items())
+            or payload["phase"] != phase or output["verdict"] != "need_context"
+            or original.get("turn", 0) + 1 != task["turn"]
+            or original.get("context_rounds", 0) + 1 != task["context_rounds"]
+            or context_revision(original, state["policy_hash"]) != context_revision(task, state["policy_hash"])):
+        raise Closed("Context retrieval no longer matches the original model turn")
+
+    # A transport failure leaves this cursor in the durable tick checkpoint.
+    # An authorization failure is a real stop, never feedback for a paid retry.
+    if "search_results" not in cursor:
+        cursor["search_results"] = engine.repo.search(task["head"], output["requested_searches"])
+    observations = cursor["facts"]
+    for fact in output["requested_facts"]:
+        if fact in observations:
+            continue
+        if not engine.github:
+            raise Closed("GitHub context provider unavailable")
         pull = engine.github.pull(int(fact.split(":")[1]))
         observations[fact] = {key: pull.get(key) for key in ("number", "state", "merged_at", "merge_commit_sha")}
         observations[fact].update(head=pull.get("head", {}).get("sha"), base=pull.get("base", {}).get("sha"),
                                   repository=engine.policy["publication"]["repository"])
-    task["search_results"] = found
-    task["external_facts"] = observations
-    task["requested_files"] = list(dict.fromkeys(files + [row["matches"][0]["excerpt"] for row in found.values() if row["matches"]]))
+    found = cursor["search_results"]
+    excerpts = [found[term]["matches"][0]["excerpt"] for term in output["requested_searches"] if found[term]["matches"]]
+    task.update(search_results=found, external_facts=observations,
+                requested_files=list(dict.fromkeys(output["requested_files"] + excerpts)))
+    task.pop("context_retrieval")
+
+
+def _sample(rows, budget=4000):
+    """Keep whole records in deterministic order and make omissions explicit."""
+    result = []
+    for row in rows:
+        budget -= len(canonical(row)) + 1
+        if budget < 0:
+            break
+        result.append(row)
+    return {"sample": result, "total": len(rows), "omitted": len(rows) - len(result)}
+
+
+def _observation(receipt):
+    junit = receipt.get("junit", {})
+    summary = {k: receipt.get(k) for k in ("head", "base", "spec_hash", "passed")}
+    summary["observation_hash"] = fingerprint(receipt)
+    summary["junit"] = {"executed": len(junit.get("executed_identities", []))}
+    for key in ("failed_identities", "error_identities", "skipped_identities"):
+        summary["junit"][key] = _sample(junit.get(key, []), 1200)
+    details = junit.get("details", {})
+    summary["junit"]["details"] = _sample(
+        [{"id": name, "detail": details[name][-500:]} for name in sorted(details)], 2400)
+    commands = receipt.get("commands", [])
+    summary["exit_codes"] = [c["exit_code"] for c in commands]
+    summary["command_failures"] = _sample([
+        {"index": i, "stdout": c.get("diagnostic", "")[-300:], "stderr": c.get("stderr_diagnostic", "")[-300:]}
+        for i, c in enumerate(commands) if c["exit_code"]], 2400)
+    cli = receipt.get("cli", {})
+    summary["cli_failures"] = _sample(sorted(k for k, v in cli.items() if not v["passed"]), 1000)
+    return summary
+
+
+def _feedback(row):
+    out = {k: row[k] for k in ("phase", "kind", "head", "selected_item", "verdict") if k in row}
+    for key in ("summary", "detail", "reason"):
+        if row.get(key):
+            out[key] = row[key][:1200]
+    if "observation" in row:
+        out["observation"] = _observation(row["observation"])
+    if "findings" in row:
+        out["findings"] = _sample([{**v, "description": v["description"][:800]} for v in row["findings"]])
+    if "checks" in row:
+        out["checks"] = _sample(row["checks"].get("repair_checks", []))
+    if "obligations" in row:
+        out["obligations"] = _sample([r for r in row["obligations"]["rows"] if r["status"] == "failed"])
+    return out
 
 
 def role_view(task, phase):
-    value = copy.deepcopy({key: item for key, item in task.items()
-                           if key not in {"memory", "proposal", "frozen_tests", "role_results",
-                                          "verification_recovery", "verification_recovery_history"}})
+    """Project only role data. Full records remain authoritative in private state."""
+    fields = ("id", "goal_id", "goal_hash", "phase", "base", "head", "spec_hash", "risk", "context",
+              "attempt", "repairs", "turn", "context_rounds", "working_set", "critical", "completed_phases",
+              "requested_files", "search_results", "external_facts", "production_head", "candidate_critical_paths",
+              "resume_phase", "hold_kind", "approvable", "retryable", "last_result")
+    if phase != "challenge_review":
+        fields += ("plan", "test_design")
+    value = {key: task[key] for key in fields if key in task}
+    for key in ("baseline", "independent_baseline", "candidate_evidence", "integration_evidence"):
+        if task.get(key):
+            value[key] = _observation(task[key])
+    for key in ("acceptance", "obligations"):
+        if task.get(key):
+            evidence = task[key]
+            value[key] = {k: v for k, v in evidence.items() if k != "rows"}
+            value[key].update(evidence_hash=fingerprint(evidence), rows=_sample(evidence["rows"], 8000))
+    if task.get("proposed_tests"):
+        tests = task["proposed_tests"]
+        value["proposed_tests"] = {"proposal_hash": fingerprint(tests),
+                                   "paths": _sample([e["path"] for e in tests["edits"]]),
+                                   "bindings": _sample(tests["bindings"])}
+    feedback = task.get("feedback", [])
     if phase in {"reviewer", "challenge_review", "tester"}:
-        value["feedback"] = [row for row in value.get("feedback", []) if row.get("phase") == phase]
-    if phase == "challenge_review":
-        for field in ("plan", "test_design"):
-            value.pop(field, None)
-    return value
+        feedback = [row for row in feedback if row.get("phase") == phase]
+    if feedback:
+        value.update(feedback_hash=fingerprint(feedback), earlier_feedback_count=max(0, len(feedback) - 3))
+    value["feedback"] = [_feedback(row) for row in feedback[-3:]]
+    return copy.deepcopy(value)
