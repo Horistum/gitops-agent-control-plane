@@ -28,8 +28,9 @@ ROLE_INSTRUCTIONS = {
     "architect": (
         "Plan concrete changes. List exact working_set paths, invariants and verification steps. "
         "working_set is the developer role's future edit authority: source paths under allowed_paths "
-        "only. Never add a path under test_paths or protected_paths, or a reserved path such as "
-        ".github/*, .agent-control/* or AGENTS.md -- test_paths is the tester role's exclusive "
+        "only. In segments-v2, * stays in one segment and ** matches zero or more segments. "
+        "In legacy-v1, * can cross directories. Never add a path under test_paths or protected_paths. "
+        "Any .github, .agent-control or AGENTS.md segment is reserved. test_paths is the tester role's exclusive "
         "authority later in the pipeline, not yours to plan into working_set. Describe needed test "
         "coverage in verification steps or findings instead of adding its file path."
     ),

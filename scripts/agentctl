@@ -10,6 +10,7 @@ usage() {
 Usage: scripts/agentctl <command> [args...]
 
   run <start|resume|status|doctor|...>  Run the operational controller
+  tour                   See one verified merge and one blocked edit offline
   demo [scenario|all]    Run showcase scenarios
   loop [scenario]        Run fixture control loop (default autonomous-two-item)
   conformance            Run all conformance scenarios
@@ -59,6 +60,9 @@ main() {
       ;;
     run)
       exec "$PYTHON" -S -m agent_runtime "$@"
+      ;;
+    tour)
+      exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
       ;;
     demo)
       run_demo "$@"

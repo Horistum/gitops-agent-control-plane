@@ -1,9 +1,11 @@
 """Receipt-derived operational accounting, deliberately not an invoice ledger."""
 from __future__ import annotations
 
+from collections import Counter
+
 from control_plane_core import CoreError, TOKEN_FIELDS, validate_usage as _validate_usage
 
-from .io import Closed
+from .io import Closed, canonical
 
 __all__ = ["TOKEN_FIELDS", "validate_usage", "usage_report"]
 
@@ -46,6 +48,7 @@ def usage_report(store):
         calls.append({"effect_id": path.stem, "item": request.get("item"),
             "attempt": request.get("attempt"), "phase": request["payload"].get("phase"),
             "status": "protocol_error" if result.get("protocol_error") else "recorded",
+            "input_bytes": len(canonical(request["payload"])),
             "usage": usage, "provider": result.get("provider", {})})
     recorded = {row["effect_id"] for row in calls}
     uncertain, unstarted = [], []
@@ -60,6 +63,11 @@ def usage_report(store):
     if len(calls) + len(uncertain) + len(unstarted) != reserved:
         raise Closed("Model reservations and durable receipt/intent accounting differ")
     return {"schema": 1, "run_id": state["run_id"], "revision": state.get("revision", 0), "reserved_calls": reserved,
+        "completed_items": len(state.get("completed", [])),
+        "owner_actions": dict(Counter(entry["action"] for entry in state.get("human_actions", []))),
+        "ci_wait_seconds": state.get("ci_wait_seconds", 0),
+        "recorded_input_bytes": sum(row["input_bytes"] for row in calls),
+        "largest_input_bytes": max((row["input_bytes"] for row in calls), default=0),
         "recorded_calls": len(calls), "unknown_outcomes": len(uncertain),
         "not_dispatched": len(unstarted), "not_dispatched_calls": unstarted,
         "protocol_errors": sum(row["status"] == "protocol_error" for row in calls),

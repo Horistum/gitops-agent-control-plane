@@ -6,6 +6,7 @@ import uuid
 
 from control_plane_core import fingerprint, require_merge_identity, retirement, upgrade_boundary
 from .controller import Controller
+from .authorization import risk_exceeded
 from .decisions import approval_binding, decision_document, work_binding
 from .discovery import remember_discovery
 from .io import Closed, locked
@@ -148,6 +149,11 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             if task and task["phase"] == "await_human":
                 task["phase"] = task["resume_phase"]
         elif name in {"replan", "cancel"}:
+            if (name == "replan" and ((task or {}).get("merge_sha")
+                    or state.get("projection", {}).get("satisfied"))):
+                raise Closed("Merged work cannot be replanned. Review the merged revision and its evidence.")
+            if name == "replan" and risk_exceeded(state):
+                raise Closed("Replanning cannot lower risk above the hard goal ceiling", code="RISK_CEILING")
             if state.get("owner_intent") not in {None, name}:
                 raise Closed("Reconcile the existing owner intent first")
             if state.get("pending") and not (state.get("owner_intent") == name
@@ -187,6 +193,7 @@ def upgrade(root, *, suspend=False):
         boundary = upgrade_boundary(view, suspend=suspend)
         if boundary["suspend"]:
             result = retirement(task, task["attempt"], state["archive"], "runtime-upgrade")
+            state.setdefault("carried_risks", {})[task["id"]] = task["risk"]
             state["archive"].append(result["previous"])
             state["attempts"][task["id"]] = result["next_attempt"]
             state.update(task=None, discovery=None, phase="reconcile", status="RUNNING")

@@ -7,14 +7,26 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from control_plane_core import evaluate_predicates
-from .io import Closed, digest, isolated_environment, loads, run
+from .io import Closed, Unavailable, digest, isolated_environment, loads, run
+
+
+class ObservationRejected(Closed):
+    """The verifier has stopped and cannot supply usable evidence."""
+
+
+def validate_selectors(patterns):
+    for pattern in patterns:
+        parts = pattern.split("/")
+        if (pattern.startswith("/") or ".." in parts or not pattern.strip()
+                or parts[-1] in ("", ".", "**") or "\0" in pattern
+                or any("**" in part and part != "**" for part in parts)):
+            raise Closed("Unsafe JUnit selector", code="JUNIT_SELECTOR_INVALID")
 
 
 def junit(root, patterns):
+    validate_selectors(patterns)
     files = set()
     for pattern in patterns:
-        if pattern.startswith("/") or ".." in pattern.split("/"):
-            raise Closed("Unsafe JUnit selector")
         files.update(root.glob(pattern))
     executed, failures, errors, skipped, identities = set(), set(), set(), set(), set()
     details = {}
@@ -30,15 +42,15 @@ def junit(root, patterns):
             raise Closed("DTD/entity in JUnit report")
         try:
             document = ET.fromstring(data)
-        except ET.ParseError as exc:
-            raise Closed("Malformed JUnit report") from exc
+        except (ET.ParseError, LookupError, ValueError) as exc:
+            raise Closed("Malformed JUnit report", code="JUNIT_INVALID") from exc
         for case in document.iter("testcase"):
             name, classname = case.get("name"), case.get("classname")
-            if not name or not classname:
-                raise Closed("JUnit lacks stable class:name identity")
+            if not (name or "").strip() or not (classname or "").strip():
+                raise Closed("JUnit lacks stable class:name identity", code="JUNIT_ID_MISSING")
             identity = classname + ":" + name
             if identity in identities:
-                raise Closed("Duplicate JUnit test identity")
+                raise Closed("Duplicate JUnit test identity", code="JUNIT_ID_DUPLICATE")
             identities.add(identity)
             if case.find("skipped") is not None:
                 skipped.add(identity)
@@ -60,6 +72,7 @@ class Verification:
         self.config = configuration
 
     def preflight(self):
+        validate_selectors(self.config["junit"])
         if self.config["kind"] == "trusted-local":
             return {"kind": "trusted-local", "isolated": False}
         result = run(["podman", "info", "--format", "json"], limit=200_000)
@@ -72,10 +85,19 @@ class Verification:
         run(["podman", "image", "exists", self.config["image"]])
         return {"kind": "podman", "rootless": True, "resource_limits": "delegated", "image": self.config["image"]}
 
+    def _execute(self, argv, **kwargs):
+        try:
+            return run(argv, timeout=self.config["timeout"], check=False, **kwargs)
+        except (Closed, Unavailable) as exc:
+            # run() reaps the process group before returning these errors.
+            if exc.code not in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT"}:
+                raise
+            raise ObservationRejected(str(exc), code=exc.code) from exc
+
     def command(self, argv, root):
         if self.config["kind"] == "trusted-local":
             with tempfile.TemporaryDirectory(prefix="agent-test-home-") as home:
-                return run(argv, cwd=root, env=isolated_environment(home), timeout=self.config["timeout"], check=False)
+                return self._execute(argv, cwd=root, env=isolated_environment(home))
         name = "agent-test-" + uuid.uuid4().hex
         args = ["podman", "run", "--rm", "--pull=never", "--name", name,
                 "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -86,21 +108,20 @@ class Verification:
                 "--workdir", "/workspace", "--volume", str(root) + ":/workspace:rw,Z",
                 "--entrypoint", argv[0], self.config["image"], *argv[1:]]
         try:
-            return run(args, timeout=self.config["timeout"], check=False)
+            return self._execute(args)
         finally:
             # A timed-out client must not leave a worker running with the mount.
-            run(["podman", "rm", "--force", "--ignore", name], timeout=30, check=False)
+            run(["podman", "rm", "--force", "--ignore", name], timeout=30)
 
     def observe(self, repo, head, base, spec_hash, *, cases=False):
         outputs, cli = [], {}
         with repo.snapshot(head) as root:
             # Never accept tracked/stale XML as the result of this execution.
+            validate_selectors(self.config["junit"])
             for pattern in self.config["junit"]:
-                if pattern.startswith("/") or ".." in pattern.split("/"):
-                    raise Closed("Unsafe JUnit selector")
                 for path in root.glob(pattern):
                     if not path.is_file() or path.is_symlink():
-                        raise Closed("Invalid existing JUnit report")
+                        raise ObservationRejected("Invalid existing JUnit report", code="JUNIT_INVALID")
                     path.unlink()
             for argv in self.config["commands"]:
                 result = self.command(argv, root)
@@ -108,7 +129,10 @@ class Verification:
                                 "stdout_hash": digest(result.stdout), "stderr_hash": digest(result.stderr),
                                 "diagnostic": result.stdout.decode(errors="replace")[-2000:],
                                 "stderr_diagnostic": result.stderr.decode(errors="replace")[-2000:]})
-            tests = junit(root, self.config["junit"])
+            try:
+                tests = junit(root, self.config["junit"])
+            except Closed as exc:
+                raise ObservationRejected(str(exc), code=exc.code or "JUNIT_INVALID") from exc
         # Each external assertion starts with a fresh exact snapshot, so a build
         # cannot silently rewrite the product used by the subsequent CLI gate.
         if cases:

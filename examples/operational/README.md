@@ -31,3 +31,27 @@ For a credential-free development check, `scripts/check_podman_runtime.py`
 creates a disposable real Git product and runs the full lifecycle in actual
 containers. Its reasoning peer is explicitly test infrastructure; that check
 does not claim to exercise a live model.
+
+## Choosing path patterns
+
+The templates select `"path_syntax": "segments-v2"`. Paths are relative to the
+repository root and case-sensitive. `*`, `?` and character classes match within
+one segment. A standalone `**` matches zero or more complete segments.
+
+| Pattern | Matches in segments-v2 |
+| --- | --- |
+| `src/*.py` | `src/main.py` only at that depth |
+| `src/**/*.py` | `src/main.py` and `src/lib/main.py` at any depth |
+| `tools/**` | `tools` and its entire subtree |
+
+Omitting `path_syntax` keeps `legacy-v1`, where `*` can cross directories.
+Before switching, run `agent-control doctor --policy POLICY --goal GOAL`.
+Its `path_policy` section compares the four pattern lists against tracked files
+on the local base branch and shows up to 20 differing paths. Review future
+additions separately. In particular, changing `tools/*` to `tools/**` keeps
+nested tools protected. Review critical paths for the same change.
+
+In both modes, `protected_paths` vetoes edits and `test_paths` reserves files
+for the tester. `critical_paths` requests owner review without granting access.
+The controller rejects writes to `.github`, `.agent-control` and `AGENTS.md`
+at any depth, regardless of pattern matches.

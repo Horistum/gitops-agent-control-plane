@@ -92,6 +92,15 @@ def recovery_steps(code, state):
                 "Use reconcile-effect with a restored valid receipt. Without a receipt, retry-effect explicitly authorizes another potentially charged call."]
     if pending:
         return ["Reconcile the pending external effect before retrying, replanning or upgrading."]
+    if code == "RETAINED_EVIDENCE_CHANGED":
+        if (state.get("task") or {}).get("merge_sha") or (not state.get("task") and state.get("completed")):
+            return ["A prior obligation is no longer proven on the merged revision. Inspect the affected tests and prepare a separately authorized corrective change. Repeating the same merge cannot restore the evidence."]
+        return ["Check the current base against earlier completed items. Restore the required assertions and ensure every retained test executes and passes before replanning."]
+    if code in {"JUNIT_INVALID", "JUNIT_ID_MISSING", "JUNIT_ID_DUPLICATE"}:
+        return ["Check the JUnit file selectors. Require a nonempty classname and name, unique together across all selected reports. Disambiguate parameterized cases and exclude duplicate shards.",
+                "Use the offered reverify only after correcting an external cause. Start a new authorized run for a changed policy."]
+    if code in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT", "VERIFICATION_RESULT_TOO_LARGE"} and not pending:
+        return ["Inspect the verifier limits and reduce output or split the suite. A rejected observation cannot prove success. Reverify only when offered and the external cause has been resolved."]
     hints = {
         "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
         "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. No model call was reserved during preparation.",

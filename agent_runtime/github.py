@@ -1,11 +1,52 @@
 """Authenticated GitHub observations, idempotent PR publication and exact merge."""
 from __future__ import annotations
 
+from http.client import HTTPException
+import time
 from urllib import error, parse, request
 from control_plane_core import require_revision_identity, evaluate_ci_recovery
 from .git import sha
 from .credentials import CredentialResolver
-from .io import Closed, ExternalPending, Unavailable, canonical, loads
+from .io import Closed, ExternalPending, InvalidJSON, Unavailable, canonical, loads
+
+
+def _seconds(value):
+    """GitHub reports delay seconds or UTC epoch seconds as decimal headers."""
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        if len(value) > 12:
+            raise Closed("GitHub retry timestamp exceeds the supported range") from None
+        return int(value)
+    return None
+
+
+def _secondary_limit(exc):
+    # Secondary throttling can arrive without either timing header. Only
+    # inspect a bounded GitHub API message and never include it in diagnostics.
+    try:
+        body = loads(exc.read(8192))
+    except (InvalidJSON, ValueError, OSError, HTTPException, RecursionError):
+        return False
+    message = body.get("message") if isinstance(body, dict) else None
+    return isinstance(message, str) and message.startswith("You have exceeded a secondary rate limit.")
+
+
+def _retry_delay(exc):
+    if exc.code not in {403, 408, 409, 429, 500, 502, 503, 504}:
+        return None
+    headers = {k.lower(): v for k, v in (exc.headers or {}).items()}
+    delay = _seconds(headers.get("retry-after"))
+    if exc.code in (403, 429):
+        exhausted = headers.get("x-ratelimit-remaining") == "0"
+        if exc.code == 403 and not exhausted and delay is None and not _secondary_limit(exc):
+            return None
+        reset = _seconds(headers.get("x-ratelimit-reset")) if exhausted else None
+        if reset is not None:
+            delay = max(delay or 0, reset - int(time.time()))
+        delay = delay or 60
+    # Do not silently shorten a provider deadline to the core's retry cap.
+    if delay and delay > 3600:
+        raise Closed("GitHub retry delay exceeds the one-hour automatic retry limit") from None
+    return delay or 0
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -42,10 +83,10 @@ class GitHub:
         except error.HTTPError as exc:
             if optional and exc.code == 404:
                 return None
-            if exc.code in {408, 409, 429, 500, 502, 503, 504}:
-                delay = exc.headers.get("Retry-After", "0") if exc.headers else "0"
+            delay = _retry_delay(exc)
+            if delay is not None:
                 raise Unavailable(f"GitHub HTTP {exc.code}; writes require reconciliation",
-                                  retry_after=int(delay) if str(delay).isdigit() else 0) from None
+                                  retry_after=delay) from None
             raise Closed(f"GitHub HTTP {exc.code}; authority/credential gate closed") from None
         except (error.URLError, TimeoutError):
             raise Unavailable("GitHub observation unavailable") from None
@@ -156,11 +197,22 @@ class GitHub:
         if not checks_ok or not {"pull_request", "deletion", "non_fast_forward"} <= types:
             raise Closed("Required server-side PR, strict trusted checks and no-bypass governance absent")
 
-    def merge(self, number, base, head):
+    def prepare_merge(self, number, base, head, *, fresh=False):
+        """Check readiness before reserving a write. Only the returned call can send it."""
         pull = self.pull(number)
-        self.identity(pull, base, head)
+        if not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] != number:
+            raise Closed("Merge observation names another pull request")
+        if not isinstance(pull.get("base"), dict) or not isinstance(pull.get("head"), dict):
+            raise Closed("Merge observation lacks a head or base")
+        observed_base = pull["base"].get("sha")
+        self.identity(pull, observed_base, head)
+        if observed_base != base:
+            if fresh and pull.get("state") == "open" and not pull.get("merged_at"):
+                raise ExternalPending("Base moved during merge preparation; recheck candidate")
+            raise Closed("Base changed while reconciling a merge")
         if pull.get("merged_at"):
-            return sha(pull["merge_commit_sha"])
+            merged = sha(pull["merge_commit_sha"])
+            return lambda: merged
         self.governance()
         if pull.get("state") != "open" or pull.get("draft"):
             raise Closed("Pull request is not ready for merge")
@@ -168,7 +220,13 @@ class GitHub:
             raise ExternalPending("GitHub mergeability/review/strict checks are not ready")
         if not self.checks(head)["passed"]:
             raise ExternalPending("Exact candidate checks are not successful")
-        result = self.api(self.prefix + f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "merge"})
-        if result.get("merged") is not True:
-            raise Unavailable("Merge outcome not confirmed; reconcile pull request")
-        return sha(result["sha"])
+
+        def submit():
+            result = self.api(self.prefix + f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "merge"})
+            if result.get("merged") is not True:
+                raise Unavailable("Merge outcome not confirmed; reconcile pull request")
+            return sha(result["sha"])
+        return submit
+
+    def merge(self, number, base, head):
+        return self.prepare_merge(number, base, head)()

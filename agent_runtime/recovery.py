@@ -2,6 +2,7 @@
 from control_plane_core import CoreError, recovery_actions
 from control_plane_core.execution import technical_recovery
 from .io import Closed, NotDispatched
+from .authorization import risk_exceeded
 
 
 def technical_status(state, now):
@@ -70,4 +71,6 @@ def task_recovery(state):
     view = {**task, "pending": state.get("pending"), "agent_calls": state["model_calls"],
             "owner_replans": state.get("owner_replans", {}).get(task.get("id"), 0),
             "failure_code": diagnostic.get("code", task.get("failure_code"))}
+    if risk_exceeded(state):
+        limits["max_owner_replans"] = 0
     return recovery_actions(view, limits)

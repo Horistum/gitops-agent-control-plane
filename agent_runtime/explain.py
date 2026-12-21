@@ -16,6 +16,7 @@ from .observations import status_document
 from .usage import usage_report
 
 COMMAND_HELP = {
+    "plan": "Preview roles, approval gates and the minimum model budget offline.",
     "start": "Start and drive a new authorized run.",
     "doctor": "Check configured dependencies before starting; no model call.",
     "resume": "Drive an existing run until it stops; does not clear holds or pause.",

@@ -1,12 +1,13 @@
 """Role proposals, scope gates and bounded repair; no fixture source templates."""
 from __future__ import annotations
 
-from control_plane_core import (evidence_status_valid, fingerprint, merge_authority, path_allowed,
-                                repair_target, risk_rank, test_criteria, validate_bindings)
+from control_plane_core import (evidence_status_valid, fingerprint,
+                                repair_target, test_criteria, validate_bindings)
 from .contracts import criteria
 from .io import Closed
+from .paths import edit_scope, is_critical, may_write
 from .workflow import transition
-from .authorization import work_gate
+from .authorization import risk_exceeded, work_gate
 
 
 def repair(engine, target, feedback):
@@ -41,13 +42,20 @@ def role_step(engine):
     output = engine.model(phase, task)
     if output is None:
         return
-    assessed = max([output["risk"]] + ["high" if row["severity"] == "critical" else row["severity"]
-                   for row in output["findings"]], key=risk_rank)
-    routed = transition(engine, {"kind": "risk", "risk": assessed})
-    authority = merge_authority(task["risk"], risk_ceiling=engine.goal["risk_ceiling"],
-                                auto_merge_ceiling=engine.goal["auto_merge_ceiling"])
-    if authority["blocked"]:
-        raise Closed("Model assessed risk exceeds hard goal ceiling")
+    # A rejected proposal is repairable even when its defects are severe.
+    # The item retains a separate human gate across repairs and new attempts.
+    severe = [row for row in output["findings"] if row["severity"] in {"high", "critical"}]
+    if severe:
+        history = engine.state.setdefault("approval_findings", {}).setdefault(task["id"], [])
+        history.append({"attempt": task["attempt"], "turn": task["turn"], "phase": phase,
+                        "head": task["head"], "findings_hash": fingerprint(severe),
+                        "severities": sorted({row["severity"] for row in severe}),
+                        "kinds": sorted({row["kind"] for row in severe})})
+    routed = transition(engine, {"kind": "risk", "risk": output["risk"]})
+    if risk_exceeded(engine.state):
+        raise Closed(f"Assessed change risk {task['risk']} exceeds hard goal ceiling "
+                     f"{engine.goal['risk_ceiling']}. Cancel and review scope before a new run.",
+                     code="RISK_CEILING")
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     if output["verdict"] == "blocked":
         engine.hold(output["summary"], kind="FAILED")
@@ -71,12 +79,12 @@ def role_step(engine):
             raise Closed("Role acceptance claims evidence from an unavailable stage")
     if phase == "architect":
         working = output["working_set"]
+        scope = edit_scope(policy, tester=False)
         if not working or len(set(working)) != len(working) or any(
-                not path_allowed(path, policy["allowed_paths"], policy["protected_paths"] + policy["test_paths"],
-                                 [".github/*", ".agent-control/*", "AGENTS.md"]) for path in working):
+                not may_write(path, **scope) for path in working):
             raise Closed("Architect working set exceeds source authority")
         task["working_set"], task["plan"] = working, output["steps"]
-        task["critical"] = task.get("critical", False) or any(path_allowed(p, policy["critical_paths"]) for p in working)
+        task["critical"] = task.get("critical", False) or any(is_critical(p, policy) for p in working)
     elif phase == "test_design":
         ids = {row["id"] for row in test_criteria(criteria(engine.item()))}
         if {row["criterion_id"] for row in output["scenarios"]} != ids:
@@ -108,25 +116,24 @@ def apply_step(engine):
     output = task["proposal"]
     tester = role == "tester"
     edits = output["edits"]
-    protected = policy["protected_paths"] + ([] if tester else policy["test_paths"])
-    allowed = policy["test_paths"] if tester else policy["allowed_paths"]
+    scope = edit_scope(policy, tester=tester)
     working_set = None if tester else task["working_set"]
     # Reject a deterministic authority/shape violation before dispatch: once
     # store.effect() marks this pending, only reconcile can clear it, and
     # reconcile just replays this same call -- a proposal that will always
     # fail the same way would wedge recovery with no replan/cancel escape.
     if not (not edits and tester):
-        engine.repo.validate_edits(task["head"], edits, allowed=allowed, protected=protected,
+        engine.repo.validate_edits(task["head"], edits, **scope,
             working_set=working_set, additions_only=tester, maximum=policy["limits"]["edit_bytes"])
     request = {"parent": task["head"], "edits": edits, "role": role}
     result = engine.store.effect("commit", request, lambda identity: {"head": task["head"] if not edits and tester else engine.repo.commit(
-        task["head"], edits, identity, allowed=allowed, protected=protected,
+        task["head"], edits, identity, **scope,
         working_set=working_set, additions_only=tester, maximum=policy["limits"]["edit_bytes"])})
     if tester:
         task["production_head"] = task["head"]
     task["head"] = result["head"]
     task["candidate_critical_paths"] = [path for path in engine.repo.changed(task["base"], task["head"])
-                                        if path_allowed(path, policy["critical_paths"])]
+                                        if is_critical(path, policy)]
     # Retain candidate objects across interruption and rejected attempts.
     engine.repo.text("update-ref", "refs/heads/agent/" + engine.state["run_id"] + "/" + task["id"] +
                      "/" + str(task["attempt"]), task["head"])

@@ -3,6 +3,7 @@
   "profile": "operational-git/v1",
   "product": "/absolute/path/to/product",
   "base_branch": "main",
+  "path_syntax": "segments-v2",
   "allowed_paths": [
     "app.py",
     "README.md"
@@ -11,7 +12,7 @@
     "tests/test_*.py"
   ],
   "protected_paths": [
-    "tools/*"
+    "tools/**"
   ],
   "critical_paths": [],
   "risk_ceiling": "high",

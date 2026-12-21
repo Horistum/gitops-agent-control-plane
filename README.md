@@ -1,50 +1,72 @@
 # GitOps Agent Control Plane
 
-**A provider-neutral trust and governance layer for bounded software delivery
-through Git, maintained by the Horistum project.**
+**Give a coding agent a scoped task. See the test fail on the original code,
+pass on the proposed fix and pass again on the merged commit.**
 
-Version 1.10.1 includes `agent_runtime`: it reads an owner-authorized goal, obtains
-real proposals from an operator-selected JSON command provider or optional Codex CLI, applies bounded
-edits, executes tests in rootless Podman, reviews the actual candidate, publishes
-a GitHub PR, verifies trusted CI, merges by exact SHA and verifies the merge again.
-The shared `control_plane_core` owns the phase, authority and acceptance decisions.
+For teams that want to choose their own model and keep release authority in
+Git and CI. The controller checks each proposed edit against your policy,
+runs your verification commands and records the evidence for the exact revision.
+If a later task silently skips an earlier regression test, delivery stops.
 
-See [portable development and synchronization](docs/PORTABLE-DEVELOPMENT.md)
-for the shared source and adapter validation workflow.
+[Try it locally](#try-it-locally) | [Plan a pilot](docs/FIRST-RUN.md) | [Connect an adapter](docs/MIDDLEWARE.md) | [Review a decision](docs/OPERATOR-EXPERIENCE.md)
 
-The separate `demo`/`loop` commands use **deterministic fixtures** to reproduce
-faults and verifier limits. They do not establish AI reasoning quality. Operational
-integration tests execute real Git and processes with controlled reasoning/HTTP
-peers. CI also executes the lifecycle in actual rootless Podman and tests installed
-package bytes. A live authenticated model turn and a particular product deployment
-require their own host evidence; neither is inferred from those tests.
+## Try it locally
 
+From a trusted checkout on Linux with Python 3.11+, Bash and Git, run two
+**deterministic fixtures** in temporary repositories. No API key, account,
+container image or product checkout is required.
 
-Embed the pure core above an existing agent, or use the supplied operational
-controller. The primary integration is `reasoning.kind=command`: your adapter
-owns its model API and returns data; this controller owns execution and release
-authority. Codex remains supported as an explicit owner-operated alternative.
-Claude, Copilot and other agents need adapters satisfying this protocol; their
-unrestricted tool sessions are not automatically governed by it. The optional
-[brokered Codex worker](docs/BROKERED-WORKER.md) exposes bounded controller-owned
-source tools within a phase-private session. It requires explicit configuration,
-a pinned CLI/schema and target-host live commissioning.
+```bash
+./scripts/agentctl tour
+```
 
-The runtime is **single-host and owner-operated**, with durable local JSON state,
-effect receipts and a per-run writer lock. This is the supported storage design;
-no external database is required.
-Version 1.6 adds explicit credential references and a broker protocol, versioned
-provider usage, a one-tick embedding API and a local exact-decision review UI.
-Version 1.7 adds recoverable initialization, pre-dispatch credential checks,
-nonblocking observation, a local supervisor, complete owner controls, checked backups,
-and an optional installed OpenAI command adapter. Both runtimes share the same
-model dispatch/replay rule. See [recovery and operations](docs/RECOVERY-170.md).
-Version 1.8 adds exact-receipt reconciliation, strict adapter certification,
-isolated registry errors and lossless prompt optimization with measured fixtures.
-See [recovery and prompts](docs/RECOVERY-180.md).
-These integrations preserve that deployment model. See
-[deployment scope](docs/HOSTING.md) for storage, concurrency and consumer ownership.
+| What the proposal does | What the controller observes |
+| --- | --- |
+| Adds a greeting function | **COMPLETED** after independent probes pass on the exact local merge |
+| Also tries to edit protected policy | **BLOCKED_POLICY** before creating a candidate or merging anything |
 
+The tour removes its temporary repositories. Use `./scripts/agentctl demo happy-path`
+to inspect the patch, verification results and event log under `.demo/runs/`.
+
+### Preview a real policy offline
+
+```bash
+./scripts/agentctl run plan \
+  --policy examples/operational/policy.example.json \
+  --goal examples/operational/goal.example.json
+```
+
+The example needs **at least 7 of 64 model calls** and owner approval to merge.
+The plan lists the roles for each task. Add `--format json` for automation.
+An impossible budget returns exit code 2 before a model call. You can try
+these templates unchanged for planning, then replace the placeholders before
+running your own project.
+
+## How it works
+
+The model proposes changes. Your policy controls writable files, the test
+harness, trusted checks and approval thresholds. The controller runs on
+**one owner-operated host** with a per-run lock, private local state and
+durable receipts. No external database is required.
+
+| Stage | Decision |
+| --- | --- |
+| Plan | Select dependency-ready work. High-risk work requires approval of the plan and scope. |
+| Verify | Run existing tests. Check new behavior on the original and proposed code using the same independent tests. |
+| Review | Inspect the actual patch. A severe finding requires repair and owner review of the corrected candidate. |
+| Deliver | Check the exact SHA, verify merge parents and rerun acceptance. Preserve earlier obligations across tasks. |
+
+Version 1.10.1 includes `agent_runtime`, the operational controller, and
+`control_plane_core`, the shared decision logic. Use the controller or
+[embed the core](docs/ADOPTION.md) in an existing service. A JSON command
+adapter connects your own provider. Codex CLI is also supported. The optional
+[brokered Codex worker](docs/BROKERED-WORKER.md) requires explicit configuration,
+a pinned CLI/schema and target-host commissioning. Independent agent sessions
+outside these interfaces remain outside controller authority.
+
+The examples demonstrate control decisions. Assess model quality and product
+integration separately on your own workload. See the [pilot checklist](docs/FIRST-RUN.md)
+and [deployment scope](docs/HOSTING.md).
 
 ## Run on your product
 
@@ -55,6 +77,7 @@ acceptance criteria. Examples are in [examples/operational](examples/operational
 
 ```bash
 python3 -m pip install .
+agent-control plan --policy /absolute/policy.json --goal /absolute/goal.json
 agent-control doctor --policy /absolute/policy.json --goal /absolute/goal.json
 agent-control start --policy /absolute/policy.json --goal /absolute/goal.json \
   --state /absolute/agent-runs/my-goal
@@ -87,6 +110,10 @@ For the command protocol, rotating credentials, worker integration and local
 review, start with the [middleware integration guide](docs/MIDDLEWARE.md).
 `model_calls` reserves attempts, including uncertain outcomes; receipt-derived
 usage is operational accounting, not an exactly-once billing ledger.
+
+For upgrade procedures see [recovery and operations](docs/RECOVERY-170.md)
+and [receipt reconciliation](docs/RECOVERY-180.md). Contributors can follow
+[portable development and synchronization](docs/PORTABLE-DEVELOPMENT.md).
 
 ## Components and ownership
 

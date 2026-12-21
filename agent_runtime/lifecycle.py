@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 from control_plane_core import (acceptance_evidence, completion_transition, evaluate_obligations,
-    fingerprint, merge_authority, path_allowed, require_merge_identity, require_revision_identity,
+    fingerprint, merge_authority, require_merge_identity, require_revision_identity,
     test_criteria, test_failure_kind, verification_transition)
 from .contracts import criteria
+from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
+from .verification import ObservationRejected
 from .roles import repair
 from .workflow import require_evidence, transition
-from .authorization import work_gate
+from .authorization import approval_findings, work_gate
+from .retained import needs_integration, require_integration, require_retained
 
 
 def observe(engine, phase, head, *, external=False):
@@ -16,8 +19,21 @@ def observe(engine, phase, head, *, external=False):
     request = {"phase": phase, "head": head, "base": task["base"], "spec_hash": task["spec_hash"], "external": external}
     if task.get("reverifications"):
         request["reverification"] = task["reverifications"]
-    return engine.store.effect("verify", request, lambda _: engine.verification.observe(
-        engine.repo, head, task["base"], task["spec_hash"], cases=external))
+
+    def perform(_):
+        try:
+            return engine.verification.observe(engine.repo, head, task["base"], task["spec_hash"], cases=external)
+        except ObservationRejected as exc:
+            # Only a positively terminated verification can close this intent.
+            # Unknown I/O failures and interrupted writes retain their pending ID.
+            return {"verification_error": {"code": exc.code, "message": str(exc)}}
+
+    result = engine.store.effect("verify", request, perform)
+    if "verification_error" in result:
+        failure = result["verification_error"]
+        raise ObservationRejected(failure["message"], code=failure["code"],
+                                  details={"request": request, "passed": False, **result})
+    return result
 
 
 def preserved(task, receipt):
@@ -59,15 +75,23 @@ def verification_step(engine):
     task, phase = engine.task, engine.task["phase"]
     if phase == "independent_baseline":
         tests = task["frozen_tests"] or task["proposed_tests"]
-        result = engine.store.effect("negative-control-commit", {"base": task["base"], "tests": tests},
-            lambda identity: {"head": task["base"] if not tests["edits"] else engine.repo.commit(task["base"], tests["edits"], identity,
-                allowed=engine.policy["test_paths"], protected=engine.policy["protected_paths"], additions_only=True,
-                maximum=engine.policy["limits"]["edit_bytes"])})
+        inputs = {"base": task["base"], "tests": tests}
+        if (engine.state.get("pending") or {}).get("kind") == "verify":
+            # The commit completed before this verification was dispatched.
+            # Only read that exact result. The current intent remains exclusive.
+            result = engine.store.recorded_output("negative-control-commit", inputs)
+        else:
+            result = engine.store.effect("negative-control-commit", inputs,
+                lambda identity: {"head": task["base"] if not tests["edits"] else engine.repo.commit(
+                    task["base"], tests["edits"], identity, **edit_scope(engine.policy, tester=True),
+                    additions_only=True, maximum=engine.policy["limits"]["edit_bytes"])})
         receipt = observe(engine, phase, result["head"])
         failures = set(receipt["junit"]["failed_identities"])
         expected = {row["test_id"] for row in tests["bindings"] if row["mode"] == "new_behavior"}
         executed = set(receipt["junit"]["executed_identities"])
+        # A previously passing regression cannot become a negative control.
         valid = (not receipt["junit"]["error_identities"] and failures == expected and preserved(task, receipt)
+                 and failures.isdisjoint(task["baseline"]["junit"]["executed_identities"])
                  and all(row["test_id"] in executed for row in tests["bindings"])
                  and (not expected or any(row["exit_code"] != 0 for row in receipt["commands"])))
         if not valid:
@@ -87,6 +111,7 @@ def verification_step(engine):
         if not receipt["passed"]:
             engine.hold("Original product baseline failed; no model implementation can repair undeclared work", verification_receipt=receipt)
             return
+        require_retained(engine, task["base"], receipt)
         task["baseline"] = receipt
         transition(engine, {"kind": "verification", "passed": True})
         if task.get("saved_candidate"):
@@ -100,6 +125,7 @@ def verification_step(engine):
         else:
             engine.hold("Ambiguous verification or missing retained identities; diagnosis required", verification_receipt=receipt)
         return
+    require_retained(engine, task["head"], receipt)
     if phase == "independent_verify":
         if not frozen_intact(engine, task["head"]):
             raise Closed("Frozen independent tests changed")
@@ -119,11 +145,15 @@ def candidate_gate(engine):
     require_revision_identity({"head": task["head"], "base": task["base"]}, receipt)
     if receipt.get("spec_hash") != task["spec_hash"] or not receipt.get("passed") or not task.get("obligations", {}).get("passed"):
         raise Closed("Candidate lacks current acceptance evidence")
+    require_retained(engine, task["head"], receipt)
     if not frozen_intact(engine, task["head"]):
         raise Closed("Frozen tests differ from reviewed candidate")
     frozen_paths = {row["path"] for row in task["frozen_tests"]["edits"]}
-    if set(engine.repo.changed(task["base"], task["head"])) - set(task["working_set"]) - frozen_paths:
+    changed = set(engine.repo.changed(task["base"], task["head"]))
+    if changed - set(task["working_set"]) - frozen_paths:
         raise Closed("Final diff exceeds the current architect working set")
+    if any(not may_write(path, **edit_scope(engine.policy, tester=path in frozen_paths)) for path in changed):
+        raise Closed("Final diff exceeds path authority")
     require_evidence(engine)
     current = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
     if current != task["base"] or task.get("base_refresh"):
@@ -150,6 +180,22 @@ def refresh_base(engine, observed):
     task.pop("base_refresh")
 
 
+def _checks(engine, head):
+    """Count observed wait between polls of the same CI gate, including restarts."""
+    result = engine.github.checks(head)
+    # Conflicting or malformed observations cannot advance any counters.
+    if result.get("action") == "stop":
+        return result
+    state, phase = engine.state, engine.task["phase"]
+    now = int(engine.clock())
+    previous = state.pop("ci_wait", None)
+    if previous and (previous["head"], previous["phase"]) == (head, phase):
+        state["ci_wait_seconds"] = state.get("ci_wait_seconds", 0) + max(0, now - previous["at"])
+    if not result["passed"] and result.get("action") != "repair":
+        state["ci_wait"] = {"head": head, "phase": phase, "at": now}
+    return result
+
+
 def lifecycle_step(engine):
     task, phase = engine.task, engine.task["phase"]
     if (phase not in {"baseline", "postmerge", "done"}
@@ -170,7 +216,7 @@ def lifecycle_step(engine):
         if not candidate_gate(engine):
             return
         if engine.github:
-            task["ci_evidence"] = engine.github.checks(task["head"])
+            task["ci_evidence"] = _checks(engine, task["head"])
             if task["ci_evidence"].get("action") == "stop":
                 raise Closed("Trusted CI evidence is malformed or conflicting; product repair is not authorized")
             if task["ci_evidence"].get("action") == "repair":
@@ -178,7 +224,7 @@ def lifecycle_step(engine):
                 return
             if not task["ci_evidence"]["passed"]:
                 raise ExternalPending(f"Waiting for exact candidate trusted checks ({task['ci_evidence'].get('status', 'pending')})")
-            if any(row["kind"] == "ci" and "integration" in row["targets"] for row in criteria(engine.item())):
+            if needs_integration(engine):
                 pull = engine.github.pull(task["pr"]["number"])
                 engine.github.identity(pull, task["base"], task["head"])
                 if pull.get("mergeable") is not True or not pull.get("merge_commit_sha"):
@@ -186,6 +232,8 @@ def lifecycle_step(engine):
                 integration = engine.repo.fetch_merge(pull["merge_commit_sha"])
                 require_merge_identity(task["base"], task["head"], engine.repo.parents(integration))
                 task["integration_evidence"] = observe(engine, "integration", integration, external=True)
+                if task["integration_evidence"]["passed"]:
+                    require_retained(engine, integration, task["integration_evidence"])
                 if not task["integration_evidence"]["passed"] or not preserved(task, task["integration_evidence"]):
                     raise Closed("Integration snapshot verification failed")
         results, _ = observations(engine, task["candidate_evidence"], "integration")
@@ -201,23 +249,46 @@ def lifecycle_step(engine):
         if not pending_merge and not task.get("merge_sha"):
             if not candidate_gate(engine):
                 return
+            if needs_integration(engine):
+                require_integration(engine)
         require_evidence(engine, "integration")
         task["candidate_critical_paths"] = [path for path in engine.repo.changed(task["base"], task["head"])
-                                            if path_allowed(path, engine.policy["critical_paths"])]
+                                            if is_critical(path, engine.policy)]
         critical = bool(task["candidate_critical_paths"])
+        severe = approval_findings(engine.state)
         authority = merge_authority(task["risk"], risk_ceiling=engine.goal["risk_ceiling"],
-                                    auto_merge_ceiling=engine.goal["auto_merge_ceiling"], critical=critical)
+                                    auto_merge_ceiling=engine.goal["auto_merge_ceiling"], critical=critical,
+                                    auto_merge_enabled=not severe)
         if authority["blocked"]:
             raise Closed("Hard risk ceiling cannot be approved")
         from .decisions import approval_binding
         binding = approval_binding(engine.state)
         if authority["requires_approval"] and task.get("approval") != binding:
             task.update(approval_required=binding, approval_purpose="candidate-merge")
-            engine.hold("Owner approval required for this exact candidate", kind="NEEDS_DECISION", approvable=True)
+            reason = "Owner approval required for this exact candidate"
+            if severe:
+                reason += " after a high or critical finding on this item"
+            engine.hold(reason, kind="NEEDS_DECISION", approvable=True)
             return
-        result = engine.store.effect("merge", {"base": task["base"], "head": task["head"], "approval": task.get("approval")},
-            lambda identity: {"sha": engine.github.merge(task["pr"]["number"], task["base"], task["head"])
-                if engine.github else engine.repo.merge_local(task["base"], task["head"], identity)})
+        intent = {"base": task["base"], "head": task["head"], "approval": task.get("approval")}
+        if engine.github:
+            intent["pr"] = task["pr"]["number"]
+            prepared = None
+
+            def prepare():
+                nonlocal prepared
+                prepared = engine.github.prepare_merge(intent["pr"], intent["base"], intent["head"], fresh=True)
+
+            def perform(_):
+                # Only a new intent was prepared. An unresolved intent must
+                # observe the PR again before any write. Replays use neither.
+                return {"sha": prepared() if prepared else engine.github.merge(
+                    intent["pr"], intent["base"], intent["head"])}
+
+            result = engine.store.effect("merge", intent, perform, prepare=prepare)
+        else:
+            result = engine.store.effect("merge", intent, lambda identity: {
+                "sha": engine.repo.merge_local(task["base"], task["head"], identity)})
         task["merge_sha"] = result["sha"]
         merged = engine.repo.fetch_merge(result["sha"]) if engine.github else result["sha"]
         require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))
@@ -229,7 +300,7 @@ def lifecycle_step(engine):
         require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))
         task["merge_parents"] = engine.repo.parents(merged)
         if engine.github:
-            task["postmerge_checks"] = engine.github.checks(merged)
+            task["postmerge_checks"] = _checks(engine, merged)
             if task["postmerge_checks"].get("action") == "stop":
                 raise Closed("Trusted merged-commit CI evidence is malformed or conflicting")
             if task["postmerge_checks"].get("action") == "repair":
@@ -240,6 +311,8 @@ def lifecycle_step(engine):
             if not task["postmerge_checks"]["passed"]:
                 raise ExternalPending(f"Waiting for exact merged-commit trusted checks ({task['postmerge_checks'].get('status', 'pending')})")
         receipt = observe(engine, phase, merged, external=True)
+        if receipt["passed"]:
+            require_retained(engine, merged, receipt)
         if not receipt["passed"] or not preserved(task, receipt) or not frozen_intact(engine, merged):
             engine.hold("Merged commit failed independent verification; next item is blocked", verification_receipt=receipt)
             return
@@ -248,20 +321,12 @@ def lifecycle_step(engine):
         if not obligations["complete"]:
             engine.hold("Post-merge acceptance is incomplete", verification_receipt={"receipt": receipt, "obligations": obligations})
             return
-        # Revalidate prior item evidence on this final product revision. Completion
-        # of one item may not hide a later regression in an earlier item.
-        for previous in engine.state["archive"]:
-            if previous.get("phase") != "done":
-                continue
-            old_item = next(item for item in engine.goal["items"] if item["id"] == previous["id"])
-            for edit in previous["frozen_tests"]["edits"]:
-                if engine.repo.read(merged, edit["path"]) != edit["content"].encode():
-                    raise Closed("Previously retained regression assertions changed")
-            for criterion in criteria(old_item):
-                if criterion["kind"] == "documentation" and not all(bool((engine.repo.read(merged, path) or b"").strip()) for path in criterion["paths"]):
-                    raise Closed("Previously accepted documentation disappeared")
+        # frozen_intact just checked the edited bytes at this immutable SHA.
+        tree = engine.repo.tree(merged)
+        task["frozen_entries"] = {edit["path"]: list(tree[edit["path"]]) for edit in task["frozen_tests"]["edits"]}
         task.update(postmerge_evidence=receipt, acceptance=evidence, obligations=obligations)
         engine.state["criteria"][task["id"]] = results
+        engine.state["criteria_head"] = merged
         engine.state["cli_cases"] = {key: row["passed"] for key, row in receipt["cli"].items()}
         require_evidence(engine, "postmerge")
         engine.advance()
