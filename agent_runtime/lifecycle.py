@@ -183,12 +183,15 @@ def refresh_base(engine, observed):
 def _checks(engine, head):
     """Count observed wait between polls of the same CI gate, including restarts."""
     result = engine.github.checks(head)
+    # Conflicting or malformed observations cannot advance any counters.
+    if result.get("action") == "stop":
+        return result
     state, phase = engine.state, engine.task["phase"]
     now = int(engine.clock())
     previous = state.pop("ci_wait", None)
     if previous and (previous["head"], previous["phase"]) == (head, phase):
         state["ci_wait_seconds"] = state.get("ci_wait_seconds", 0) + max(0, now - previous["at"])
-    if not result["passed"] and result.get("action") not in {"repair", "stop"}:
+    if not result["passed"] and result.get("action") != "repair":
         state["ci_wait"] = {"head": head, "phase": phase, "at": now}
     return result
 
