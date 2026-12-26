@@ -47,9 +47,9 @@ class RetainedEvidenceTests(unittest.TestCase):
         self.repo.text("update-ref", "refs/heads/main", moved, before)
         return moved
 
-    def assert_blocked(self, expected, before):
+    def assert_blocked(self, expected, before, *, status="BLOCKED_POLICY"):
         result = self.drive()
-        self.assertEqual(result["status"], "BLOCKED_POLICY", result)
+        self.assertEqual(result["status"], status, result)
         self.assertIn(expected, result["reason"])
         self.assertEqual(self.repo.resolve("main"), before)
         self.assertNotIn("goal_evidence", self.engine.state)
@@ -145,11 +145,24 @@ class RetainedEvidenceTests(unittest.TestCase):
     def test_final_branch_movement_does_not_inherit_the_last_observation(self):
         self.start()
         self.drive(completed=2, phase="reconcile")
+        observed = self.engine.state["criteria_head"]
         before = self.advance_main({"app.py": (self.product / "app.py").read_text()})
-        self.assert_blocked("base moved", before)
+        self.assert_blocked(f"Base branch moved to {before}, which does not keep the goal", before, status="WAITING_EXTERNAL")
+        self.assertEqual(self.engine.state["criteria_head"], observed)
         self.assertNotIn("replan", decision_document(self.engine.state)["actions"])
         with self.assertRaisesRegex(Closed, "Merged work"):
             action(self.engine.root, "replan")
+
+    def test_final_branch_movement_is_observed_once_and_completes_for_the_new_tip(self):
+        self.start()
+        self.drive(completed=2, phase="reconcile")
+        calls, observe = len(self.engine.reasoning.calls), self.engine.verification.observe
+        moved = self.advance_main({"README.md": "Additional instructions\n"})
+        with patch.object(self.engine.verification, "observe", side_effect=observe) as observation:
+            self.assertEqual(self.drive()["status"], "COMPLETED")
+        self.assertEqual([call.args[1] for call in observation.call_args_list], [moved])
+        self.assertEqual(self.engine.state["criteria_head"], moved)
+        self.assertEqual(len(self.engine.reasoning.calls), calls)
 
     def test_postmerge_skip_never_advances_criteria_or_completed_ledger(self):
         self.start()
@@ -165,14 +178,19 @@ class RetainedEvidenceTests(unittest.TestCase):
             return receipt
 
         with patch.object(self.engine.verification, "observe", skipped):
-            self.assert_blocked("TASK1:test_value", before)
+            self.assert_blocked("Merged commit failed independent verification", before, status="FAILED")
         self.assertEqual(self.engine.task["resume_phase"], "postmerge")
-        self.assertNotIn("replan", decision_document(self.engine.state)["actions"])
+        decision = decision_document(self.engine.state)
+        self.assertNotIn("replan", decision["actions"])
+        self.assertIn("reverify", decision["actions"])
         with self.assertRaisesRegex(Closed, "Merged work"):
             action(self.engine.root, "replan")
         self.assertEqual(self.engine.task["merge_sha"], before)
         self.assertEqual(self.engine.state["criteria_head"], prior)
         self.assertEqual(self.engine.state["completed"], ["TASK-1"])
+        # The skip was an external cause. The same merge can prove itself in a new observation.
+        action(self.engine.root, "reverify", decision["reverification_binding"])
+        self.assertEqual(self.drive()["status"], "COMPLETED")
 
     def test_completed_integration_obligation_applies_to_subsequent_items_only(self):
         spec = goal(two=True)

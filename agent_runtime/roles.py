@@ -118,10 +118,8 @@ def apply_step(engine):
     edits = output["edits"]
     scope = edit_scope(policy, tester=tester)
     working_set = None if tester else task["working_set"]
-    # Reject a deterministic authority/shape violation before dispatch: once
-    # store.effect() marks this pending, only reconcile can clear it, and
-    # reconcile just replays this same call -- a proposal that will always
-    # fail the same way would wedge recovery with no replan/cancel escape.
+    # Reject a deterministic authority/shape violation before dispatch. The
+    # commit itself would be refused in the same way at every repetition.
     if not (not edits and tester):
         engine.repo.validate_edits(task["head"], edits, **scope,
             working_set=working_set, additions_only=tester, maximum=policy["limits"]["edit_bytes"])

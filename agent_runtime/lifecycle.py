@@ -1,10 +1,11 @@
 """Observed verification, staged acceptance, exact publication and completion."""
 from __future__ import annotations
 
-from control_plane_core import (acceptance_evidence, completion_transition, evaluate_obligations,
+from control_plane_core import (CoreError, acceptance_evidence, completion_transition, evaluate_obligations,
     fingerprint, merge_authority, require_merge_identity, require_revision_identity,
     test_criteria, test_failure_kind, verification_transition)
 from .contracts import criteria
+from .github import refusals_wait
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
 from .verification import ObservationRejected
@@ -14,8 +15,8 @@ from .authorization import approval_findings, work_gate
 from .retained import needs_integration, require_integration, require_retained
 
 
-def observe(engine, phase, head, *, external=False):
-    task = engine.task
+def observe(engine, phase, head, *, external=False, task=None):
+    task = task or engine.task
     request = {"phase": phase, "head": head, "base": task["base"], "spec_hash": task["spec_hash"], "external": external}
     if task.get("reverifications"):
         request["reverification"] = task["reverifications"]
@@ -157,6 +158,14 @@ def candidate_gate(engine):
     require_evidence(engine)
     current = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
     if current != task["base"] or task.get("base_refresh"):
+        if task.get("pr"):
+            # The base may have moved because this very pull request was merged.
+            merged = engine.github.merged(task["pr"]["number"], task["pr"]["head"])
+            if merged and task["phase"] == "merge":
+                raise ExternalPending("The pull request has just been merged; the next step records it")
+            if merged:
+                raise Closed(f"Pull request {task['pr']['number']} was merged outside this run as {merged}; "
+                             "cancel settles that merge and ends the run")
         refresh_base(engine, current)
         return False
     return True
@@ -168,6 +177,8 @@ def refresh_base(engine, observed):
         if task.get("base_refreshes", 0) >= engine.policy["limits"]["repairs"]:
             raise Closed("Base refresh budget exhausted")
         if engine.repo.command("merge-base", "--is-ancestor", task["head"], observed, check=False).returncode == 0:
+            if task.get("pr"):
+                raise ExternalPending("The base branch already contains this candidate; waiting until GitHub shows the merge")
             raise Closed("Base moved into candidate history without a verified owned merge")
         task["base_refresh"] = {"head": task["head"], "base": task["base"], "target": observed}
         engine.store.save()
@@ -178,6 +189,28 @@ def refresh_base(engine, observed):
                 base_refreshes=task.get("base_refreshes", 0) + 1)
     transition(engine, {"kind": "base_changed"})
     task.pop("base_refresh")
+
+
+def require_own_merge(engine, merged):
+    """Evidence exists only for the merge of the verified base and candidate."""
+    task = engine.task
+    try:
+        require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))
+    except CoreError as exc:
+        raise Closed(f"Merge {merged} does not join the verified base and candidate, so this run cannot prove it") from exc
+
+
+def merge_outcome(engine):
+    """Learn from the pull request whether this candidate is merged, never from an error message.
+
+    None means: decide again from the current base, checks, rules and approval. An unanswered
+    request for a pull request that is still open had no effect. If it takes effect later after
+    all, GitHub merges this exact head once and refuses the next request.
+    """
+    merged = engine.github.merged(engine.task["pr"]["number"], engine.task["head"])
+    if not merged and (engine.state.get("pending") or {}).get("kind") == "merge":
+        engine.store.release("the pull request is not merged")
+    return merged
 
 
 def _checks(engine, head):
@@ -196,6 +229,7 @@ def _checks(engine, head):
     return result
 
 
+@refusals_wait()
 def lifecycle_step(engine):
     task, phase = engine.task, engine.task["phase"]
     if (phase not in {"baseline", "postmerge", "done"}
@@ -205,12 +239,15 @@ def lifecycle_step(engine):
     if phase in {"baseline", "verify", "independent_baseline", "independent_verify"}:
         verification_step(engine)
     elif phase == "publish":
-        if not candidate_gate(engine):
+        # An unanswered publication is finished first. A moved base then refreshes the same pull request.
+        if (engine.state.get("pending") or {}).get("kind") != "publish" and not candidate_gate(engine):
             return
         if engine.github:
-            branch = "agent/" + engine.state["run_id"] + "/" + task["id"] + "/" + str(task["attempt"])
+            # Saved together with the intent: from now on, leaving this attempt means asking GitHub.
+            task["branch"] = branch = "agent/" + engine.state["run_id"] + "/" + task["id"] + "/" + str(task["attempt"])
             task["pr"] = engine.store.effect("publish", {"head": task["head"], "base": task["base"], "branch": branch},
-                lambda _: engine.github.publish(engine.repo, branch, task["base"], task["head"], engine.item()["description"]))
+                lambda _: engine.github.publish(engine.repo, branch, task["base"], task["head"], engine.item()["description"],
+                                                (task.get("pr") or {}).get("number")))
         engine.advance()
     elif phase == "ci":
         if not candidate_gate(engine):
@@ -225,12 +262,12 @@ def lifecycle_step(engine):
             if not task["ci_evidence"]["passed"]:
                 raise ExternalPending(f"Waiting for exact candidate trusted checks ({task['ci_evidence'].get('status', 'pending')})")
             if needs_integration(engine):
-                pull = engine.github.pull(task["pr"]["number"])
-                engine.github.identity(pull, task["base"], task["head"])
+                pull = engine.github.exact_pull(task["pr"]["number"], task["head"])
                 if pull.get("mergeable") is not True or not pull.get("merge_commit_sha"):
                     raise ExternalPending("Waiting for an exact integration merge")
                 integration = engine.repo.fetch_merge(pull["merge_commit_sha"])
-                require_merge_identity(task["base"], task["head"], engine.repo.parents(integration))
+                if engine.repo.parents(integration) != [task["base"], task["head"]]:
+                    raise ExternalPending("GitHub prepared the integration merge for another base; waiting for a current one")
                 task["integration_evidence"] = observe(engine, "integration", integration, external=True)
                 if task["integration_evidence"]["passed"]:
                     require_retained(engine, integration, task["integration_evidence"])
@@ -244,9 +281,12 @@ def lifecycle_step(engine):
         require_evidence(engine, "integration")
         engine.advance()
     elif phase == "merge":
-        # An uncertain remote merge must be reconciled before comparing a now-moved base.
-        pending_merge = (engine.state.get("pending") or {}).get("kind") == "merge"
-        if not pending_merge and not task.get("merge_sha"):
+        pending = engine.state.get("pending") or {}
+        # A local merge and a recorded answer are replayed from the run directory without a question.
+        replay = task.get("merge_sha") or (pending.get("kind") == "merge" and (
+            not engine.github or engine.store.recorded(pending["id"])))
+        observed = merge_outcome(engine) if engine.github and not replay else None
+        if not replay and not observed:
             if not candidate_gate(engine):
                 return
             if needs_integration(engine):
@@ -277,13 +317,16 @@ def lifecycle_step(engine):
 
             def prepare():
                 nonlocal prepared
-                prepared = engine.github.prepare_merge(intent["pr"], intent["base"], intent["head"], fresh=True)
+                if observed:
+                    return
+                prepared = engine.github.prepare_merge(intent["pr"], intent["head"])
+                if engine.repo.remote_base() != intent["base"]:
+                    raise ExternalPending("Base moved during merge preparation; recheck candidate")
 
             def perform(_):
-                # Only a new intent was prepared. An unresolved intent must
-                # observe the PR again before any write. Replays use neither.
-                return {"sha": prepared() if prepared else engine.github.merge(
-                    intent["pr"], intent["base"], intent["head"])}
+                # Only a new intent was prepared and may be sent. An older one reaches
+                # this point when the pull request is merged. Replays use neither.
+                return {"sha": prepared() if prepared else observed}
 
             result = engine.store.effect("merge", intent, perform, prepare=prepare)
         else:
@@ -291,13 +334,13 @@ def lifecycle_step(engine):
                 "sha": engine.repo.merge_local(task["base"], task["head"], identity)})
         task["merge_sha"] = result["sha"]
         merged = engine.repo.fetch_merge(result["sha"]) if engine.github else result["sha"]
-        require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))
+        require_own_merge(engine, merged)
         task["merge_sha"] = merged
         task["merge_parents"] = engine.repo.parents(merged)
         engine.advance()
     elif phase == "postmerge":
         merged = task["merge_sha"]
-        require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))
+        require_own_merge(engine, merged)
         task["merge_parents"] = engine.repo.parents(merged)
         if engine.github:
             task["postmerge_checks"] = _checks(engine, merged)
@@ -311,11 +354,11 @@ def lifecycle_step(engine):
             if not task["postmerge_checks"]["passed"]:
                 raise ExternalPending(f"Waiting for exact merged-commit trusted checks ({task['postmerge_checks'].get('status', 'pending')})")
         receipt = observe(engine, phase, merged, external=True)
-        if receipt["passed"]:
-            require_retained(engine, merged, receipt)
+        # This hold comes first, because it lets the owner repeat the observation.
         if not receipt["passed"] or not preserved(task, receipt) or not frozen_intact(engine, merged):
             engine.hold("Merged commit failed independent verification; next item is blocked", verification_receipt=receipt)
             return
+        require_retained(engine, merged, receipt)
         results, evidence = observations(engine, receipt, "postmerge")
         obligations = evaluate_obligations(criteria(engine.item()), results, stage="postmerge")
         if not obligations["complete"]:

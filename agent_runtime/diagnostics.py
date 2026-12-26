@@ -73,6 +73,24 @@ def safe_data(value, *, secrets=(), depth=0):
     return safe_text(value, secrets=secrets)
 
 
+_HINTS = {
+    "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
+    "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. Nothing was sent without the credential.",
+    "GITHUB_REFUSED": "Check the GitHub token, its permissions and the repository name. A run in progress repeats the question a bounded number of times.",
+    "GIT_REMOTE_UNAVAILABLE": "Check the network and Git's own credentials for origin. A run in progress repeats the exchange a bounded number of times.",
+    "GIT_PUSH_REFUSED": "Somebody else changed the attempt branch, or a rule of the remote forbids the push. Inspect the branch and its rules.",
+    "GOAL_NOT_KEPT": "The run observes the next commit of the base branch by itself. Use the offered reverify if an external cause made this observation fail, or cancel.",
+    "MODEL_BUDGET_EXHAUSTED": "The owner must decide whether to authorize further work. Replan does not reset this run's lifetime budget.",
+    "DISCOVERY_NOT_SELECTED": "Inspect discovery feedback, eligible IDs and source context. Correct the cause, then replan if the remaining budget permits it.",
+    "CONTEXT_LIMIT": "Inspect context/protocol feedback and omitted files. Remove the cause of repeated requests before a permitted replan.",
+    "RECEIPT_MISSING": "Restore the original receipt from a verified backup; do not invent a result or repeat a recorded effect.",
+    "APPROVAL_REQUIRED": "Review the exact candidate and evidence, then approve its binding or choose a permitted replan/cancel action.",
+    "VERIFICATION_FAILED": "Inspect the failed verification evidence. Use an offered bound reverify after fixing its external cause, or a permitted replan for product changes.",
+    "UNEXPECTED_ERROR": "Use the diagnostic ID, exception chain and stack locations to investigate the controller failure before resuming.",
+    "EXTERNAL_UNAVAILABLE": "Restore the unavailable dependency, then run one tick to observe it again.",
+}
+
+
 def recovery_steps(code, state):
     pending = state.get("pending") or {}
     if code == "APPROVAL_REQUIRED" and (state.get("task") or {}).get("approval_purpose") == "work-plan":
@@ -83,15 +101,18 @@ def recovery_steps(code, state):
         steps = ["Pause this run with the installed controller; pause does not accept the new runtime."] if not state.get("paused") else []
         return steps + ["Resolve pending effects using the original runtime, if present. Then use upgrade at a quiescent boundary.",
                         "Upgrade requires no active task, or --suspend for an eligible unchanged held attempt. Continue only after the upgrade succeeds."]
+    leaving = (["The run ends as soon as its pull request or merge is settled. Repeat cancel to end it now; the reason then names what stays open or unverified."]
+               if state.get("owner_intent") == "cancel" or state.get("stop_after_merge") else [])
     if code == "TECHNICAL_RETRY_EXHAUSTED":
-        return ["Correct the technical failure, then use explicit continue to renew this exact exhausted retry episode. Pending effects and lifetime budgets are preserved."]
+        return ["Correct the technical failure, then use explicit continue to renew this exact exhausted retry episode. Pending effects and lifetime budgets are preserved."] + leaving
     if pending.get("kind") == "model" and pending.get("dispatch_state") == "not_started":
         return ["This reserved model call was not dispatched. Restore the dependency and retry after the persisted technical deadline; keep the existing reservation."]
     if pending.get("kind") == "model":
         return ["The previous model call may have executed. Inspect its exact pending effect and receipt before continuing.",
                 "Use reconcile-effect with a restored valid receipt. Without a receipt, retry-effect explicitly authorizes another potentially charged call."]
-    if pending:
-        return ["Reconcile the pending external effect before retrying, replanning or upgrading."]
+    if pending or leaving:
+        return ([_HINTS[code]] if code in _HINTS else []) + (leaving or [
+            "Reconcile looks at the pending effect again. Replan and cancel leave it. An upgrade needs it settled first."])
     if code == "RETAINED_EVIDENCE_CHANGED":
         if (state.get("task") or {}).get("merge_sha") or (not state.get("task") and state.get("completed")):
             return ["A prior obligation is no longer proven on the merged revision. Inspect the affected tests and prepare a separately authorized corrective change. Repeating the same merge cannot restore the evidence."]
@@ -99,21 +120,9 @@ def recovery_steps(code, state):
     if code in {"JUNIT_INVALID", "JUNIT_ID_MISSING", "JUNIT_ID_DUPLICATE"}:
         return ["Check the JUnit file selectors. Require a nonempty classname and name, unique together across all selected reports. Disambiguate parameterized cases and exclude duplicate shards.",
                 "Use the offered reverify only after correcting an external cause. Start a new authorized run for a changed policy."]
-    if code in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT", "VERIFICATION_RESULT_TOO_LARGE"} and not pending:
+    if code in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT", "VERIFICATION_RESULT_TOO_LARGE"}:
         return ["Inspect the verifier limits and reduce output or split the suite. A rejected observation cannot prove success. Reverify only when offered and the external cause has been resolved."]
-    hints = {
-        "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
-        "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. No model call was reserved during preparation.",
-        "MODEL_BUDGET_EXHAUSTED": "The owner must decide whether to authorize further work. Replan does not reset this run's lifetime budget.",
-        "DISCOVERY_NOT_SELECTED": "Inspect discovery feedback, eligible IDs and source context. Correct the cause, then replan if the remaining budget permits it.",
-        "CONTEXT_LIMIT": "Inspect context/protocol feedback and omitted files. Remove the cause of repeated requests before a permitted replan.",
-        "RECEIPT_MISSING": "Restore the original receipt from a verified backup; do not invent a result or repeat a recorded effect.",
-        "APPROVAL_REQUIRED": "Review the exact candidate and evidence, then approve its binding or choose a permitted replan/cancel action.",
-        "VERIFICATION_FAILED": "Inspect the failed verification evidence. Use an offered bound reverify after fixing its external cause, or a permitted replan for product changes.",
-        "UNEXPECTED_ERROR": "Use the diagnostic ID, exception chain and stack locations to investigate the controller failure before resuming.",
-        "EXTERNAL_UNAVAILABLE": "Restore the unavailable dependency, then run one tick to observe it again.",
-    }
-    return [hints.get(code, "Inspect the message, exception details and current decision. Correct the cause before choosing an allowed recovery action.")]
+    return [_HINTS.get(code, "Inspect the message, exception details and current decision. Correct the cause before choosing an allowed recovery action.")]
 
 
 def failure_code(exc, kind=None):

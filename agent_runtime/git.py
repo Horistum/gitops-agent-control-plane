@@ -8,8 +8,17 @@ import re
 import tempfile
 
 from control_plane_core import require_merge_identity
-from .io import Closed, digest, run
+from .io import Closed, Unavailable, digest, failure, run
 from .paths import LEGACY, may_write, valid_path
+
+# Git hooks and aliases pass these variables on, and they would point the commands below at the
+# operator's own repository. This is "git rev-parse --local-env-vars" with the namespace and the
+# quarantine of a push, but without GIT_CONFIG_COUNT, which can carry transport settings.
+LOCATION = frozenset({
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
+    "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE"})
 
 
 def safe_path(path):
@@ -24,19 +33,38 @@ def sha(value):
     return value
 
 
+def names_repository(url, slug):
+    """GitHub ignores the letter case of owner and repository names."""
+    return url.lower() in {form.lower() for form in (
+        f"https://github.com/{slug}", f"https://github.com/{slug}.git", f"git@github.com:{slug}.git")}
+
+
+def git_environment():
+    """Keep the operator's identity and transport settings, never their repository."""
+    return {**{key: value for key, value in os.environ.items() if key not in LOCATION},
+            "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
 class GitRepository:
     def __init__(self, directory, branch):
         self.directory, self.branch = Path(directory), branch
 
     def command(self, *args, data=b"", env=None, check=True, limit=8_000_000):
-        environment = os.environ.copy()
-        environment.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1")
-        environment.update(env or {})
         return run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.directory), *args],
-                   data=data, env=environment, check=check, timeout=120, limit=limit)
+                   data=data, env={**git_environment(), **(env or {})}, check=check, timeout=120, limit=limit)
 
     def text(self, *args, **kwargs):
         return self.command(*args, **kwargs).stdout.decode().strip()
+
+    def remote(self, *args):
+        """One exchange with origin. Only a rejected update is an answer; any other failure is an outage."""
+        result = self.command(*args, check=False)
+        if result.returncode:
+            details = failure(result, git_environment()).details
+            # A push that breaks off over HTTP exits like a rejected one. Only the line about the branch differs.
+            if re.search(rb"^!\t[^\t]*\t\[(remote )?rejected\]", result.stdout, re.MULTILINE):
+                raise Closed("The remote refused to update the attempt branch", code="GIT_PUSH_REFUSED", details=details)
+            raise Unavailable("The Git remote did not answer", code="GIT_REMOTE_UNAVAILABLE", details=details)
 
     @classmethod
     def initialize(cls, product, directory, policy):
@@ -49,15 +77,14 @@ class GitRepository:
         if directory.exists():
             raise Closed("Run repository already exists; resume the existing run")
         run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--bare", "--no-hardlinks",
-             "--", str(Path(product).resolve()), str(directory)], timeout=120)
+             "--", str(Path(product).resolve()), str(directory)], env=git_environment(), timeout=120)
         repo = cls(directory, source.branch)
         if repo.resolve(source.branch) != expected:
             raise Closed("Product moved during initialization")
         repo.text("config", "core.hooksPath", "/dev/null")
         if policy["publication"]["kind"] == "github":
-            slug = policy["publication"]["repository"]
             remote = source.text("remote", "get-url", "origin")
-            if remote not in {f"https://github.com/{slug}.git", f"git@github.com:{slug}.git", f"https://github.com/{slug}"}:
+            if not names_repository(remote, policy["publication"]["repository"]):
                 raise Closed("Product origin differs from authorized GitHub repository")
             repo.text("remote", "set-url", "origin", remote)
             repo.text("config", "--unset-all", "remote.origin.fetch", check=False)
@@ -70,7 +97,7 @@ class GitRepository:
         return sha(self.text("rev-parse", "--verify", revision + "^{commit}"))
 
     def remote_base(self):
-        self.text("fetch", "--no-tags", "origin", "refs/heads/" + self.branch)
+        self.remote("fetch", "--no-tags", "origin", "refs/heads/" + self.branch)
         return self.resolve("FETCH_HEAD")
 
     def tree(self, revision):
@@ -136,14 +163,15 @@ class GitRepository:
         for term in terms:
             if not isinstance(term, str) or not 1 <= len(term) <= 200 or "\n" in term or "\0" in term:
                 raise Closed("Search terms must be bounded literal single-line strings")
-            observed = self.command("grep", "-n", "-I", "-F", "-e", term, sha(revision), "--", check=False)
+            observed = self.command("grep", "-n", "-z", "-I", "-F", "-e", term, sha(revision), "--", check=False)
             if observed.returncode not in (0, 1):
                 raise Closed("Source search failed")
             hits = []
-            for line in observed.stdout.decode().splitlines():
-                match = re.match(r"[0-9a-f]{40}:(.+?):([0-9]+):", line)
+            # The matching lines stay bytes: a file may use any encoding. With -z Git does not quote paths.
+            for line in observed.stdout.split(b"\n"):
+                match = re.match(rb"[0-9a-f]{40}:([^\0]+)\0([0-9]+)\0", line)
                 if match:
-                    path, number = safe_path(match[1]), int(match[2])
+                    path, number = safe_path(match[1].decode()), int(match[2])
                     if path not in [row["path"] for row in hits]:
                         hits.append({"path": path, "excerpt": f"{path}#L{max(1, number-12)}-L{number+24}"})
             results[term] = {"matches": hits[:24], "total_files": len(hits), "truncated": len(hits) > 24}
@@ -167,12 +195,8 @@ class GitRepository:
 
     def validate_edits(self, parent, edits, *, allowed, protected, path_syntax=LEGACY,
                        working_set=None, additions_only=False, maximum=1_000_000):
-        """Pure, side-effect-free rejection. Callers dispatch a durable pending
-        effect only for the actual write below; a proposal that fails this
-        check must never mark one, or a deterministic rejection (the same
-        edits will always fail the same way) permanently wedges recovery --
-        reconcile only replays perform(), and replan/cancel refuse to run
-        while a pending effect exists."""
+        """Pure, side-effect-free rejection. Callers check a proposal here first and
+        do not reserve a commit that would be refused in the same way every time."""
         if not isinstance(edits, list) or not edits:
             raise Closed("Edits must be a nonempty array")
         for row in edits:
@@ -209,10 +233,12 @@ class GitRepository:
         with tempfile.TemporaryDirectory(prefix="agent-index-") as temporary:
             env = {"GIT_INDEX_FILE": str(Path(temporary) / "index")}
             self.text("read-tree", sha(parent), env=env)
-            for row in edits:
+            for row in sorted(edits, key=lambda row: not row["delete"]):  # A directory can replace a deleted file.
                 path = row["path"]
                 if row["delete"]:
-                    self.text("update-index", "--force-remove", "--", path, env=env)
+                    # --force-remove needs a work tree, and this repository is bare.
+                    self.command("update-index", "-z", "--index-info", env=env,
+                                 data=f"0 {'0' * 40}\t{path}\0".encode())
                 else:
                     blob = self.text("hash-object", "-w", "--stdin", data=row["content"].encode())
                     mode = tree.get(path, ("100644", ""))[0]
@@ -234,7 +260,9 @@ class GitRepository:
         return commit
 
     def changed(self, base, head):
-        return [safe_path(x.decode()) for x in self.command("diff", "--name-only", "-z", sha(base), sha(head)).stdout.split(b"\0") if x]
+        """Every touched path. A detected rename would hide the path a file was moved from."""
+        output = self.command("diff", "--name-only", "--no-renames", "-z", sha(base), sha(head)).stdout
+        return [safe_path(path.decode()) for path in output.split(b"\0") if path]
 
     def parents(self, commit):
         return self.text("show", "-s", "--format=%P", sha(commit)).split()
@@ -252,6 +280,11 @@ class GitRepository:
         require_merge_identity(base, head, self.parents(merge))
         return merge
 
+    def merged_locally(self, base, head):
+        """The merge of an interrupted merge_local(), if it did move the run-owned base branch."""
+        current = self.resolve(self.branch)
+        return current if current != base and self.parents(current) == [base, head] else None
+
     def refresh_base(self, head, base, effect):
         # merge-tree writes objects without a checkout, hooks or user merge drivers.
         result = self.command("merge-tree", "--write-tree", sha(head), sha(base), check=False)
@@ -265,8 +298,8 @@ class GitRepository:
     def publish_branch(self, branch, head):
         self.text("check-ref-format", "refs/heads/" + branch)
         self.text("update-ref", "refs/heads/" + branch, sha(head))
-        self.text("push", "origin", "refs/heads/" + branch + ":refs/heads/" + branch)
+        self.remote("push", "--porcelain", "--no-follow-tags", "origin", "refs/heads/" + branch + ":refs/heads/" + branch)
 
     def fetch_merge(self, revision):
-        self.text("fetch", "--no-tags", "origin", sha(revision))
+        self.remote("fetch", "--no-tags", "origin", sha(revision))
         return self.resolve(revision)

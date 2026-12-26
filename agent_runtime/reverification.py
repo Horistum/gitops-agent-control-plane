@@ -1,6 +1,6 @@
 """Owner-only re-observation of exact completed verification inputs."""
 from control_plane_core import CoreError, fingerprint
-from control_plane_core.reverification import authority, binding, failed_observation, resume
+from control_plane_core.reverification import MAX_REVERIFICATIONS, authority, binding, failed_observation, resume
 from .io import Closed
 
 
@@ -10,11 +10,20 @@ def current_authority(state):
 
 
 def recovery_binding(state):
-    if (not (state.get("task") or {}).get("verification_recovery")
-            or state.get("pending") or state.get("owner_intent")
+    if (state.get("pending") or state.get("owner_intent")
             or (state.get("technical_recovery") or {}).get("exhausted")):
         return None
+    if completion_recovery(state):
+        return fingerprint({"authority": current_authority(state), "completion": state["completion_recovery"]})
+    if not (state.get("task") or {}).get("verification_recovery"):
+        return None
     return binding(state.get("task") or {}, current_authority(state))
+
+
+def completion_recovery(state):
+    """A finished goal has no task. Its last observation concerns the tip of the base branch."""
+    record = state.get("completion_recovery")
+    return bool(record and state["status"] == "WAITING_EXTERNAL" and record["reverifications"] < MAX_REVERIFICATIONS)
 
 
 def record_failure(engine, phase, receipt):
@@ -24,6 +33,10 @@ def record_failure(engine, phase, receipt):
 def reverify(engine, expected):
     if not expected or recovery_binding(engine.state) != expected:
         raise Closed("Reverification binding is stale, unavailable or exhausted")
+    if completion_recovery(engine.state):
+        engine.state["completion_recovery"]["reverifications"] += 1
+        engine.state.update(status="RUNNING")
+        return
     try:
         result = resume(engine.task, current_authority(engine.state), expected)
     except CoreError as exc:

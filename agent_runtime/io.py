@@ -30,7 +30,7 @@ class Unavailable(ReportedError):
     def __init__(self, *args, retry_after=0, **kwargs):
         if type(retry_after) is not int or retry_after < 0:
             raise ValueError("Retry delay must be a nonnegative integer")
-        self.retry_after = min(retry_after, 3600)
+        self.retry_after = retry_after
         super().__init__(*args, **kwargs)
 
 
@@ -111,6 +111,15 @@ def locked(directory):
         yield
 
 
+def failure(result, env=None):
+    """Report a process that ran and failed. Its raw output stays here."""
+    from .diagnostics import safe_text, secret_values
+    name = Path(result.args[0]).name
+    return Closed(f"{name} exited {result.returncode}; raw output is not public evidence", code="PROCESS_FAILED",
+                  details={"executable": name, "exit_code": result.returncode,
+                           "stderr_excerpt": safe_text(result.stderr.decode("utf-8", "replace"), secrets=secret_values(env))})
+
+
 def run(argv, *, cwd=None, env=None, data=b"", timeout=60, limit=2_000_000, check=True):
     """Drain stdin/stdout/stderr concurrently, enforce bounds, kill descendants."""
     try:
@@ -174,10 +183,7 @@ def run(argv, *, cwd=None, env=None, data=b"", timeout=60, limit=2_000_000, chec
                     stream.close()
     result = subprocess.CompletedProcess(argv, process.returncode, bytes(buffers["out"]), bytes(buffers["err"]))
     if check and result.returncode:
-        from .diagnostics import safe_text, secret_values
-        raise Closed(f"{Path(argv[0]).name} exited {result.returncode}; raw output is not public evidence",
-                     code="PROCESS_FAILED", details={"executable": Path(argv[0]).name, "exit_code": result.returncode,
-                     "stderr_excerpt": safe_text(result.stderr.decode("utf-8", "replace"), secrets=secret_values(env))})
+        raise failure(result, env)
     return result
 
 

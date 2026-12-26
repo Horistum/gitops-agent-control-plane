@@ -11,6 +11,9 @@ from .authorization import approval_binding, approval_findings, risk_exceeded, w
 from .reverification import recovery_binding
 
 
+TERMINAL = {"COMPLETED", "CANCELLED"}
+
+
 def technical_continue_allowed(state):
     """Project the same exact episode check that the owner command executes."""
     try:
@@ -28,14 +31,14 @@ def owner_actions(state, diagnostic=None):
     allowed = ["continue" if state["paused"] else "pause"]
     if technical_continue_allowed(state) and "continue" not in allowed:
         allowed.append("continue")
-    if pending:
-        if not (pending["kind"] == "model" and pending.get("dispatch_state") == "not_started"):
-            allowed.extend(["reconcile-effect", "retry-effect"] if pending["kind"] == "model" else ["reconcile"])
-        return allowed
-    allowed.append("cancel")
+    # Leaving is possible at every point, also with an unanswered effect.
+    if state["status"] not in TERMINAL:
+        allowed.append("cancel")
     if (state.get("technical_recovery") or {}).get("exhausted"):
         return allowed
-    if (task and not task.get("merge_sha") and not risk_exceeded(state)
+    if pending and pending.get("dispatch_state") != "not_started":
+        allowed.extend(["reconcile-effect", "retry-effect"] if pending["kind"] == "model" else ["reconcile"])
+    if (task and not task.get("merge_sha") and not risk_exceeded(state) and state.get("owner_intent") != "cancel"
             and state.get("owner_replans", {}).get(task["id"], 0) < 2
             or can_replan_discovery(state)):
         allowed.append("replan")

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from .paths import path_report
 from .planning import delivery_plan
-from .git import GitRepository
+from .git import GitRepository, names_repository
 from .github import GitHub
 from .io import Closed
 from .reasoning import Reasoning
@@ -36,9 +36,7 @@ def diagnose(policy, goal, *, junit_root=None):
         probes["github_governance"] = lambda: GitHub(policy["publication"], policy["base_branch"]).preflight()
         def git_read():
             repo = GitRepository(policy["product"], policy["base_branch"])
-            slug = policy["publication"]["repository"]
-            if repo.text("remote", "get-url", "origin") not in {
-                    f"https://github.com/{slug}", f"https://github.com/{slug}.git", f"git@github.com:{slug}.git"}:
+            if not names_repository(repo.text("remote", "get-url", "origin"), policy["publication"]["repository"]):
                 raise Closed("Git origin differs from authorized repository")
             repo.text("ls-remote", "--exit-code", "origin", "refs/heads/" + policy["base_branch"])
             return {"read": "passed", "write": "not_checked", "credentials": "git-transport"}

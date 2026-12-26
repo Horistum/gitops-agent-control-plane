@@ -1,7 +1,7 @@
 """Revalidate completed items against the exact product being considered."""
-from control_plane_core import fingerprint, require_merge_identity, require_revision_identity
+from control_plane_core import CoreError, fingerprint, require_merge_identity, require_revision_identity
 
-from .io import Closed
+from .io import Closed, ExternalPending
 
 
 def needs_integration(engine):
@@ -87,10 +87,30 @@ def require_integration(engine):
 
 
 def require_goal_revision(engine):
-    """Never project historical booleans onto another branch tip at completion."""
+    """Never project historical booleans onto another branch tip: observe that tip once.
+
+    Other people may commit after the last merge. Their revision is verified like a candidate,
+    without a model call. One that does not keep the goal completes nothing and ends nothing:
+    the run waits for a newer tip, and its owner can have this one observed again.
+    """
     head = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
-    state = engine.state
-    if head != state["base"] or head != state.get("criteria_head"):
-        _reject(state["completed"][-1], "base moved after final verification", head)
-    last = state["archive"][-1]
-    require_retained(engine, head, last["postmerge_evidence"])
+    state, last = engine.state, engine.state["archive"][-1]
+    if head == last["merge_sha"]:
+        require_retained(engine, head, last["postmerge_evidence"])
+        return
+    recovery = state.get("completion_recovery") or {}
+    if recovery.get("head") != head:
+        recovery = {"head": head, "reverifications": 0}
+    from .lifecycle import observe
+    try:
+        if engine.repo.command("merge-base", "--is-ancestor", last["merge_sha"], head, check=False).returncode:
+            _reject(last["id"], "its verified merge is no longer part of the base branch", head)
+        receipt = observe(engine, "completion", head, external=True,
+                          task={**last, "reverifications": recovery["reverifications"]})
+        require_retained(engine, head, receipt)
+    except (Closed, CoreError) as exc:
+        state["completion_recovery"] = {**recovery, "reason": str(exc)}
+        raise ExternalPending(f"Base branch moved to {head}, which does not keep the goal ({exc}); waiting for a newer tip",
+                              code="GOAL_NOT_KEPT", details={"head": head}) from exc
+    state.pop("completion_recovery", None)
+    state.update(base=head, criteria_head=head, cli_cases={key: row["passed"] for key, row in receipt["cli"].items()})

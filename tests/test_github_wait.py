@@ -12,8 +12,8 @@ from agent_runtime.decisions import owner_actions
 from agent_runtime.git import GitRepository
 from agent_runtime.github import GitHub
 from agent_runtime.io import Closed, Unavailable, digest, run
+from github_double import GitHubDouble
 from runtime_support import InProcessProvider, build_product, goal, policy
-from test_operational_adapters import FakeGitHubService
 
 
 PUBLICATION = {"repository": "owner/product", "token_env": "UNUSED",
@@ -62,7 +62,7 @@ class MergeReadinessTests(unittest.TestCase):
         product, remote = root / "product", root / "remote.git"
         build_product(product)
         run(["git", "clone", "--bare", str(product), str(remote)])
-        self.peer = FakeGitHubService(GitRepository(remote, "main"))
+        self.peer = GitHubDouble(GitRepository(remote, "main"))
         self.github = GitHub(PUBLICATION, "main", transport=self.peer)
         self.run_dir = root / "run"
         engine = Controller.start(self.run_dir, policy(product), goal(approval=True), trusted_local=True)
@@ -94,7 +94,7 @@ class MergeReadinessTests(unittest.TestCase):
         return new
 
     def test_waiting_for_review_allows_refresh_and_revokes_old_approval(self):
-        self.peer.pr["mergeable_state"] = "blocked"
+        self.peer.review_missing = True
         self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
         self.restart()
         self.assertIsNone(self.engine.state["pending"])
@@ -103,7 +103,7 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.engine.tick()["phase"], "baseline")
         self.assertEqual(self.engine.task["base"], new)
         self.assertNotIn("approval", self.engine.task)
-        self.peer.pr["mergeable_state"] = "clean"
+        self.peer.review_missing = False
         second = self.approval()
         self.assertNotEqual(second, self.first)
         with self.assertRaises(Closed):
@@ -114,14 +114,23 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.peer.merges, 1)
 
     def test_move_between_candidate_gate_and_readiness_has_no_pending_write(self):
-        original_pull = self.github.pull
+        original_pull, reads = self.github.pull, []
 
-        def move_before_read(number):
-            self.move_base()
+        def move_before_readiness(number):
+            reads.append(number)
+            if len(reads) == 2:  # The first read has asked whether the candidate is merged.
+                self.move_base()
             return original_pull(number)
 
-        with patch.object(self.github, "pull", side_effect=move_before_read):
-            self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
+        with patch.object(self.github, "pull", side_effect=move_before_readiness):
+            self.assert_no_write_for_a_moved_base()
+
+    def test_move_during_the_readiness_check_has_no_pending_write(self):
+        with patch.object(self.github, "governance", side_effect=self.move_base):
+            self.assert_no_write_for_a_moved_base()
+
+    def assert_no_write_for_a_moved_base(self):
+        self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
         self.assertIsNone(self.engine.state["pending"])
         self.assertEqual(self.engine.tick()["phase"], "baseline")
         self.assertEqual(self.peer.merges, 0)
@@ -145,6 +154,19 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.engine.tick()["phase"], "postmerge")
         self.assertEqual(self.peer.merges, 1)
 
+    def test_a_refusal_keeps_the_candidate_and_the_whole_delay_of_github(self):
+        refusal = Closed("GitHub retry delay exceeds the limit", code="GITHUB_REFUSED",
+                         details={"http_status": 429, "retry_after": 7200})
+        with patch.object(self.github, "pull", side_effect=refusal):
+            self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
+        self.restart()
+        self.assertEqual(self.engine.state["technical_recovery"]["next_attempt"], 7300)
+        self.now = 7299
+        with patch.object(self.github, "api", side_effect=AssertionError("asked before the deadline")):
+            self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
+        self.now = 7300
+        self.assertEqual(self.engine.tick()["phase"], "postmerge")
+
     def test_durable_receipt_replays_without_another_readiness_check(self):
         self.engine.store.after_receipt = Mock(side_effect=Unavailable("interrupted"))
         self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
@@ -156,7 +178,7 @@ class MergeReadinessTests(unittest.TestCase):
             self.assertEqual(self.engine.tick()["phase"], "postmerge")
         self.assertEqual(self.peer.merges, 1)
 
-    def test_uncertain_write_must_reconcile_before_evaluating_a_changed_base(self):
+    def test_uncertain_write_is_settled_by_the_pull_request_before_a_changed_base_counts(self):
         def disconnected(path, method, body):
             if method == "PUT":
                 raise Unavailable("lost connection")
@@ -166,11 +188,13 @@ class MergeReadinessTests(unittest.TestCase):
             self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
         pending = self.engine.state["pending"]
         self.assertEqual(pending["kind"], "merge")
+        self.assertIn("cancel", owner_actions(self.engine.state))
         self.now = self.engine.state["technical_recovery"]["next_attempt"]
         self.move_base()
         self.restart()
-        self.assertEqual(self.engine.tick()["status"], "BLOCKED_POLICY")
-        self.assertEqual(self.engine.state["pending"], pending)
+        self.assertEqual(self.engine.tick()["phase"], "baseline")
+        self.assertIsNone(self.engine.state["pending"])
+        self.assertEqual(self.engine.state["abandoned_effects"],
+                         [{**pending, "released": "the pull request is not merged"}])
+        self.assertNotIn("approval", self.engine.task)
         self.assertEqual(self.peer.merges, 0)
-        with self.assertRaises(Closed):
-            action(self.run_dir, "cancel")

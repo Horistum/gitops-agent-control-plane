@@ -93,7 +93,7 @@ class OperatorExplainTests(unittest.TestCase):
         self.assertIn("model effect is pending", report["summary"])
         self.assertEqual(report["usage"]["unknown_outcomes"], 1)
         actions = {row["id"]: row for row in report["actions"]}
-        self.assertEqual(set(actions), {"pause", "reconcile-effect", "retry-effect"})
+        self.assertEqual(set(actions), {"pause", "cancel", "replan", "reconcile-effect", "retry-effect"})
         self.assertFalse(actions["reconcile-effect"]["enabled"])
         self.assertTrue(actions["retry-effect"]["enabled"])
         self.assertIn("charged", actions["retry-effect"]["condition"])

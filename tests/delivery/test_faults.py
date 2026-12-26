@@ -125,7 +125,7 @@ class FaultTests(DeliveryTestCase):
             with self.subTest(seed=case):
                 self.assert_settled(row)
                 completed += row["status"] == "COMPLETED"
-        self.assertGreater(completed, 30)
+        self.assertGreater(completed, 20)
 
     def test_one_fault_does_not_lose_an_owner_command(self):
         cases = []

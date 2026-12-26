@@ -14,6 +14,8 @@ from .io import Closed, NotDispatched, atomic_json, canonical, digest, read_json
 
 MAX_STATE_BYTES = 64_000_000
 MAX_RECEIPT_BYTES = 8_000_000
+# These write nothing outside the run directory. An interrupted or refused one is a note, not a lock.
+LOCAL_EFFECTS = frozenset({"commit", "negative-control-commit", "refresh-base", "verify"})
 
 
 def _size(value):
@@ -143,13 +145,27 @@ class Store:
             raise Closed("Prior effect receipt differs or cannot be reused")
         return copy.deepcopy(value["output"])
 
+    def recorded(self, identity):
+        return (self.root / "receipts" / (identity + ".json")).exists()
+
+    def release(self, reason):
+        """Drop an intent that nobody has to wait for any more. Its record stays."""
+        pending = self.state["pending"]
+        self.state.setdefault("abandoned_effects", []).append({**pending, "released": reason})
+        self.state["pending"] = None
+        if pending["kind"] not in LOCAL_EFFECTS:
+            self.state["effect_epoch"] += 1  # The same write gets a new identity if it is decided again.
+
     def effect(self, kind, payload, perform, *, prepare=None, recover=None):
         request = self._request(kind, payload)
         identity = fingerprint(request)
         receipt = self.root / "receipts" / (identity + ".json")
         pending = self.state.get("pending")
         if pending and pending["id"] != identity:
-            raise Closed("A different effect remains pending; reconcile it first")
+            if pending["kind"] not in LOCAL_EFFECTS:
+                raise Closed("A different effect remains pending; reconcile it first")
+            self.release("superseded by " + kind)
+            pending = None
         if kind == "model" and pending and not receipt.exists():
             self.recover_model_receipt(identity, recover)
         if receipt.exists():

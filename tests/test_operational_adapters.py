@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import json
 import os
@@ -15,57 +16,22 @@ from agent_runtime.github import GitHub, NoRedirect
 from agent_runtime.io import Closed, Unavailable, canonical, run
 from agent_runtime.reasoning import Reasoning
 from agent_runtime.verification import Verification, junit
+from github_double import GitHubDouble
 from runtime_support import build_product, goal, policy, InProcessProvider
 
 
-class FakeGitHubService:
-    """In-memory HTTP contract peer; Git effects use a real bare remote."""
-    def __init__(self,remote):
-        self.remote=remote; self.pr=None; self.posts=0; self.merges=0
-        self.after_publish_failure=False; self.after_merge_failure=False
-        self.after_close_failure=False; self.closes=0; self.merge_on_close=False
-    def __call__(self,path,method,body):
-        if self.pr and self.pr['state'] == 'open':
-            self.pr['head']['sha'] = self.remote.resolve(self.branch)
-            self.pr['base']['sha'] = self.remote.resolve('main')
-        if path.endswith('/protection'):
-            return {'required_status_checks':{'strict':True,'checks':[{'context':'tests','app_id':15368}]},
-                    'required_pull_request_reviews':{'required_approving_review_count':0},
-                    'required_conversation_resolution':{'enabled':True},'allow_force_pushes':{'enabled':False},
-                    'allow_deletions':{'enabled':False},'enforce_admins':{'enabled':True}}
-        if '/check-runs?' in path:
-            head=path.split('/commits/')[1].split('/')[0]
-            return {'check_runs':[{'id':1,'name':'tests','head_sha':head,'app':{'id':15368},'status':'completed','conclusion':'success'}]}
-        if '/pulls?' in path: return [self.pr] if self.pr else []
-        if path.endswith('/pulls') and method=='POST':
-            self.posts+=1
-            self.branch=body['head']
-            self.pr={'number':1,'html_url':'https://github.com/owner/product/pull/1','state':'open','draft':False,
-                     'head':{'sha':self.remote.resolve(body['head']),'repo':{'full_name':'owner/product'}},
-                     'base':{'sha':self.remote.resolve('main'),'ref':'main','repo':{'full_name':'owner/product'}},
-                     'merged_at':None,'mergeable':True,'mergeable_state':'clean'}
-            if self.after_publish_failure:
-                self.after_publish_failure=False; raise Unavailable('response lost after create')
-            return self.pr
-        if path.endswith('/pulls/1'):
-            if method=='PATCH':
-                self.closes+=1
-                if self.merge_on_close:
-                    self('/repos/owner/product/pulls/1/merge','PUT',{'sha':self.pr['head']['sha'],'merge_method':'merge'})
-                else:
-                    self.pr['state']='closed'
-                if self.after_close_failure:
-                    self.after_close_failure=False; raise Unavailable('response lost after close')
-            return copy.deepcopy(self.pr)
-        if path.endswith('/pulls/1/merge'):
-            assert method=='PUT' and body=={'sha':self.pr['head']['sha'],'merge_method':'merge'}
-            self.merges+=1
-            revision=self.remote.merge_local(self.pr['base']['sha'],self.pr['head']['sha'],'service-merge')
-            self.pr.update(merged_at='2026-01-01T00:00:00Z',merge_commit_sha=revision,state='closed')
-            if self.after_merge_failure:
-                self.after_merge_failure=False; raise Unavailable('response lost after merge')
-            return {'merged':True,'sha':revision}
-        raise AssertionError((path,method,body))
+def lossy(service, method, before=lambda: None):
+    """The first request with this method is carried out, but its answer gets lost."""
+    lost=[]
+    def transport(path,verb,body):
+        if verb!=method: return service(path,verb,body)
+        lost.append(path)
+        if len(lost)>1: return service(path,verb,body)
+        before()
+        with contextlib.suppress(Closed): service(path,verb,body)
+        raise Unavailable('response lost after '+method)
+    transport.requests=lost
+    return transport
 
 
 class OperationalAdapterTests(unittest.TestCase):
@@ -79,23 +45,20 @@ class OperationalAdapterTests(unittest.TestCase):
         run(['git','clone','--bare',str(self.product),str(remote)])
         engine=Controller.start(self.root/'repair-run',self.policy,goal(),trusted_local=True)
         engine.repo.text('remote','set-url','origin',str(remote))
-        service=FakeGitHubService(GitRepository(remote,'main'))
+        service=GitHubDouble(GitRepository(remote,'main'))
         failed=[]
-        def transport(path,method,body):
-            result=service(path,method,body)
-            if '/check-runs?' in path:
-                head=path.split('/commits/')[1].split('/')[0]
-                if not failed: failed.append(head)
-                if head == failed[0]: result['check_runs'][0]['conclusion']='failure'
-            return result
+        def checks(head):
+            if not failed: failed.append(head)
+            return 'failure' if head==failed[0] else 'success'
+        service.checks=checks
         publication={'repository':'owner/product','token_env':'GH_TOKEN','required_checks':[{'name':'tests','app_id':15368}]}
         provider=InProcessProvider()
         for _ in range(100):
-            engine=Controller(engine.root,reasoning=provider,github=GitHub(publication,'main',transport=transport))
+            engine=Controller(engine.root,reasoning=provider,github=GitHub(publication,'main',transport=service))
             result=engine.tick()
-            if result['status']!='RUNNING': break
+            if result['status'] not in {'RUNNING','WAITING_EXTERNAL'}: break
         self.assertEqual(result['status'],'COMPLETED',result)
-        self.assertEqual(service.posts,1); self.assertEqual(service.merges,1)
+        self.assertEqual(len(service.pulls),1); self.assertEqual(service.merges,1)
         self.assertEqual(len([p for p in provider.calls if p['phase']=='tester']),1)
         self.assertEqual(len([p for p in provider.calls if p['phase']=='developer']),2)
         task=engine.state['archive'][0]
@@ -109,23 +72,24 @@ class OperationalAdapterTests(unittest.TestCase):
                 run(['git','clone','--bare',str(self.product),str(remote)])
                 engine=Controller.start(self.root/('run-'+str(merge_on_close)),self.policy,goal(),trusted_local=True)
                 engine.repo.text('remote','set-url','origin',str(remote))
-                service=FakeGitHubService(GitRepository(remote,'main'))
+                service=GitHubDouble(GitRepository(remote,'main'))
+                transport=lossy(service,'PATCH',lambda: service.merge(service.pr) if merge_on_close else None)
                 publication={'repository':'owner/product','token_env':'GH_TOKEN','required_checks':[{'name':'tests','app_id':15368}]}
                 def restore(root):
-                    return Controller(root,reasoning=InProcessProvider(),github=GitHub(publication,'main',transport=service))
+                    return Controller(root,reasoning=InProcessProvider(),github=GitHub(publication,'main',transport=transport))
                 for _ in range(60):
                     engine=restore(engine.root); result=engine.tick()
                     self.assertEqual(result['status'],'RUNNING',result)
                     if result['phase']=='merge': break
                 self.assertEqual(result['phase'],'merge')
-                service.after_close_failure=True; service.merge_on_close=merge_on_close
                 with patch('agent_runtime.actions.Controller',side_effect=restore), self.assertRaises(Unavailable):
                     action(engine.root,'cancel')
                 for _ in range(10):
                     engine=restore(engine.root);result=engine.tick()
                     if result['status']!='RUNNING': break
                 self.assertEqual(result['status'],'CANCELLED',result)
-                self.assertEqual(service.closes,1)
+                self.assertEqual(len(transport.requests),1)
+                self.assertEqual((service.closes,service.merges),(0,1) if merge_on_close else (1,0))
                 self.assertFalse(engine.state.get('pending'))
                 self.assertFalse(engine.state.get('owner_intent'))
                 self.assertEqual(bool(engine.state['completed']),merge_on_close)
@@ -137,24 +101,24 @@ class OperationalAdapterTests(unittest.TestCase):
         run(['git','clone','--bare',str(self.product),str(remote)])
         engine=Controller.start(self.root/'run',self.policy,goal(),trusted_local=True)
         engine.repo.text('remote','set-url','origin',str(remote))
-        service=FakeGitHubService(GitRepository(remote,'main'))
-        service.after_publish_failure=service.after_merge_failure=True
+        service=GitHubDouble(GitRepository(remote,'main'))
+        transport=lossy(lossy(service,'POST'),'PUT')
         publication={'repository':'owner/product','token_env':'GH_TOKEN','required_checks':[{'name':'tests','app_id':15368}]}
         provider=InProcessProvider()
-        waiting=0; clock=1000
+        waiting=[]; clock=1000
         for _ in range(100):
-            engine=Controller(engine.root,reasoning=provider,github=GitHub(publication,'main',transport=service),
+            engine=Controller(engine.root,reasoning=provider,github=GitHub(publication,'main',transport=transport),
                               clock=lambda: clock)
             result=engine.tick()
             if result['status']=='WAITING_EXTERNAL':
-                waiting+=1
+                waiting.append(result['reason'])
                 clock=engine.state.get('technical_recovery', {}).get('next_attempt', clock + 1)
                 continue
             if result['status']!='RUNNING':break
         self.assertEqual(result['status'],'COMPLETED',result)
-        self.assertEqual(service.posts,1)
+        self.assertEqual(len(service.pulls),1)
         self.assertEqual(service.merges,1)
-        self.assertEqual(waiting,2)
+        self.assertEqual(waiting,['response lost after POST','response lost after PUT'])
         task=engine.state['archive'][0]
         self.assertEqual(task['postmerge_checks']['sha'],task['merge_sha'])
         self.assertEqual(task['postmerge_evidence']['head'],task['merge_sha'])

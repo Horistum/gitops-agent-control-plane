@@ -41,7 +41,7 @@ COMMAND_HELP = {
     "reconcile-effect": "Consume the original receipt of an exact pending model call; no new call.",
     "retry-effect": "Abandon an uncertain model call and allow a replacement; possible duplicate cost.",
     "replan": "Retire the current attempt and plan again within the existing budget.",
-    "cancel": "Retire unmerged work; merged work still requires postmerge verification.",
+    "cancel": "End the run: close its open pull request and verify a merge that already took place.",
     "upgrade": "Accept new runtime bytes only at a paused, quiescent boundary.",
 }
 
@@ -152,6 +152,10 @@ def action_guidance(store, decision):
             condition = "Re-observe this exact failed verification after correcting its external cause. All lifetime budgets and old receipts are preserved."
         elif name == "replan":
             condition = "Inspect the failure and correct its cause first. The model budget is not reset."
+        elif name == "cancel":
+            condition = ("Repeating cancel ends the run now. The reason then names what stays open or unverified."
+                         if state.get("owner_intent") == "cancel" or state.get("stop_after_merge") else
+                         "Closes an open pull request, or verifies a merge that already took place, before the run ends. A second cancel ends it at once.")
         elif name == "continue":
             condition = ("Explicitly renews this exhausted technical retry episode while preserving its pending effect and lifetime budgets."
                          if technical_continue else "Only removes pause. A hold still requires its own recovery action.")
@@ -226,7 +230,7 @@ def explanation_document(store, limit=10):
         message = ("A reserved model call was not dispatched. Retry after its persisted technical deadline."
                    if state["pending"].get("dispatch_state") == "not_started" else
                    "A model effect is pending. Its outcome must be established from the original receipt before continuing."
-                   if receipt else "A replay-safe non-model effect is pending and must be reconciled.")
+                   if receipt else "A replay-safe non-model effect is pending. The next step reconciles it.")
     if state["paused"]:
         message = "Advancement is paused. " + message
     guidance = recovery_steps((diagnostic or {}).get("code"), state) if diagnostic or state.get("pending") else []

@@ -96,9 +96,14 @@ class Controller:
         self.state.update(status=status, reason=safe_text(reason))
         self.state["diagnostic"] = record(self.root, self.state, exc=exc, message=reason,
                                           operation="tick", phase=phase, kind=status)
-        if self.task:
-            self.task.update(resume_phase=self.task["phase"], phase="await_human", hold_kind=kind,
-                             approvable=approvable, retryable=False)
+        if self.task and self.state.get("stop_after_merge"):
+            # The owner is leaving. Name the unproven merge instead of asking for one more decision.
+            from .actions import retire
+            retire(self, "cancel", f"Merge {self.task['merge_sha']} is not verified: {reason}")
+        elif self.task:
+            held = self.task["phase"] == "await_human"  # A refused owner command does not hide the original hold.
+            self.task.update(resume_phase=self.task["resume_phase" if held else "phase"], phase="await_human",
+                             hold_kind=kind, approvable=approvable, retryable=False)
             self.task.pop("verification_recovery", None)
             if verification_receipt is not None:
                 from .reverification import record_failure

@@ -20,10 +20,11 @@ def technical_failure(engine, exc, now):
                      + "; provider failure: " + str(exc), code="MODEL_OUTCOME_UNKNOWN",
                      details=getattr(exc, "details", {})) from exc
     category = "not_dispatched" if isinstance(exc, NotDispatched) else "transport"
-    previous = state.get("technical_recovery", {})
-    decision = technical_recovery(previous, now=now, failure_kind=category,
-                                  retry_after=getattr(exc, "retry_after", 0))
+    previous, delay = state.get("technical_recovery", {}), getattr(exc, "retry_after", 0)
+    decision = technical_recovery(previous, now=now, failure_kind=category, retry_after=min(delay, 3600))
     state["technical_recovery"] = {**decision["checkpoint"],
+        # The core bounds its own delay. A longer deadline of the provider is not shortened.
+        "next_attempt": max(decision["checkpoint"]["next_attempt"], now + delay),
         "policy_hash": state["policy_hash"], "runtime_hash": state["runtime_hash"],
         "pending_id": (pending or {}).get("id")}
     return decision
@@ -68,7 +69,8 @@ def task_recovery(state):
     if "context_rounds" in policy_limits:
         limits["max_context_rounds"] = policy_limits["context_rounds"]
     diagnostic = state.get("diagnostic") or {}
-    view = {**task, "pending": state.get("pending"), "agent_calls": state["model_calls"],
+    # An unanswered effect does not keep the owner in the attempt. Only an earlier cancel does.
+    view = {**task, "pending": state.get("owner_intent") == "cancel", "agent_calls": state["model_calls"],
             "owner_replans": state.get("owner_replans", {}).get(task.get("id"), 0),
             "failure_code": diagnostic.get("code", task.get("failure_code"))}
     if risk_exceeded(state):

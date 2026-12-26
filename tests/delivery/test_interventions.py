@@ -7,6 +7,7 @@ from io import BytesIO
 import os
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from harness import Delivery, DeliveryTestCase, InProcessProvider, Store, Unavailable, usage_report
 from test_situations import CLEAN_PASS, MOVED_BASE
@@ -104,6 +105,20 @@ class OwnerTests(DeliveryTestCase):
         run.drive(limit=3)
         run.down = False
         self.assert_cancelled(run)
+
+    def test_cancel_respects_the_time_that_github_names(self):
+        run = self.waiting_for_checks()
+
+        def limit():
+            raise HTTPError("pulls", 429, "limited", {"Retry-After": "300"}, BytesIO(b"{}"))
+
+        run.disturb("GET pulls", limit)
+        self.assertIn("refused", run.act("cancel"))
+        asked, due = len(run.contacts), run.now + 300
+        self.assertEqual(run.tick()["technical_recovery"]["next_attempt"], due)
+        self.assertEqual(len(run.contacts), asked)
+        self.assert_cancelled(run)
+        self.assertEqual(run.now, due)
 
     def test_repeating_cancel_ends_the_run_and_names_what_is_left(self):
         for stage, left in (("ci", "Pull request 1 may still be open"), ("publish", "may have an open pull request")):
