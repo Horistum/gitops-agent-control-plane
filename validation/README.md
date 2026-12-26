@@ -4,10 +4,11 @@ Generate reports from the exact revision being evaluated. Historical consumer
 reports are not current release certification and may contain private product
 identities; keep them in the consumer's private audit storage.
 
-The public baseline is `./scripts/agentctl validate`, the actual rootless Podman
-CI job, the installed operational lifecycle, and the publication source/package
-checks. Reports must identify the commit, tools, tests, outcome, known limits,
-and whether providers are controlled peers or live services.
+The public baseline is `./scripts/agentctl validate`, the interrupted deliveries in
+`tests/delivery`, the actual rootless Podman CI job, the installed operational
+lifecycle, and the publication source/package checks. Reports must identify the
+commit, tools, tests, outcome, known limits, and whether providers are controlled
+peers or live services.
 
 `python3 scripts/check_distribution.py --output /absolute/private-audit/package-check`
 records source/wheel hashes, backend version, license checks, installation and

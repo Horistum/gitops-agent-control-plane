@@ -41,9 +41,9 @@ making a decision.
 | Review candidate and evidence | decision | Exact decision; does not approve anything |
 | Approve the displayed candidate | approve --binding ... --decision-hash ... | Authorizes only the matching candidate and decision |
 | Advance once / drive until stopped | tick / resume | Executes ready work; does not clear a hold or pause |
-| Remove a pause | continue | Unpauses; a blocked hold still needs its own recovery |
+| Remove a pause, or ask again after exhausted technical attempts | continue | Unpauses and renews the attempts; any other hold still needs its own recovery |
 | Re-observe failed verification | reverify --binding ... | Repeats completed verification on unchanged source, scope and frozen tests |
-| Look at a pending non-model effect again now | reconcile | Skips the retry delay of a replay-safe effect; follow with a tick |
+| Look at a pending non-model effect again now | reconcile | Skips the wait for the next attempt; follow with a tick |
 | Recover a pending model result | reconcile-effect --binding ... | Requires the original receipt; no replacement call |
 | Explicitly replace an uncertain model call | retry-effect --binding ... | May incur duplicate cost; retains the lifetime budget |
 | Retire an attempt and plan again | replan | Closes its open PR first; requires remaining authority/budget |
@@ -67,11 +67,12 @@ Each command's `--help` explains its scope. Existing names remain supported.
 Top-level `head` identifies the candidate or observed discovery/base.
 `merge_sha` identifies the active or latest archived merge. In local publication,
 the verified merged result lives in `product.git`. With GitHub publication, the
-local ref is the controller's local observation; this read does not check the
-current remote. For example, using the repository path and base ref from the report:
+local ref stays at the base from which the latest item started; this read does not
+check the current remote. In both cases the merge commit shows the result. For example,
+using the repository path and the merge commit from the report:
 
 ```bash
-git --git-dir /absolute/agent-runs/my-goal/product.git show refs/heads/main:app.py
+git --git-dir /absolute/agent-runs/my-goal/product.git show MERGE_SHA:app.py
 ```
 
 Before a run starts, `doctor` checks policy dependencies; it has no run-owned

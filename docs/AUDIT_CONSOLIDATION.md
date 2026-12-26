@@ -29,8 +29,8 @@ artifact extensions remain mandatory when those artifacts exist.
 
 `agent_runtime.recovery.task_recovery` maps the same operational state to the
 shared core for status, decision projection and the actual retry command. It
-passes the configured context limit, lifetime model-call usage, pending effect,
-recorded owner replan count and current failure code. The shared core recognizes
+passes the configured context limit, lifetime model-call usage, an already saved
+cancel, recorded owner replan count and current failure code. The shared core recognizes
 `CONTEXT_LIMIT` as exhaustion in addition to the existing consumer codes.
 
 The controller's independent `retryable=False` policy hold remains in place.

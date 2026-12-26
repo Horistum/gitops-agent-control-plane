@@ -89,7 +89,7 @@ The graph describes successful advancement. These events can interrupt it:
 | Base changes before merge | baseline is repeated; stale evidence/approval is invalidated |
 | Owner approval required or policy/protocol violation | Held state; explain shows the original phase and the allowed recovery |
 | External dependency unavailable | WAITING_EXTERNAL, normally retaining the execution phase |
-| Uncertain model effect | Held for its original receipt or an explicit potentially charged retry |
+| Uncertain model effect | Held for its original receipt, an explicit potentially charged retry, a replan or a cancel |
 | Pause | Orthogonal stop flag; it does not itself clear a hold |
 
 The actual controller may also repair protocol/context responses within its

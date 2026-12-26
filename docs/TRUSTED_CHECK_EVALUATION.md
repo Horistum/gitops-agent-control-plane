@@ -21,9 +21,11 @@ conflicts, then conflicts over reported failures. Classification is independent
 of row ordering and does not mutate caller inputs.
 
 Conflicts and invalid evidence cannot authorize a merge or completion and do not
-trigger model-driven code repairs. The controller retains the observed check
-state and waits for a fresh observation. Genuine non-success CI continues to
-use the existing bounded repair and post-merge hold behavior. The classifier
+trigger model-driven code repairs. While the run waits for the checks of a
+candidate or of its merge, the controller retains the observed check state and
+stops for diagnosis. Right before the merge, and for commits that follow the last
+merge, it waits for another result. Genuine non-success CI continues to use the
+existing bounded repair and post-merge hold behavior. The classifier
 does not authenticate a provider or weaken the separate repository governance,
 revision identity or approval gates.
 

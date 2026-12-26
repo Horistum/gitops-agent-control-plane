@@ -66,9 +66,9 @@ Editing an existing `state.json` to change authority invalidates its hash.
   All source contents are reread at the newly observed head; old facts and model
   memory are not carried as current evidence. The stale top-level hold reason is
   cleared when replan returns RUNNING.
-- The owner decision offers discovery replan when it is available. Exhausted
-  budgets and pending effects prevent this action. `resume` alone never retries
-  a held discovery and never repeats a recorded model call.
+- The owner decision offers discovery replan when it is available. An exhausted
+  budget prevents this action; a pending effect does not. `resume` alone never
+  retries a held discovery and never repeats a recorded model call.
 
 ## Upgrade a blocked run with no task or pending effect
 

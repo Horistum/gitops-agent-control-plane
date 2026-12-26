@@ -17,8 +17,8 @@ python3 scripts/check_publication.py
 ```
 
 For changes to delivery, recovery or owner commands, also run the delivery tests.
-They disturb a run at every exchange with GitHub and the Git remote, which takes
-several minutes, so they are not part of `validate`:
+They disturb a run at every exchange with GitHub and the Git remote from its first
+publication on, which takes several minutes, so they are not part of `validate`:
 
 ```bash
 python3 -m unittest discover -s tests/delivery

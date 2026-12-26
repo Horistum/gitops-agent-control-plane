@@ -125,13 +125,15 @@ policy, runtime, item, attempt, turn and exact request. Receipt consumption and
 phase advancement are saved together. Git commit identities are deterministic;
 GitHub publication, merge and closing are settled by looking at the pull request
 after a lost or refused response, never by interpreting the error. An interrupted
-commit, base refresh or verification writes only inside the run directory, so it
-never holds up the next decision.
+commit, base refresh or verification changes nothing that a later step has to settle,
+so it never holds up the next decision. A killed controller can leave a test process
+or container and its temporary directory behind.
 
 A crash after a model response was recorded reuses it without another turn. A
 crash during an unrecorded model call has an unknowable billing/result outcome;
-it requires an explicit retry of the named pending effect and consumes another
-call from the existing budget. No exactly-once billing claim is made.
+the owner decides: retry the named pending effect, replan or cancel. A retry and a
+replan consume further calls from the existing budget. No exactly-once billing claim
+is made.
 
 Approvals bind base/head/specification/risk/policy/runtime/run. Merge rechecks
 current identity, trusted checks and server-side governance. Only two-parent

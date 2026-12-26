@@ -98,7 +98,8 @@ Record effect intent before dispatch and durable receipts before advancing.
 Replay an existing receipt without resolving credentials or calling the model
 again. An uncertain paid call is not an automatic retry. Replanning must not reset
 the lifetime budget or replace frozen independent tests. Reconcile an observed
-merge before cancellation or retirement.
+merge before cancellation or retirement, or name it as unverified when the owner
+ends the run without waiting.
 
 ## shared-core
 

@@ -117,8 +117,9 @@ Success is exit 0 and exactly `{"value":"the-current-secret"}`. Values must be
 nonempty, single-line and at most 16,384 characters. Output plus stderr is bounded
 to 32,000 bytes. Invalid output, timeout, absence or a nonzero exit fails closed;
 raw broker output is not included in public errors. The resolver does not cache
-values, so a later call observes rotation. There is no automatic retry after an
-authentication error that might have followed an external side effect.
+values, so a later call observes rotation. After an authentication error during a
+delivery, the controller looks at the pull request first and then repeats the request
+a bounded number of times.
 
 The broker owns Vault/AWS/other client libraries, authentication, access policy
 and secret lifecycle. Use its workload identity or an explicitly configured
@@ -156,10 +157,10 @@ else:
 `tick()` performs at most one phase/effect dispatch and returns the existing
 controller summary. A phase may include a bounded model or build call, so execute
 it in a worker process, not an HTTP event handler. `status()`, `decision()` and
-`usage()` read a consistent snapshot under the same writer lock. Contention is
-an explicit `Busy` error for those reads; only `tick()` converts it into a
-retryable outcome. Worker payloads must never select arbitrary run paths,
-credentials, policy or approval identities.
+`usage()` read the last saved state without waiting. Another writer is an explicit
+`Busy` error for the owner actions; only `tick()` converts it into a retryable
+outcome. Worker payloads must never select arbitrary run paths, credentials,
+policy or approval identities.
 
 Duplicate work notifications are safe under the existing single-host lock and
 effect reconciliation rules. They are not an exactly-once transport. A crash

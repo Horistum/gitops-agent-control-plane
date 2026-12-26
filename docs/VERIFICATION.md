@@ -6,7 +6,7 @@
 |---|---|---|
 | Core conformance | Pure decisions, invalid inputs and full phase graph | Semantics for supplied observations |
 | Operational integration | Real Git, processes, test failures/repairs, exact merge and postmerge execution | Reasoning and GitHub HTTP peers are test doubles |
-| Interrupted delivery | Every exchange with GitHub and the Git remote lost, refused or overtaken by another commit; owner commands at each of these points | Production GitHub client and real Git remotes; the GitHub API is a strict test double |
+| Interrupted delivery | Every exchange of a one-item delivery with GitHub and the Git remote from its first publication on, also when the base branch moves once during the checks: lost, refused, answered with an earlier view of the PR or with an empty JSON object, or overtaken by another commit; the controller killed around every durable write; one local Git process broken at any point after the merge; `cancel` and `replan` at five of these points | Production GitHub client and real Git remotes; the GitHub API is a strict test double |
 | Rootless execution CI | Actual Podman across baseline, negative control, candidate and merge | Test reasoning peer and finite sample product |
 | Installed distribution CI | Two-item lifecycle from installed wheel outside checkout | Package completeness and real local execution |
 | Codex CLI contract CI | Actual pinned CLI capabilities and protocol regressions | No authenticated model turn or reasoning-quality claim |
@@ -34,7 +34,8 @@ outside the editable product. Models propose data; they cannot supply a trusted
 7. Delivery requires exact merge identity, actual postmerge execution, trusted
    postmerge checks when configured, all due obligations and typed machine goal
    conditions. Earlier accepted tests remain regression obligations. The goal is
-   complete for the current base tip; commits after the last merge are verified first.
+   complete only for the current base tip: commits after the last merge need the
+   same trusted checks and the same verification.
 
 Reviews assess every criterion. Future CI/delivery claims remain deferred.
 Candidate approval is not completed delivery. A failed trusted check or ambiguous

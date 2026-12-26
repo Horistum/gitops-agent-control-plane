@@ -42,7 +42,8 @@ python3 scripts/github_settings.py audit --output /absolute/private-audit/github
 
 `validate` discovers the complete unit suite and all documented conformance
 scenarios from `examples/scenarios/`; publication checks must not rely on a stale
-hard-coded count. The separately available `./scripts/agentctl conformance`
+hard-coded count. It does not run the delivery tests; add
+`python3 -m unittest discover -s tests/delivery`. The separately available `./scripts/agentctl conformance`
 repeats those scenarios. Every scenario must reach its documented outcome,
 including the explicit `raw-outcome-forgery` known limit, on the supported CI
 matrix. Operational tests with controlled peers do not prove live model quality.

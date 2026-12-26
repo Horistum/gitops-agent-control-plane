@@ -22,9 +22,10 @@ prerequisite or a measure of completeness for this project.
 | `RunService` and `tick` | Invoke the same controller and locking contract from a supervisor |
 
 One writer per run does not mean that only one process may ever use the runtime.
-Different invocations can resume the same run sequentially. A competing writer
-receives a busy result instead of performing another effect. Independent run
-directories have independent locks and can execute concurrently within host
+Different invocations can resume the same run sequentially. A competing `tick`,
+`upgrade`, `backup` or review request receives a busy result instead of performing
+another effect. `resume` and the owner commands in the terminal wait for their turn.
+Independent run directories have independent locks and can execute concurrently within host
 capacity. Work on the same product still has to pass the existing repository,
 base-revision and merge gates.
 

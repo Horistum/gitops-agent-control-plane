@@ -38,15 +38,16 @@ deploying the operational CLI.
 
 ## Validation and remaining evidence boundaries
 
-`./scripts/agentctl validate` runs the complete unit/integration suite and all discovered
-deterministic conformance scenarios. Operational tests execute real edits, test
+`./scripts/agentctl validate` runs all discovered deterministic conformance scenarios and the
+unit/integration suite without `tests/delivery`. Operational tests execute real edits, test
 failures, repairs, commits and merges. Reasoning and HTTP peers are controlled
 test infrastructure, explicitly located under `tests/`.
 
-CI additionally runs the lifecycle in actual rootless Podman, runs the two-item
-lifecycle from an installed wheel outside the checkout, and checks the actual
-pinned Codex CLI contract. These jobs must pass before merging. They do not spend
-a model subscription or publish a test PR in someone else's product repository.
+CI additionally runs the interrupted deliveries in `tests/delivery`, runs the lifecycle in
+actual rootless Podman, runs the two-item lifecycle from an installed wheel outside the
+checkout, and checks the actual pinned Codex CLI contract. These jobs must pass before
+merging. They do not spend a model subscription or publish a test PR in someone else's
+product repository.
 
 The generic consumer gate records a clean consumer revision and current core
 hashes in an operator-selected report outside the source tree. Passing it does
