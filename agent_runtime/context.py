@@ -50,8 +50,8 @@ def resolve_context(engine, task, phase):
             or context_revision(original, state["policy_hash"]) != context_revision(task, state["policy_hash"])):
         raise Closed("Context retrieval no longer matches the original model turn")
 
-    # A transport failure leaves this cursor in the durable tick checkpoint.
-    # An authorization failure is a real stop, never feedback for a paid retry.
+    # A failed or refused question leaves this cursor in the durable tick checkpoint.
+    # It waits like every outage and is never feedback for a paid retry.
     if "search_results" not in cursor:
         cursor["search_results"] = engine.repo.search(task["head"], output["requested_searches"])
     observations = cursor["facts"]
@@ -60,7 +60,13 @@ def resolve_context(engine, task, phase):
             continue
         if not engine.github:
             raise Closed("GitHub context provider unavailable")
-        pull = engine.github.pull(int(fact.split(":")[1]))
+        number = int(fact.split(":")[1])
+        try:
+            pull = engine.github.pull(number)
+        except Closed as exc:
+            if exc.details.get("http_status") != 404:
+                raise
+            pull = {"number": number, "state": "not found"}  # The model chose this number.
         observations[fact] = {key: pull.get(key) for key in ("number", "state", "merged_at", "merge_commit_sha")}
         observations[fact].update(head=pull.get("head", {}).get("sha"), base=pull.get("base", {}).get("sha"),
                                   repository=engine.policy["publication"]["repository"])

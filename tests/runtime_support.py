@@ -1,10 +1,13 @@
 """Test-only product and provider builders; never imported by operational code."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+for name in [name for name in os.environ if name.startswith('GIT_')]:
+    del os.environ[name]  # Tests that a Git hook starts must not work in the repository of that hook.
 
 TEST_RUNNER = '''import os, sys, unittest, xml.etree.ElementTree as ET
 sys.path.insert(0, os.getcwd())

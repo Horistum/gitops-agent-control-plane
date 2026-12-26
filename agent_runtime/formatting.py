@@ -1,4 +1,6 @@
 """Human-readable projections; JSON remains the status/decision default."""
+from datetime import datetime, timezone
+
 from .diagnostics import safe_text
 from .explain import evidence_summary
 
@@ -11,6 +13,13 @@ def _text(value):
     return safe_text(value, limit=4000).replace("\n", " ").replace("\r", " ").replace("\t", " ")
 
 
+def _time(seconds):
+    try:
+        return datetime.fromtimestamp(seconds, timezone.utc).isoformat()
+    except (ValueError, OverflowError, OSError):
+        return seconds  # GitHub named a time beyond the calendar.
+
+
 def table(rows):
     width = max((len(label) for label, _ in rows), default=0)
     return "\n".join(label.ljust(width) + "  " + _text(value) for label, value in rows)
@@ -18,14 +27,17 @@ def table(rows):
 
 def status_table(value):
     diagnostic, product = value.get("diagnostic") or {}, value.get("product") or {}
+    recovery = value.get("technical_recovery") or {}
     rows = [("Run", value["run_id"]), ("Status", value["status"]), ("Paused", value["paused"]),
             ("Phase", value["phase"]), ("Item", value["item"]), ("Revision", value["revision"]),
             ("Model calls reserved", value["model_calls"]),
             ("Reason", diagnostic.get("message") or value.get("reason")), ("Error code", diagnostic.get("code")),
             ("Diagnostic ID", diagnostic.get("id")), ("Pending effect", value.get("pending_effect")),
+            ("Next attempt", _time(recovery["next_attempt"]) if recovery and not recovery.get("exhausted") else None),
             ("Candidate / observed head", value["head"]), ("Merge commit", value["merge_sha"]),
             ("Source checkout", product.get("source_checkout")), ("Run repository", product.get("repository")),
             ("Local base ref", product.get("base_ref")), ("Local base ref SHA", product.get("base_ref_sha"))]
+    rows += [("Left by an attempt", note) for note in value.get("unsettled", [])]
     if product.get("inspection_error"):
         rows.append(("Repository inspection", product["inspection_error"]))
     return table(rows) + ("\n\n" + product["note"] if product else "")
@@ -75,9 +87,12 @@ def explain_text(value):
     action = value["next_action"]
     if action:
         lines += [action["description"], action["condition"], "  " + action["command"]]
+    elif status["status"] not in {"COMPLETED", "CANCELLED"}:
+        lines.append("No automatic recovery is recommended. Inspect the cause and the conditional actions below.")
+    elif status["unsettled"]:
+        lines.append("This run has ended. Look at what an attempt left, listed below, and settle by hand what is still open.")
     else:
-        lines.append("No automatic recovery is recommended. Inspect the cause and the conditional actions below."
-                     if status["status"] not in {"COMPLETED", "CANCELLED"} else "No recovery action is needed.")
+        lines.append("No recovery action is needed.")
     lines += ["  " + step for step in value["guidance"]]
     if diagnostic.get("details"):
         lines += ["", "Failure details", table([(str(k), v) for k, v in diagnostic["details"].items()])]

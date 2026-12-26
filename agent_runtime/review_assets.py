@@ -97,13 +97,15 @@ function render(report) {
   list("warnings", report.warnings); list("guidance", report.guidance);
   const next = report.next_action;
   el("next-description").textContent = next ? next.description :
-    ["COMPLETED", "CANCELLED"].includes(status.status) ? "No recovery action is needed." : "Inspect the cause and choose a conditional owner action below.";
+    !["COMPLETED", "CANCELLED"].includes(status.status) ? "Inspect the cause and choose a conditional owner action below." :
+    status.unsettled.length ? "This run has ended. Look at what an attempt left, listed below, and settle by hand what is still open." : "No recovery action is needed.";
   el("next-condition").textContent = next ? next.condition : "";
   el("next-command").textContent = next ? next.command : ""; el("next-command").hidden = !next;
   renderDiagnostic(report.diagnostic);
   facts("product", [["Source checkout", product.source_checkout], ["Run repository", product.repository],
     ["Local base ref", product.base_ref], ["Local base ref SHA", product.base_ref_sha],
     ["Candidate / observed head", status.head], ["Merge commit", status.merge_sha],
+    ...status.unsettled.map(note => ["Left by an attempt", note]),
     ...(product.inspection_error ? [["Inspection unavailable", product.inspection_error]] : [])]);
   el("product-note").textContent = product.note;
   el("workflow-modifiers").textContent = route.phases.length ?

@@ -49,6 +49,7 @@ def status_document(state, root=None):
             "diagnostic": current_diagnostic(state),
             "technical_recovery": state.get("technical_recovery"),
             "pending_effect": (state.get("pending") or {}).get("id"),
+            "unsettled": [row["unsettled"] for row in state["archive"] if row.get("unsettled")],
             "discovery": discovery,
             "recovery": task_recovery(state) if task else
                 {"retry": False, "replan": can_replan_discovery(state)}}

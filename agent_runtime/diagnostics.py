@@ -14,7 +14,7 @@ import stat
 import uuid
 
 from control_plane_core import CoreError, fingerprint
-from .io import Closed, Unavailable, canonical, loads, locked
+from .io import Closed, ExternalPending, Unavailable, canonical, loads, locked
 
 LOG_NAME = "diagnostics.jsonl"
 LOG_LIMIT = 1_000_000
@@ -73,13 +73,21 @@ def safe_data(value, *, secrets=(), depth=0):
     return safe_text(value, secrets=secrets)
 
 
+_REFUSED_WRITE = "GitHub refused this write. After HTTP 401, 403 or 404 check the token and its permissions; after another status look at the pull request and the rules of the repository. The next steps look again a bounded number of times."
+_NEW_TOKEN = "A running serve or resume keeps the environment it was started with: start it again after replacing a token there."
+_AGAIN = "A run in progress asks again with its next steps, a bounded number of times and never before a displayed next attempt time. Repeat a failed doctor or start yourself."
 _HINTS = {
     "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
-    "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. Nothing was sent without the credential.",
-    "GITHUB_REFUSED": "Check the GitHub token, its permissions and the repository name. A run in progress repeats the question a bounded number of times.",
-    "GIT_REMOTE_UNAVAILABLE": "Check the network and Git's own credentials for origin. A run in progress repeats the exchange a bounded number of times.",
-    "GIT_PUSH_REFUSED": "Somebody else changed the attempt branch, or a rule of the remote forbids the push. Inspect the branch and its rules.",
-    "GOAL_NOT_KEPT": "The run observes the next commit of the base branch by itself. Use the offered reverify if an external cause made this observation fail, or cancel.",
+    "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker and run doctor. Nothing was sent without the credential. " + _AGAIN + " " + _NEW_TOKEN,
+    "PROCESS_FAILED": "A command on this machine failed. The failure details show its exit code and the start of its error output. Correct the cause. A run that waits repeats the command with its next steps, a bounded number of times. A held run needs one of the offered commands.",
+    "GITHUB_REFUSED": "Check the GitHub token, its permissions, the repository name and the rules of the base branch. " + _AGAIN + " " + _NEW_TOKEN,
+    "GIT_REMOTE_UNAVAILABLE": "Check the network, Git's own credentials for origin and the answer of Git in the reason or in the failure details. " + _AGAIN,
+    "GIT_PUSH_REFUSED": "The reason quotes the remote: somebody else changed this branch, a rule forbids the push, or the credential lacks a permission.",
+    "PULL_REQUEST_CHANGED": "Somebody else changed, closed or merged the pull request, and the run leaves it as it is. Cancel ends the run. Replan starts a new attempt once the pull request is closed without a merge on GitHub or with Git.",
+    "GOAL_NOT_CONFIRMED": "Every step looks at the tip of the base branch and at its trusted checks again, but it does not repeat a failed verification of the same commit. After correcting an external cause repeat a failed check on GitHub, or use reverify where it is offered. Otherwise correct the base branch with a newer commit, or cancel.",
+    "PUBLICATION_NOT_CONFIRMED": _REFUSED_WRITE,
+    "MERGE_NOT_CONFIRMED": _REFUSED_WRITE,
+    "CLOSE_NOT_CONFIRMED": "GitHub shows the pull request still open. After HTTP 401, 403 or 404 check the token and its permissions, or close the pull request by hand. The next steps look again a bounded number of times.",
     "MODEL_BUDGET_EXHAUSTED": "The owner must decide whether to authorize further work. Replan does not reset this run's lifetime budget.",
     "DISCOVERY_NOT_SELECTED": "Inspect discovery feedback, eligible IDs and source context. Correct the cause, then replan if the remaining budget permits it.",
     "CONTEXT_LIMIT": "Inspect context/protocol feedback and omitted files. Remove the cause of repeated requests before a permitted replan.",
@@ -87,7 +95,8 @@ _HINTS = {
     "APPROVAL_REQUIRED": "Review the exact candidate and evidence, then approve its binding or choose a permitted replan/cancel action.",
     "VERIFICATION_FAILED": "Inspect the failed verification evidence. Use an offered bound reverify after fixing its external cause, or a permitted replan for product changes.",
     "UNEXPECTED_ERROR": "Use the diagnostic ID, exception chain and stack locations to investigate the controller failure before resuming.",
-    "EXTERNAL_UNAVAILABLE": "Restore the unavailable dependency, then run one tick to observe it again.",
+    "EXTERNAL_PENDING": "The next steps ask again; serve, or resume with --poll-seconds, repeats the steps. A check that was cancelled, was skipped or never started has to be started again on GitHub.",
+    "EXTERNAL_UNAVAILABLE": "Restore the unavailable dependency, unless the provider only asked for a pause. " + _AGAIN,
 }
 
 
@@ -101,8 +110,11 @@ def recovery_steps(code, state):
         steps = ["Pause this run with the installed controller; pause does not accept the new runtime."] if not state.get("paused") else []
         return steps + ["Resolve pending effects using the original runtime, if present. Then use upgrade at a quiescent boundary.",
                         "Upgrade requires no active task, or --suspend for an eligible unchanged held attempt. Continue only after the upgrade succeeds."]
-    leaving = (["The run ends as soon as its pull request or merge is settled. Repeat cancel to end it now; the reason then names what stays open or unverified."]
-               if state.get("owner_intent") == "cancel" or state.get("stop_after_merge") else [])
+    leaving = []
+    if state.get("owner_intent") == "cancel" or state.get("stop_after_merge"):
+        leaving = ["The run ends as soon as its pull request or merge is settled. Repeat cancel to end it now; the reason then names what stays open or unverified."]
+    elif state.get("owner_intent"):
+        leaving = ["The replan is saved. The next steps close the pull request and start another attempt, or go on with a merge that already took place."]
     if code == "TECHNICAL_RETRY_EXHAUSTED":
         return ["Correct the technical failure, then use explicit continue to renew this exact exhausted retry episode. Pending effects and lifetime budgets are preserved."] + leaving
     if pending.get("kind") == "model" and pending.get("dispatch_state") == "not_started":
@@ -111,8 +123,9 @@ def recovery_steps(code, state):
         return ["The previous model call may have executed. Inspect its exact pending effect and receipt before continuing.",
                 "Use reconcile-effect with a restored valid receipt. Without a receipt, retry-effect explicitly authorizes another potentially charged call."]
     if pending or leaving:
-        return ([_HINTS[code]] if code in _HINTS else []) + (leaving or [
-            "Reconcile looks at the pending effect again. Replan and cancel leave it. An upgrade needs it settled first."])
+        again = ["Reconcile looks at the pending effect again." + (
+            "" if leaving else " Cancel, and replan where it is offered, leave it. An upgrade needs it settled first.")] if pending else []
+        return ([_HINTS[code]] if code in _HINTS else []) + again + leaving
     if code == "RETAINED_EVIDENCE_CHANGED":
         if (state.get("task") or {}).get("merge_sha") or (not state.get("task") and state.get("completed")):
             return ["A prior obligation is no longer proven on the merged revision. Inspect the affected tests and prepare a separately authorized corrective change. Repeating the same merge cannot restore the evidence."]
@@ -129,7 +142,7 @@ def failure_code(exc, kind=None):
     if getattr(exc, "code", None):
         return exc.code
     if isinstance(exc, Unavailable):
-        return "EXTERNAL_UNAVAILABLE"
+        return "EXTERNAL_PENDING" if isinstance(exc, ExternalPending) else "EXTERNAL_UNAVAILABLE"
     if isinstance(exc, (Closed, CoreError)):
         return "POLICY_BLOCKED"
     if exc is not None:
@@ -198,8 +211,11 @@ def append_event(root, diagnostic):
         return False
 
 
-def record(root, state, **kwargs):
+def record(root, state, previous=None, **kwargs):
     value = describe(state, **kwargs)
+    same = ("code", "message", "operation", "phase", "item", "head", "pending_effect", "details", "next_steps")
+    if previous and all(previous.get(key) == value[key] for key in same):
+        return previous  # The same wait goes on. Its report and the displayed decision stay valid.
     value["log_written"] = True
     value["log_written"] = append_event(root, value)
     return value

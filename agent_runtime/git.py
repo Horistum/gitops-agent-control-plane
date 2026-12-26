@@ -16,15 +16,23 @@ from .paths import LEGACY, may_write, valid_path
 # quarantine of a push, but without GIT_CONFIG_COUNT, which can carry transport settings.
 LOCATION = frozenset({
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_DIR",
-    "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_NO_REPLACE_OBJECTS",
-    "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE", "GIT_SHALLOW_FILE",
-    "GIT_WORK_TREE"})
+    "GIT_GRAFT_FILE", "GIT_IMPLICIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_INTERNAL_SUPER_PREFIX", "GIT_NAMESPACE",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_OBJECT_DIRECTORY", "GIT_PREFIX", "GIT_QUARANTINE_PATH", "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE", "GIT_WORK_TREE"})
 
 
 def safe_path(path):
     if not valid_path(path):
         raise Closed("Unsafe repository path")
     return path
+
+
+def reported_path(raw):
+    """A path as Git prints it with -z."""
+    try:
+        return safe_path(raw.decode())
+    except UnicodeDecodeError:
+        raise Closed(f"Repository paths must be UTF-8: {raw!r}") from None
 
 
 def sha(value):
@@ -57,14 +65,24 @@ class GitRepository:
         return self.command(*args, **kwargs).stdout.decode().strip()
 
     def remote(self, *args):
-        """One exchange with origin. Only a rejected update is an answer; any other failure is an outage."""
-        result = self.command(*args, check=False)
+        """One exchange with origin and what Git printed. Only a refused update is an answer; any other failure is an outage."""
+        try:
+            result = self.command(*args, check=False)
+        except Unavailable as exc:
+            if exc.code != "PROCESS_TIMEOUT":
+                raise
+            raise Unavailable("The exchange with the Git remote did not end in time", code="GIT_REMOTE_UNAVAILABLE",
+                              details=exc.details) from None
         if result.returncode:
             details = failure(result, git_environment()).details
-            # A push that breaks off over HTTP exits like a rejected one. Only the line about the branch differs.
-            if re.search(rb"^!\t[^\t]*\t\[(remote )?rejected\]", result.stdout, re.MULTILINE):
-                raise Closed("The remote refused to update the attempt branch", code="GIT_PUSH_REFUSED", details=details)
-            raise Unavailable("The Git remote did not answer", code="GIT_REMOTE_UNAVAILABLE", details=details)
+            # A push that breaks off over HTTP exits like a refused one, and a server reports its own
+            # breakdown as "remote rejected" as well. Only the line about the branch tells them apart.
+            line = re.search(r"^!\t[^\t]*:([^\t]*)\t(.*)$", result.stdout.decode("utf-8", "replace"), re.MULTILINE)
+            if line and re.match(r"\[(rejected\]|remote rejected\] \(.*(declined|refusing|hidden ref))", line[2]):
+                raise Closed(f"The remote refused to update {line[1]}: {line[2]}", code="GIT_PUSH_REFUSED", details=details)
+            raise Unavailable(f"The Git remote did not confirm the update of {line[1]}: {line[2]}" if line else
+                              "The exchange with the Git remote failed", code="GIT_REMOTE_UNAVAILABLE", details=details)
+        return result.stdout
 
     @classmethod
     def initialize(cls, product, directory, policy):
@@ -76,8 +94,8 @@ class GitRepository:
         directory = Path(directory)
         if directory.exists():
             raise Closed("Run repository already exists; resume the existing run")
-        run(["git", "-c", "core.hooksPath=/dev/null", "clone", "--bare", "--no-hardlinks",
-             "--", str(Path(product).resolve()), str(directory)], env=git_environment(), timeout=120)
+        run(["git", "-c", "core.hooksPath=/dev/null", "-c", "clone.defaultRemoteName=origin", "clone", "--bare",
+             "--no-hardlinks", "--", str(Path(product).resolve()), str(directory)], env=git_environment(), timeout=120)
         repo = cls(directory, source.branch)
         if repo.resolve(source.branch) != expected:
             raise Closed("Product moved during initialization")
@@ -107,7 +125,7 @@ class GitRepository:
                 continue
             meta, raw_path = record.split(b"\t", 1)
             mode, kind, blob = meta.decode().split()
-            path = safe_path(raw_path.decode())
+            path = reported_path(raw_path)
             if kind != "blob" or mode not in {"100644", "100755"}:
                 raise Closed("Operational snapshots refuse symlinks and submodules: " + path)
             result[path] = (mode, blob)
@@ -163,18 +181,17 @@ class GitRepository:
         for term in terms:
             if not isinstance(term, str) or not 1 <= len(term) <= 200 or "\n" in term or "\0" in term:
                 raise Closed("Search terms must be bounded literal single-line strings")
-            observed = self.command("grep", "-n", "-z", "-I", "-F", "-e", term, sha(revision), "--", check=False)
+            # Git names only the files: a matching line can be as long as its file. With -z it does not quote paths.
+            observed = self.command("grep", "--no-color", "-l", "-z", "-I", "-F", "-e", term, sha(revision), "--", check=False)
             if observed.returncode not in (0, 1):
                 raise Closed("Source search failed")
+            paths = [reported_path(name.split(b":", 1)[1]) for name in observed.stdout.split(b"\0") if name]
             hits = []
-            # The matching lines stay bytes: a file may use any encoding. With -z Git does not quote paths.
-            for line in observed.stdout.split(b"\n"):
-                match = re.match(rb"[0-9a-f]{40}:([^\0]+)\0([0-9]+)\0", line)
-                if match:
-                    path, number = safe_path(match[1].decode()), int(match[2])
-                    if path not in [row["path"] for row in hits]:
-                        hits.append({"path": path, "excerpt": f"{path}#L{max(1, number-12)}-L{number+24}"})
-            results[term] = {"matches": hits[:24], "total_files": len(hits), "truncated": len(hits) > 24}
+            for path in paths[:24]:
+                blob = self.command("cat-file", "blob", f"{revision}:{path}", limit=8_000_001).stdout
+                number = blob.split(os.fsencode(term), 1)[0].count(b"\n") + 1  # A file may use any encoding.
+                hits.append({"path": path, "excerpt": f"{path}#L{max(1, number-12)}-L{number+24}"})
+            results[term] = {"matches": hits, "total_files": len(paths), "truncated": len(paths) > 24}
         return results
 
     @contextlib.contextmanager
@@ -262,16 +279,24 @@ class GitRepository:
     def changed(self, base, head):
         """Every touched path. A detected rename would hide the path a file was moved from."""
         output = self.command("diff", "--name-only", "--no-renames", "-z", sha(base), sha(head)).stdout
-        return [safe_path(path.decode()) for path in output.split(b"\0") if path]
+        return [reported_path(path) for path in output.split(b"\0") if path]
 
     def parents(self, commit):
-        return self.text("show", "-s", "--format=%P", sha(commit)).split()
+        return self.text("rev-list", "--parents", "--max-count=1", sha(commit)).split()[1:]
+
+    def contains(self, head, commit):
+        result = self.command("merge-base", "--is-ancestor", sha(commit), sha(head), check=False)
+        if result.returncode == 128 and self.command("cat-file", "-e", commit, check=False).returncode == 1:
+            return False  # The commit is unknown here. A Git that breaks ends with 128 as well.
+        if result.returncode not in (0, 1):
+            raise failure(result, git_environment())
+        return result.returncode == 0
 
     def merge_local(self, base, head, effect):
         current = self.resolve(self.branch)
         if current != base:
             require_merge_identity(base, head, self.parents(current))
-            if f"Agent-Effect: {effect}" not in self.text("show", "-s", "--format=%B", current).splitlines():
+            if f"Agent-Effect: {effect}" not in self.text("cat-file", "commit", current).splitlines():
                 raise Closed("Base moved to an unrelated merge")
             return current
         self.text("merge-base", "--is-ancestor", sha(base), sha(head))
@@ -282,14 +307,16 @@ class GitRepository:
 
     def merged_locally(self, base, head):
         """The merge of an interrupted merge_local(), if it did move the run-owned base branch."""
-        current = self.resolve(self.branch)
-        return current if current != base and self.parents(current) == [base, head] else None
+        merges = self.text("rev-list", "--merges", "--parents", f"{sha(base)}..refs/heads/{self.branch}").splitlines()
+        return next((row.split()[0] for row in merges if row.split()[1:] == [base, head]), None)
 
     def refresh_base(self, head, base, effect):
         # merge-tree writes objects without a checkout, hooks or user merge drivers.
         result = self.command("merge-tree", "--write-tree", sha(head), sha(base), check=False)
-        if result.returncode:
+        if result.returncode == 1:
             raise Closed("Base refresh has conflicts; no file was overwritten")
+        if result.returncode:
+            raise failure(result, git_environment())
         tree = sha(result.stdout.decode().splitlines()[0])
         # This is a candidate checkpoint incorporating a moved baseline, not
         # the final [base, candidate] merge receipt verified by merge_local().
@@ -301,5 +328,6 @@ class GitRepository:
         self.remote("push", "--porcelain", "--no-follow-tags", "origin", "refs/heads/" + branch + ":refs/heads/" + branch)
 
     def fetch_merge(self, revision):
-        self.remote("fetch", "--no-tags", "origin", sha(revision))
+        if self.command("cat-file", "-e", sha(revision) + "^{commit}", check=False).returncode:
+            self.remote("fetch", "--no-tags", "origin", revision)
         return self.resolve(revision)

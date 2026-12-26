@@ -153,6 +153,16 @@ class OperationalAdapterTests(unittest.TestCase):
         self.assertNotIn('GH_TOKEN',' '.join(argv))
         self.assertEqual(calls[-1][0][:4],['podman','rm','--force','--ignore'])
 
+    def test_a_container_that_podman_cannot_start_is_no_test_result(self):
+        config=copy.deepcopy(self.policy['execution']);config.update(kind='podman',image='test@sha256:'+'a'*64)
+        calls=[]
+        def process(argv,**kwargs):
+            calls.append(argv[1])
+            return subprocess.CompletedProcess(argv,125 if argv[1]=='run' else 0,b'',b'Error: image not known')
+        with patch('agent_runtime.verification.run',side_effect=process),self.assertRaises(Closed) as caught:
+            Verification(config).command(['python3','tools/test.py'],self.product)
+        self.assertEqual((caught.exception.code,caught.exception.details['exit_code'],calls),('PROCESS_FAILED',125,['run','rm']))
+
     def test_podman_missing_resource_delegation_fails_before_model_or_product_execution(self):
         config=copy.deepcopy(self.policy['execution']);config.update(kind='podman',image='test@sha256:'+'a'*64)
         host={'security':{'rootless':True},'cgroupVersion':'v2','cgroupManager':'systemd',

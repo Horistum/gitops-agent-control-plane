@@ -55,5 +55,7 @@ class RunService:
         if not decision["head"] or decision_hash != decision["decision_hash"]:
             raise Closed("Displayed decision changed; reload before reading diff")
         repo = GitRepository(self.root / "product.git", state["policy"]["base_branch"])
+        diff = repo.command("diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                            decision["base"], decision["head"], "--").stdout
         return {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
-                "diff": repo.text("diff", "--no-ext-diff", "--no-textconv", decision["base"], decision["head"], "--")}
+                "diff": diff.decode(errors="replace").strip()}  # A file may use any encoding.

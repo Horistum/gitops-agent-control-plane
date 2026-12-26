@@ -135,6 +135,19 @@ class ContextDeliveryTests(unittest.TestCase):
         self.assertEqual(self.engine.task["feedback"], [])
         self.assertEqual(len(self.model.calls), 1)
 
+    def test_a_refused_question_waits_and_an_unknown_number_is_an_answer(self):
+        def refused(status):
+            return Closed(f"GitHub HTTP {status}", code="GITHUB_REFUSED", details={"http_status": status})
+
+        self.prepare("architect", ["pr:2", "pr:404"])
+        self.peer.pull.side_effect = [refused(401), {"number": 2}, refused(404)]
+        self.assertEqual(self.tick()["status"], "WAITING_EXTERNAL")
+        self.clock += 60
+        self.assertEqual(self.tick()["status"], "RUNNING")
+        facts = self.engine.task["external_facts"]
+        self.assertEqual((facts["pr:2"]["number"], facts["pr:404"]["state"]), (2, "not found"))
+        self.assertEqual(len(self.model.calls), 1)
+
     def test_invalid_fact_is_repairable_without_external_read(self):
         self.prepare("architect", ["pr:2", "issue:1"])
         self.assertEqual(self.tick()["status"], "RUNNING")

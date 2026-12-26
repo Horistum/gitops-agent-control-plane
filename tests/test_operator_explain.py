@@ -4,6 +4,7 @@ import http.client
 import io
 import itertools
 import json
+import os
 from pathlib import Path
 import shlex
 import tempfile
@@ -17,7 +18,7 @@ from agent_runtime.cli import main
 from agent_runtime.controller import Controller
 from agent_runtime.diagnostics import record
 from agent_runtime.explain import workflow_document, workflow_path
-from agent_runtime.io import Closed, locked
+from agent_runtime.io import Closed, Unavailable, digest, locked, run
 from agent_runtime.review import create_server
 from agent_runtime.service import RunService
 from agent_runtime.store import Store
@@ -35,10 +36,10 @@ class OperatorExplainTests(unittest.TestCase):
         build_product(self.product)
         self.policy = policy(self.product)
 
-    def start(self, *, approval=False):
+    def start(self, *, approval=False, transform=None):
         # Copyable POSIX commands must also handle quotes and spaces in a path.
         engine = Controller.start(self.root / "owner's run", self.policy, goal(approval=approval), trusted_local=True)
-        engine.reasoning = InProcessProvider()
+        engine.reasoning = InProcessProvider(transform)
         return engine
 
     def drive(self, engine, phase=None):
@@ -118,16 +119,17 @@ class OperatorExplainTests(unittest.TestCase):
             self.assertIn(decision["binding"], output)
             self.assertIn(decision["decision_hash"], output)
 
-    def test_durable_model_receipt_selects_reconciliation_and_preserves_budget(self):
+    def test_a_step_uses_a_durable_model_receipt_and_preserves_budget(self):
         engine = self.start()
         engine.store.after_receipt = lambda _: (_ for _ in ()).throw(Crash())
         with self.assertRaises(Crash): engine.tick()
         service = RunService(engine.root); report = service.explain()
-        self.assertEqual(report["next_action"]["id"], "reconcile-effect")
+        self.assertEqual(report["next_action"]["id"], "tick")
         self.assertTrue(report["pending_receipt"]["present"])
-        self.assertFalse(next(row for row in report["actions"] if row["id"] == "retry-effect")["enabled"])
-        args = shlex.split(report["next_action"]["command"])[1:]
-        self.cli(*args)
+        actions = {row["id"]: row for row in report["actions"]}
+        self.assertFalse(actions["retry-effect"]["enabled"])
+        self.cli(*shlex.split(actions["reconcile-effect"]["command"])[1:])
+        self.assertEqual(service.explain()["next_action"]["id"], "tick")  # The command is not recommended in a circle.
         engine = Controller(engine.root, reasoning=InProcessProvider()); engine.tick()
         self.assertEqual(engine.state["model_calls"], 1)
         self.assertEqual(engine.reasoning.calls, [])
@@ -150,14 +152,61 @@ class OperatorExplainTests(unittest.TestCase):
         self.assertEqual(report["actions"], [])
         self.assertIsNone(report["next_action"])
 
+    def test_the_owner_sees_the_whole_diff_whatever_the_encoding_of_a_file(self):
+        legacy = "# caf\xe9\n".encode("latin-1")
+        (self.product / "legacy.py").write_bytes(legacy)
+        run(["git", "-C", str(self.product), "add", "legacy.py"])
+        run(["git", "-C", str(self.product), "commit", "--message", "Legacy file"])
+
+        def delete_legacy(payload, result, _):
+            if payload["phase"] == "architect":
+                result["working_set"].append("legacy.py")
+            if payload["phase"] == "developer":
+                result["edits"].append({"path": "legacy.py", "delete": True, "content": "", "expected_sha256": digest(legacy)})
+
+        engine = self.start(approval=True, transform=delete_legacy)
+        self.assertEqual(self.drive(engine)["status"], "NEEDS_DECISION")
+        service = RunService(engine.root)
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="color.ui", GIT_CONFIG_VALUE_0="always"):
+            shown = service.diff(service.decision()["decision_hash"])["diff"]
+        self.assertIn("-# caf\ufffd", shown)
+        self.assertIn("+    return 2", shown)
+
+    def test_the_status_names_the_next_attempt(self):
+        engine = self.start()
+        with patch.object(engine, "reconcile", side_effect=Unavailable("offline", retry_after=7200)):
+            engine.clock = lambda: 1_767_225_600
+            engine.tick()
+        self.assertIn("2026-01-01T02:00:00+00:00", self.cli("status", "--state", str(engine.root), "--format", "table"))
+        engine.state["technical_recovery"]["next_attempt"] = 10 ** 18  # GitHub can name any time.
+        engine.store.save()
+        self.assertIn(str(10 ** 18), self.cli("status", "--state", str(engine.root), "--format", "table"))
+
+    def test_a_used_up_model_budget_admits_no_new_attempt(self):
+        self.policy["limits"]["model_calls"] = 2
+        engine = self.start()
+        report = self.drive(engine)
+        self.assertEqual((report["item"], report["diagnostic"]["code"]), ("TASK-1", "MODEL_BUDGET_EXHAUSTED"))
+        self.assertFalse(report["recovery"]["replan"])
+        self.assertNotIn("replan", RunService(engine.root).decision()["actions"])
+        with self.assertRaisesRegex(Closed, "budget exhausted"):
+            action(engine.root, "replan")
+        self.assertEqual(action(engine.root, "cancel")["status"], "CANCELLED")
+
     def test_nonmodel_effect_is_distinct_from_retry_and_from_model_reconciliation(self):
         engine = self.start(); self.drive(engine, "apply_developer")
         engine.store.after_receipt = lambda _: (_ for _ in ()).throw(Crash())
         with self.assertRaises(Crash): engine.tick()
         report = RunService(engine.root).explain()
-        self.assertEqual(report["next_action"]["id"], "reconcile")
+        self.assertEqual(report["next_action"]["id"], "tick")  # The next step settles it by itself.
+        self.assertIn("reconcile", [row["id"] for row in report["actions"]])
         self.assertNotIn("retry-effect", [row["id"] for row in report["actions"]])
         self.assertIsNone(report["pending_receipt"])
+        action(engine.root, "pause")
+        self.assertEqual(RunService(engine.root).explain()["next_action"]["id"], "continue")
+        action(engine.root, "continue")
+        self.assertEqual(Controller(engine.root, reasoning=InProcessProvider()).tick()["phase"], "verify")
+        self.assertIsNone(RunService(engine.root).status()["pending_effect"])
 
     def test_drift_recommends_pause_then_only_eligible_upgrade(self):
         engine = self.start(); service = RunService(engine.root)
@@ -234,6 +283,7 @@ class OperatorExplainTests(unittest.TestCase):
         self.assertIn(b"return 2", engine.repo.read(product["base_ref_sha"], "app.py"))
         self.assertEqual((self.product / "app.py").read_bytes(), original)
         self.assertIsNone(report["next_action"])
+        self.assertEqual([(row["id"], row["enabled"]) for row in report["actions"]], [("pause", True)])
 
     def test_missing_sections_cannot_hide_cause_and_logs_are_bounded(self):
         engine = self.start(); engine.tick()

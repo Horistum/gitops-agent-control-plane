@@ -6,6 +6,7 @@ disk before every step, so each step is also a restart. Two things are replaced:
 and the container, because the product tests run on this machine.
 """
 import atexit
+import contextlib
 import functools
 from http.client import RemoteDisconnected
 from io import BytesIO
@@ -25,9 +26,10 @@ sys.path[:0] = [path for path in (str(TESTS.parent), str(TESTS)) if path not in 
 from agent_runtime.actions import action  # noqa: E402
 from agent_runtime.controller import Controller  # noqa: E402
 from agent_runtime.decisions import decision_document  # noqa: E402
+from agent_runtime.explain import explanation_document  # noqa: E402
 from agent_runtime.git import GitRepository  # noqa: E402
 from agent_runtime.github import GitHub  # noqa: E402
-from agent_runtime.io import Unavailable, digest, run  # noqa: E402,F401
+from agent_runtime.io import Closed, Unavailable, atomic_json, digest, run  # noqa: E402,F401
 from agent_runtime.store import Store  # noqa: E402
 from agent_runtime.usage import usage_report  # noqa: E402,F401
 from agent_runtime.verification import Verification  # noqa: E402
@@ -45,8 +47,11 @@ FAULTS = {
     "base+drop-before": "another commit reaches the base branch, then the request gets lost",
     "base+drop-after": "the answer gets lost and another commit reaches the base branch",
     "died+base": "the controller dies after the request and another commit reaches the base branch",
-    "refuse": "GitHub refuses the request",
+    "refuse": "the other side refuses the request",
+    "older": "GitHub shows the pull request as it was before its last push, merge or closing",
+    "empty": "the request is carried out, and GitHub answers with an empty JSON object",
 }
+KILLED, FATAL = "kill -KILL $$", "exit 128"  # Git ends with 128 whatever breaks in it, and also for an unknown commit.
 
 
 def verification(configuration):
@@ -66,6 +71,10 @@ class WatchedRepository(GitRepository):
 
     def command(self, *args, check=True, **kwargs):
         if args[0] not in {"fetch", "push"}:
+            self.delivery.processes += bool(self.delivery.github.merges)
+            if self.delivery.broken and self.delivery.processes == self.delivery.broken[0]:
+                ending, self.delivery.broken = self.delivery.broken[1], None
+                return run(["sh", "-c", ending], check=check)
             return super().command(*args, check=check, **kwargs)
 
         def lose():
@@ -75,24 +84,34 @@ class WatchedRepository(GitRepository):
             lost = tuple("/nonexistent.git" if arg == "origin" else arg for arg in args)
             return GitRepository.command(self, *lost, check=check, **kwargs)
 
+        def refuse():
+            if args[0] == "fetch":
+                return lose()
+            # A server reports its own breakdown in the same way as a rule that forbids the push.
+            report = "!\\t" + args[-1] + "\\t[remote rejected] (Internal Server Error)\\nDone\\n"
+            return run(["sh", "-c", f"printf '{report}'; exit 1"], check=check)
+
         return self.delivery.contact("git " + args[0],
-                                     lambda: GitRepository.command(self, *args, check=check, **kwargs), lose)
+                                     lambda: GitRepository.command(self, *args, check=check, **kwargs), lose, refuse)
 
 
 class Delivery:
     def __init__(self, directory, *, provider=None, spelling="owner/product", local=False, gateway=False):
         self.directory, self.run = Path(directory), Path(directory) / "run"
         self.remote = GitRepository(self.directory / "remote.git", "main")
-        self.github = GitHubDouble(self.remote)
+        self.github = GitHubDouble(self.remote, "Owner/Product")  # the canonical spelling
         self.provider = provider or InProcessProvider()
         self.publication = {**PUBLICATION, "repository": spelling}
         self.local, self.now, self.moves = local, 1_000_000, 0
         self.contacts, self.plan = [], []
         self.down = False  # every exchange gets lost
         self.gateway = gateway  # a lost exchange looks like HTTP 502 instead of a dropped connection
+        self.writes, self.last_write = 0, None  # the controller dies "before" or "after" this durable write
+        self.processes, self.broken = 0, None  # the local Git process with this number after the merge ends like this
+        self.stopped = None  # why settle() found no way forward
 
     @classmethod
-    def start(cls, directory, *, files=None, spec=None, rules=None, two=False, **kwargs):
+    def start(cls, directory, *, files=None, spec=None, two=False, **kwargs):
         """A new run whose product has these additional files."""
         directory = Path(directory)
         directory.mkdir(parents=True, exist_ok=True)
@@ -108,7 +127,7 @@ class Delivery:
             run(["git", "-C", str(product), "commit", "--message", "More files"])
         run(["git", "clone", "--bare", str(product), str(remote)])
         run(["git", "-C", str(product), "remote", "add", "origin", ORIGIN])
-        rules = {**policy(product), **(rules or {})}
+        rules = policy(product)
         if not delivery.local:
             rules.update(publication=delivery.publication, execution={
                 **rules["execution"], "kind": "podman", "image": "tests@sha256:" + "0" * 64})
@@ -139,7 +158,7 @@ class Delivery:
         self.plan.append((where, how))
         return self
 
-    def contact(self, label, perform, lose, refuse=None):
+    def contact(self, label, perform, lose, refuse):
         self.contacts.append(label)
         if self.down:
             return lose()
@@ -158,13 +177,31 @@ class Delivery:
         if fault in {"drop-before", "base+drop-before"}:
             return lose()
         if fault == "refuse":
-            return (refuse or lose)()
+            return refuse()
+        if fault == "older":
+            self.github.look_back()
         answer = perform()
         if fault in {"base+drop-after", "died+base"}:
             self.move_base()
         if fault == "died+base":
             raise Died
-        return lose() if fault in {"drop-after", "base+drop-after"} else answer
+        if fault == "empty" and not label.startswith("git "):
+            return BytesIO(b"{}")
+        return lose() if fault in {"drop-after", "base+drop-after", "empty"} else answer
+
+    def write(self, path, value):
+        self.writes += 1
+        if self.last_write == (self.writes, "before"):
+            raise Died
+        atomic_json(path, value)
+        if self.last_write == (self.writes, "after"):
+            raise Died
+
+    @contextlib.contextmanager
+    def process(self):
+        """The writes of one step or owner command."""
+        with patch("agent_runtime.store.atomic_json", self.write), patch("agent_runtime.archive.atomic_json", self.write):
+            yield
 
     def open(self, request, timeout=None):
         method, url = request.get_method(), request.full_url
@@ -180,7 +217,7 @@ class Delivery:
             raise RemoteDisconnected("Remote end closed connection without response")
 
         return self.contact(f"{method} {route}", lambda: self.github.open(request, timeout), lose,
-                            lambda: answer({"GET": 403, "PUT": 405}.get(method, 422)))
+                            lambda: answer({"GET": 404, "PUT": 405}.get(method, 422)))
 
     def client(self):
         client = GitHub(self.publication, "main")
@@ -197,7 +234,8 @@ class Delivery:
 
     def tick(self):
         try:
-            return self.controller().tick()
+            with self.process():
+                return self.controller().tick()
         except Died:
             return None
 
@@ -223,7 +261,7 @@ class Delivery:
 
     def act(self, name, **kwargs):
         """The answer to an owner command: a status, or the text of the refusal."""
-        with patch("agent_runtime.actions.Controller", side_effect=self.controller):
+        with self.process(), patch("agent_runtime.actions.Controller", side_effect=self.controller):
             try:
                 return action(self.run, name, **kwargs)["status"]
             except Died:
@@ -238,6 +276,11 @@ class Delivery:
     @property
     def decision(self):
         return decision_document(self.state)
+
+    @property
+    def advice(self):
+        """The one command that explain recommends."""
+        return (explanation_document(Store(self.run))["next_action"] or {}).get("id")
 
     @property
     def calls(self):
@@ -281,6 +324,8 @@ class Delivery:
             used.append(offered[0])
             self.act(offered[0], binding=decision["reverification_binding"] if offered[0] == "reverify" else None)
             self.drive()
+        if self.state["status"] not in {"COMPLETED", "CANCELLED"}:
+            self.stopped = self.state["reason"]
         for _ in range(2):
             if self.state["status"] not in {"COMPLETED", "CANCELLED"}:
                 used.append("cancel")
@@ -331,6 +376,13 @@ class DeliveryTestCase(unittest.TestCase):
         delivery.github.checks = lambda revision: "success"
         return delivery
 
+    def refreshed(self):
+        """A pull request that shows the older candidate, while the refreshed one is ready to be published."""
+        run = self.waiting_for_checks()
+        run.move_base()
+        self.assertEqual(run.drive(until=lambda step: step["phase"] == "publish")["phase"], "publish")
+        return run
+
     def assert_delivered(self, delivery, *, calls=0, pulls=1, items=1):
         """Completed for the current tip, with one merge per item and nothing left over."""
         report = delivery.drive()
@@ -344,4 +396,5 @@ class DeliveryTestCase(unittest.TestCase):
         report = delivery.drive()
         self.assertEqual(delivery.outcome(), {"status": "CANCELLED", "completed": completed, "pending": None,
                                               "merges": merges, "pulls": pulls, "open": open_pulls}, report)
-        self.assertNotIn("owner_intent", delivery.state)
+        for note in ("owner_intent", "stop_after_merge", "technical_recovery", "completion_recovery"):
+            self.assertNotIn(note, delivery.state)

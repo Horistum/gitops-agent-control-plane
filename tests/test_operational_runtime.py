@@ -5,6 +5,7 @@ import unittest
 
 from agent_runtime.actions import action
 from agent_runtime.controller import Controller
+from agent_runtime.decisions import decision_document
 from agent_runtime.io import Closed
 from agent_runtime.store import Store
 from runtime_support import build_product, goal, policy, InProcessProvider
@@ -232,10 +233,20 @@ class OperationalRuntimeTests(unittest.TestCase):
         result=self.drive(engine)
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)
-        action(engine.root,'replan')
+        with self.assertRaisesRegex(Closed,'replan cannot reset it'):action(engine.root,'replan')
         result=self.drive(Controller(engine.root,reasoning=provider))
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)
+
+    def test_an_item_gets_at_most_two_new_attempts_from_its_owner(self):
+        provider=InProcessProvider();engine=self.start(provider)
+        for attempt in (1,2,3):
+            engine=Controller(engine.root,reasoning=provider)
+            while not engine.state['task']:engine.tick()
+            self.assertEqual(engine.state['task']['attempt'],attempt)
+            self.assertEqual('replan' in decision_document(engine.state)['actions'],attempt<3)
+            if attempt<3:action(engine.root,'replan')
+        with self.assertRaisesRegex(Closed,'Owner replan budget exhausted'):action(engine.root,'replan')
 
     def test_owner_cannot_retry_an_approval_or_hard_policy_hold(self):
         self.goal=goal(approval=True);engine=self.start(InProcessProvider());self.drive(engine)

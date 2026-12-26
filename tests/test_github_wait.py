@@ -37,19 +37,20 @@ class RateLimitTests(unittest.TestCase):
                 (403, {"retry-after": "90"}, b"", 90),
                 (403, {"x-ratelimit-remaining": "0"}, b"", 60),
                 (403, {}, secondary, 60), (429, {}, b"", 60),
+                (403, {}, secondary.replace(b". Please wait.", b" and have been temporarily blocked."), 60),
+                (429, {"Retry-After": "7200"}, b"", 7200),
                 (503, {"Retry-After": "11"}, b"", 11), (503, {}, b"", 0)]:
             with self.subTest(status=status, headers=headers):
                 with self.assertRaises(Unavailable) as caught:
                     self.request(status, headers, body)
                 self.assertEqual(caught.exception.retry_after, delay)
 
-    def test_permission_denials_and_oversized_waits_stay_closed(self):
+    def test_permission_denials_stay_closed(self):
         for status, headers, body in [
                 (403, {}, b'{"message":"Access denied"}'),
                 (403, {"X-RateLimit-Remaining": "29", "X-RateLimit-Reset": "1010"}, b""),
                 (403, {"Retry-After": "bad"}, b"incomplete"),
-                (401, {"Retry-After": "10"}, b""),
-                (429, {"Retry-After": "3601"}, b"")]:
+                (401, {"Retry-After": "10"}, b"")]:
             with self.subTest(status=status, headers=headers), self.assertRaises(Closed):
                 self.request(status, headers, body)
 
@@ -135,6 +136,15 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.engine.tick()["phase"], "baseline")
         self.assertEqual(self.peer.merges, 0)
 
+    def test_conflicting_checks_prevent_a_merge_that_github_would_accept(self):
+        observed = self.github.checks
+        with patch.object(self.github, "checks", side_effect=lambda head: {**observed(head), "status": "conflict", "passed": False}):
+            step = self.engine.tick()
+        self.assertEqual((step["status"], step["reason"]),
+                         ("WAITING_EXTERNAL", "Exact candidate checks are not successful (conflict)"))
+        self.assertIsNone(self.engine.state["pending"])
+        self.assertEqual(self.peer.merges, 0)
+
     def test_wrong_pr_identity_stops_before_writing_an_intent(self):
         self.peer.pr["number"] += 1
         self.assertEqual(self.engine.tick()["status"], "BLOCKED_POLICY")
@@ -154,18 +164,27 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.engine.tick()["phase"], "postmerge")
         self.assertEqual(self.peer.merges, 1)
 
-    def test_a_refusal_keeps_the_candidate_and_the_whole_delay_of_github(self):
-        refusal = Closed("GitHub retry delay exceeds the limit", code="GITHUB_REFUSED",
-                         details={"http_status": 429, "retry_after": 7200})
-        with patch.object(self.github, "pull", side_effect=refusal):
-            self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
-        self.restart()
-        self.assertEqual(self.engine.state["technical_recovery"]["next_attempt"], 7300)
-        self.now = 7299
-        with patch.object(self.github, "api", side_effect=AssertionError("asked before the deadline")):
-            self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
-        self.now = 7300
+    def test_a_delay_of_hours_is_kept_for_a_read_and_for_the_merge(self):
+        def limited(method):
+            def transport(path, asked, body):
+                if asked == method:
+                    raise Unavailable("rate limited", retry_after=7200)
+                return self.peer(path, asked, body)
+            return patch.object(self.github, "transport", side_effect=transport)
+
+        for method, start in (("GET", 100), ("PUT", 7300)):
+            with self.subTest(method=method):
+                self.now = start
+                with limited(method):
+                    self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
+                self.restart()
+                self.assertEqual(self.engine.state["technical_recovery"]["next_attempt"], start + 7200)
+                self.now = start + 7199
+                with patch.object(self.github, "api", side_effect=AssertionError("asked before the deadline")):
+                    self.assertEqual(self.engine.tick()["status"], "WAITING_EXTERNAL")
+        self.now = 14500
         self.assertEqual(self.engine.tick()["phase"], "postmerge")
+        self.assertEqual(self.peer.merges, 1)
 
     def test_durable_receipt_replays_without_another_readiness_check(self):
         self.engine.store.after_receipt = Mock(side_effect=Unavailable("interrupted"))

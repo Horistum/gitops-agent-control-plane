@@ -40,11 +40,12 @@ class GitHubDouble:
     def __init__(self, remote, repository="owner/product"):
         self.remote, self.repository = remote, repository
         self.pulls = {}
+        self.forks = []  # pull requests of other repositories of the same owner, which a list shows as well
         self.merges = self.closes = 0
         self.checks = lambda revision: "success"  # or "failure", or None while running
         self.review_missing = False
         self.unlisted = 0  # list requests that do not show the newest pull request yet
-        self.lag = 0  # reads that still show a pull request as it was before its last push or merge
+        self.lag = 0  # reads that still show a pull request as it was before its last push, merge or closing
 
     @property
     def pr(self):
@@ -67,6 +68,8 @@ class GitHubDouble:
                 return {"full_name": self.repository, "allow_merge_commit": True}
             if route == "/branches/main/protection":
                 return copy.deepcopy(PROTECTION)
+            if route == "/rules/branches/main":
+                return []
             if route.endswith("/check-runs"):
                 return {"check_runs": [self._check_run(route.split("/")[2])]}
             if route == "/pulls":
@@ -113,7 +116,12 @@ class GitHubDouble:
                 pull["head"]["sha"], pull["base"]["sha"] = self.tip(pull["head"]["ref"]), self.tip()
 
     def _remember(self, pull):
-        pull["late"] = [self._read(pull)] * self.lag if self.lag else []
+        pull["earlier"], pull["late"] = self._read(pull), self.lag
+
+    def look_back(self):
+        """The next read of a pull request shows it once more as it was before its last change."""
+        for pull in self.pulls.values():
+            pull["late"] = 1 if pull["earlier"] else 0
 
     def _check_run(self, revision):
         conclusion = self.checks(revision)
@@ -121,14 +129,14 @@ class GitHubDouble:
                 "status": "completed" if conclusion else "in_progress", "conclusion": conclusion}
 
     def _summary(self, pull):
-        return copy.deepcopy({key: value for key, value in pull.items() if key not in {"computed", "late"}})
+        return copy.deepcopy({key: value for key, value in pull.items() if key not in {"computed", "earlier", "late"}})
 
     def _list(self, query):
         """List entries carry no mergeability."""
-        branch = query.get("head", ":").split(":", 1)[1]
-        rows = [pull for pull in self.pulls.values()
-                if branch in {"", pull["head"]["ref"]}
-                and query.get("base", pull["base"]["ref"]) == pull["base"]["ref"]
+        assert query.keys() <= {"state", "head", "per_page", "page"}, query
+        owner, _, branch = query.get("head", ":").partition(":")
+        rows = [pull for pull in [*self.forks, *self.pulls.values()]
+                if branch in {"", pull["head"]["ref"]} and owner.lower() in {"", self.repository.split("/")[0].lower()}
                 and query.get("state", "open") in {"all", pull["state"]}]
         if self.unlisted and rows:
             self.unlisted -= 1
@@ -145,14 +153,15 @@ class GitHubDouble:
         self.pulls[number] = {
             "number": number, "html_url": f"https://github.com/{self.repository}/pull/{number}",
             "state": "open", "draft": body["draft"], "merged_at": None, "merge_commit_sha": None,
-            "computed": None, "late": [],
+            "computed": None, "earlier": None, "late": 0,
             "head": {"ref": branch, "sha": self.tip(branch), "repo": repository},
             "base": {"ref": body["base"], "sha": self.tip(), "repo": repository}}
         return {**self._summary(self.pulls[number]), "mergeable": None, "mergeable_state": "unknown"}
 
     def _read(self, pull):
         if pull["late"]:
-            return copy.deepcopy(pull["late"].pop())
+            pull["late"] -= 1
+            return copy.deepcopy(pull["earlier"])
         frame = [self.tip(), pull["head"]["sha"]]
         if pull["state"] != "open":
             state = {"mergeable": None, "mergeable_state": "unknown"}
@@ -189,6 +198,7 @@ class GitHubDouble:
             # GitHub does not document this answer. A refusal is the harder one to handle.
             raise Refused(422, "Validation Failed")
         if pull["state"] == "open":
+            self._remember(pull)
             pull["state"] = "closed"
             self.closes += 1
-        return self._read(pull)
+        return self._summary(pull)

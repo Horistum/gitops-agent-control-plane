@@ -14,7 +14,7 @@ from .io import Closed, NotDispatched, atomic_json, canonical, digest, read_json
 
 MAX_STATE_BYTES = 64_000_000
 MAX_RECEIPT_BYTES = 8_000_000
-# These write nothing outside the run directory. An interrupted or refused one is a note, not a lock.
+# These leave nothing for a later step to settle. An interrupted or refused one is a note, not a lock.
 LOCAL_EFFECTS = frozenset({"commit", "negative-control-commit", "refresh-base", "verify"})
 
 
@@ -132,19 +132,6 @@ class Store:
                 "epoch": self.state["effect_epoch"], "item": task.get("id"),
                 "attempt": task.get("attempt"), "turn": task.get("turn", 0)}
 
-    def recorded_output(self, kind, payload):
-        """Read a consumed prerequisite without starting or replaying an effect."""
-        request = self._request(kind, payload)
-        identity = fingerprint(request)
-        recorded = self.state.get("receipts", {}).get(identity)
-        if not recorded or recorded.get("kind") != kind:
-            raise Closed("Required prior effect has no recorded outcome")
-        value = self.read_receipt(identity)
-        if (value["request"] != request or value["output_hash"] != recorded["output_hash"]
-                or "oversized_output_hash" in value):
-            raise Closed("Prior effect receipt differs or cannot be reused")
-        return copy.deepcopy(value["output"])
-
     def recorded(self, identity):
         return (self.root / "receipts" / (identity + ".json")).exists()
 
@@ -160,7 +147,9 @@ class Store:
         request = self._request(kind, payload)
         identity = fingerprint(request)
         receipt = self.root / "receipts" / (identity + ".json")
-        pending = self.state.get("pending")
+        pending, self.last_effect_id = self.state.get("pending"), None
+        if identity in self.state.get("receipts", {}) and not receipt.exists():
+            raise Closed("Recorded effect receipt is missing; restore it instead of repeating the effect", code="RECEIPT_MISSING")
         if pending and pending["id"] != identity:
             if pending["kind"] not in LOCAL_EFFECTS:
                 raise Closed("A different effect remains pending; reconcile it first")
@@ -174,8 +163,6 @@ class Store:
                 raise Closed("Effect receipt provenance or content differs")
             result = value["output"]
         else:
-            if identity in self.state.get("receipts", {}):
-                raise Closed("Recorded effect receipt is missing; restore it instead of repeating the effect", code="RECEIPT_MISSING")
             if kind == "model" and model_call_action(receipt_available=False,
                     dispatch_state=pending.get("dispatch_state", "legacy_unknown") if pending else "not_started") == "hold":
                 raise Closed("Indeterminate model call; explicit retry-effect must name " + identity, code="MODEL_OUTCOME_UNKNOWN")

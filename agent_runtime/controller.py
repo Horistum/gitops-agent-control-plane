@@ -1,6 +1,7 @@
 """Bounded goal reconciliation using shared decisions and injected I/O adapters."""
 from __future__ import annotations
 
+import contextlib
 import copy
 from pathlib import Path
 import uuid
@@ -14,9 +15,10 @@ from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize
 from .discovery import initial_discovery
 from .authorization import risk_exceeded
 from .git import GitRepository
-from .github import GitHub
+from .github import GitHub, outage
 from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_json
 from .reasoning import Reasoning
+from .recovery import release_hold
 from .store import Store, runtime_fingerprint, validate_authority
 from .diagnostics import record, safe_text
 from .verification import ObservationRejected, Verification
@@ -86,6 +88,10 @@ class Controller:
     def item(self):
         return next(item for item in self.goal["items"] if item["id"] == self.task["id"])
 
+    def base_tip(self):
+        """Only Git shows where the base branch is now."""
+        return self.repo.remote_base() if self.github else self.repo.resolve(self.policy["base_branch"])
+
     def advance(self, phase=None):
         old = phase or self.task["phase"]
         from .workflow import transition
@@ -94,10 +100,15 @@ class Controller:
     def hold(self, reason, *, kind="FAILED", approvable=False, exc=None, phase=None, verification_receipt=None):
         status = "NEEDS_DECISION" if approvable else kind
         self.state.update(status=status, reason=safe_text(reason))
+        exhausted = (self.state.get("technical_recovery") or {}).get("exhausted")
+        if not exhausted:
+            self.state.pop("technical_recovery", None)  # A held run makes no next attempt.
         self.state["diagnostic"] = record(self.root, self.state, exc=exc, message=reason,
                                           operation="tick", phase=phase, kind=status)
-        if self.task and self.state.get("stop_after_merge"):
-            # The owner is leaving. Name the unproven merge instead of asking for one more decision.
+        unanswered = verification_receipt is None and (exhausted or self.state.get("pending"))
+        if self.task and self.state.get("stop_after_merge") and not unanswered:
+            # The owner is leaving, and the merge has its answer. After an outage or an unfinished
+            # observation it has none, and the owner can still ask again or end the run without it.
             from .actions import retire
             retire(self, "cancel", f"Merge {self.task['merge_sha']} is not verified: {reason}")
         elif self.task:
@@ -108,6 +119,22 @@ class Controller:
             if verification_receipt is not None:
                 from .reverification import record_failure
                 record_failure(self, self.task["resume_phase"], verification_receipt)
+
+    @contextlib.contextmanager
+    def outages(self):
+        """Treat two more failures like an outage of bounded length, because finished work depends on them.
+
+        GitHub refuses a question: a token gets rotated, permissions change, and GitHub can answer
+        404 during an incident. The doctor and the start of a run refuse at once.
+        A tool of this machine breaks after a merge: no other attempt can take over from there.
+        """
+        try:
+            yield
+        except Closed as exc:
+            merged = self.task.get("merge_sha") if self.task else self.state.get("projection", {}).get("satisfied")
+            if exc.code != "GITHUB_REFUSED" and not (exc.code == "PROCESS_FAILED" and merged):
+                raise
+            raise outage(exc) from exc
 
     def reconcile_model(self, binding):
         """Restore only a held call's execution frame; the next tick consumes its receipt."""
@@ -131,16 +158,12 @@ class Controller:
         if not isinstance(holder, dict) or not isinstance(payload.get("task"), dict):
             raise Closed("Pending model execution frame is missing")
         restored = copy.deepcopy(holder)
-        # hold() changes only these fields. Never roll back source, memory,
-        # acceptance, policy or other business data to make a receipt fit.
+        # Never roll back source, memory, acceptance, policy or other business
+        # data to make a receipt fit.
         if self.task and holder.get("phase") == "await_human":
             if holder.get("resume_phase") != phase:
                 raise Closed("Held model phase differs from original request")
-            for key in ("phase", "resume_phase", "hold_kind", "approvable", "retryable"):
-                if key in payload["task"]:
-                    restored[key] = copy.deepcopy(payload["task"][key])
-                else:
-                    restored.pop(key, None)
+            release_hold(restored, payload["task"])
         if role_view(restored, phase) != payload["task"]:
             raise Closed("Model execution frame changed; cannot reuse old evidence")
         self.store.recover_model_receipt(binding, getattr(self.reasoning, "recover_completed", None))
@@ -248,7 +271,7 @@ class Controller:
             raise Closed("Carried risk exceeds hard goal ceiling. Cancel and review scope before a new run.",
                          code="RISK_CEILING")
         if self.state["discovery"] is None:
-            head = self.repo.remote_base() if self.github else self.repo.resolve(self.policy["base_branch"])
+            head = self.base_tip()
             if self.github:
                 self.repo.text("update-ref", "refs/heads/" + self.policy["base_branch"], head)
             self.state["discovery"] = initial_discovery(self.state, head, projection["eligible_items"])
@@ -272,11 +295,11 @@ class Controller:
         self.state["discovery"] = None
         self.state.pop("discovery_retry", None)
 
-    def tick(self):
+    def tick(self, *, busy=None):
         from .roles import role_step, apply_step
         from .lifecycle import lifecycle_step
         from .recovery import technical_failure, technical_status
-        with locked(self.root):
+        with locked(self.root, busy=busy):
             self.store.state = Store(self.root).state
             if (self.state["policy_hash"] != fingerprint({"policy": self.policy, "goal": self.goal})
                     or self.state["policy_hash"] != fingerprint({"policy": self.state["policy"], "goal": self.state["goal"]})):
@@ -290,25 +313,26 @@ class Controller:
                 return self.summary()
             self.state["status"] = "RUNNING"
             self.state.pop("reason", None)
-            self.state.pop("diagnostic", None)
+            previous = self.state.pop("diagnostic", None)
             phase = self.task["phase"] if self.task else "reconcile"
             try:
-                if self.state.get("owner_intent"):
-                    from .actions import retire_attempt
-                    retire_attempt(self)
-                elif self.task is None:
-                    self.reconcile()
-                elif phase in ROLE_SCHEMAS:
-                    role_step(self)
-                elif phase.startswith("apply_"):
-                    apply_step(self)
-                else:
-                    lifecycle_step(self)
+                with self.outages():
+                    if self.state.get("owner_intent"):
+                        from .actions import retire_attempt
+                        retire_attempt(self)
+                    elif self.task is None:
+                        self.reconcile()
+                    elif phase in ROLE_SCHEMAS:
+                        role_step(self)
+                    elif phase.startswith("apply_"):
+                        apply_step(self)
+                    else:
+                        lifecycle_step(self)
                 self.state.pop("technical_recovery", None)
             except ExternalPending as exc:
                 self.state.update(status="WAITING_EXTERNAL", reason=safe_text(exc))
                 self.state.pop("technical_recovery", None)
-                self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="tick", phase=phase)
+                self.state["diagnostic"] = record(self.root, self.state, previous, exc=exc, operation="tick", phase=phase)
             except Unavailable as exc:
                 try:
                     recovery = technical_failure(self, exc, int(self.clock()))
@@ -316,15 +340,15 @@ class Controller:
                     self.hold(str(unknown), kind="BLOCKED_POLICY", exc=unknown, phase=phase)
                 else:
                     if recovery["action"] == "exhausted":
-                        exhausted = Closed("Technical retry budget exhausted; explicit owner continuation is required",
-                                           code="TECHNICAL_RETRY_EXHAUSTED")
+                        exhausted = Closed("Technical retry budget exhausted; explicit owner continuation is required. "
+                                           f"Last failure: {exc}", code="TECHNICAL_RETRY_EXHAUSTED", details=exc.details)
+                        exhausted.__cause__ = exc
                         self.hold(str(exhausted), kind="FAILED", exc=exhausted, phase=phase)
                     else:
                         self.state.update(status="WAITING_EXTERNAL", reason=safe_text(exc))
                         self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="tick", phase=phase)
             except ObservationRejected as exc:
                 from control_plane_core.reverification import PHASES
-                self.state.pop("technical_recovery", None)
                 self.hold(str(exc), exc=exc, phase=phase,
                           verification_receipt=exc.details if phase in PHASES and not self.state["pending"] else None)
             except (Closed, CoreError, SchemaValidationError, ValueError) as exc:

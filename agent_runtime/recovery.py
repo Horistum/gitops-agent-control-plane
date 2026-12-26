@@ -1,4 +1,6 @@
 """Normalize operational recovery inputs once for projections and owner actions."""
+import copy
+
 from control_plane_core import CoreError, recovery_actions
 from control_plane_core.execution import technical_recovery
 from .io import Closed, NotDispatched
@@ -15,19 +17,28 @@ def technical_failure(engine, exc, now):
     state, pending = engine.state, engine.state.get("pending")
     if (pending and pending.get("kind") == "model"
             and pending.get("dispatch_state") != "not_started"
-            and not (engine.root / "receipts" / (pending["id"] + ".json")).exists()):
+            and not engine.store.recorded(pending["id"])):
         raise Closed("Indeterminate model call; explicit retry-effect must name " + pending["id"]
                      + "; provider failure: " + str(exc), code="MODEL_OUTCOME_UNKNOWN",
                      details=getattr(exc, "details", {})) from exc
     category = "not_dispatched" if isinstance(exc, NotDispatched) else "transport"
     previous, delay = state.get("technical_recovery", {}), getattr(exc, "retry_after", 0)
-    decision = technical_recovery(previous, now=now, failure_kind=category, retry_after=min(delay, 3600))
+    decision = technical_recovery(previous, now=now, failure_kind=category)
     state["technical_recovery"] = {**decision["checkpoint"],
-        # The core bounds its own delay. A longer deadline of the provider is not shortened.
-        "next_attempt": max(decision["checkpoint"]["next_attempt"], now + delay),
+        # The core knows only its own delays. A longer one that the provider names is respected.
+        "next_attempt": max(decision["checkpoint"]["next_attempt"], now + delay), "asked_to_wait": delay > 0,
         "policy_hash": state["policy_hash"], "runtime_hash": state["runtime_hash"],
         "pending_id": (pending or {}).get("id")}
     return decision
+
+
+def release_hold(task, reserved):
+    """hold() changes only these fields. Give them the values that a reserved model request shows."""
+    for key in ("phase", "resume_phase", "hold_kind", "approvable", "retryable"):
+        if key in reserved:
+            task[key] = copy.deepcopy(reserved[key])
+        else:
+            task.pop(key, None)
 
 
 def reset_technical_recovery(state):
@@ -49,8 +60,12 @@ def reset_technical_recovery(state):
     if task:
         if task.get("phase") != "await_human" or task.get("hold_kind") != "FAILED":
             raise Closed("Technical recovery task changed before owner continuation")
-        task["phase"] = task["resume_phase"]
-        task["retryable"] = False
+        pending = state.get("pending") or {}
+        if pending.get("dispatch_state") == "not_started":
+            # The same request has to be sent, or its reservation would be lost.
+            release_hold(task, pending["request"]["payload"]["task"])
+        else:
+            task["phase"] = task["resume_phase"]
     state.setdefault("technical_recovery_history", []).append(dict(checkpoint))
     state.pop("technical_recovery")
     state.update(status="RUNNING")
@@ -73,6 +88,6 @@ def task_recovery(state):
     view = {**task, "pending": state.get("owner_intent") == "cancel", "agent_calls": state["model_calls"],
             "owner_replans": state.get("owner_replans", {}).get(task.get("id"), 0),
             "failure_code": diagnostic.get("code", task.get("failure_code"))}
-    if risk_exceeded(state):
+    if risk_exceeded(state) or state["model_calls"] >= policy_limits["model_calls"]:
         limits["max_owner_replans"] = 0
     return recovery_actions(view, limits)

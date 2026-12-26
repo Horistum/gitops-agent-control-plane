@@ -20,9 +20,15 @@ from .explain import COMMAND_HELP
 from .planning import delivery_plan, plan_table
 
 
+def announce_wait():
+    if sys.stderr.isatty():  # A program that reads stderr expects nothing but the report of a failure.
+        print("Another step or command of this run is in progress. This one starts when it ends.",
+              file=sys.stderr, flush=True)
+
+
 def drive(engine, steps, poll):
     for _ in range(steps):
-        value = engine.tick()
+        value = engine.tick(busy=announce_wait)
         print(json.dumps(value, ensure_ascii=False), flush=True)
         if value["status"] == "WAITING_EXTERNAL" and poll:
             time.sleep(poll)
@@ -154,7 +160,8 @@ def main(argv=None):
             print(json.dumps(upgrade(args.state, suspend=args.suspend)))
         else:
             print(json.dumps(action(args.state, args.command, getattr(args, "binding", None),
-                                    decision_hash=getattr(args, "decision_hash", None), reason=getattr(args, "reason", ""))))
+                                    decision_hash=getattr(args, "decision_hash", None), reason=getattr(args, "reason", ""),
+                                    busy=announce_wait)))
         return 0
     except Exception as exc:
         from .diagnostics import error_response

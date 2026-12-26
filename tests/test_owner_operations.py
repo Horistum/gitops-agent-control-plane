@@ -1,3 +1,4 @@
+from contextlib import redirect_stderr, redirect_stdout
 import copy
 from http.client import HTTPConnection
 import io
@@ -7,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.error import URLError
@@ -14,14 +16,21 @@ from zipfile import ZipFile
 
 from agent_runtime.actions import action
 from agent_runtime.backup import backup, restore
+from agent_runtime.cli import announce_wait, main
 from agent_runtime.controller import Controller
 from agent_runtime.doctor import diagnose
-from agent_runtime.io import Closed, canonical, locked, read_json
+from agent_runtime.git import GitRepository
+from agent_runtime.io import Closed, canonical, locked, read_json, run
 from agent_runtime.openai_adapter import cache_friendly_json, complete, endpoint
 from agent_runtime.review import create_server
 from agent_runtime.service import RunService
 from agent_runtime.supervisor import supervise
-from runtime_support import ROOT, build_product, goal, policy, proposal
+from runtime_support import ROOT, InProcessProvider, build_product, goal, policy, proposal
+
+
+class Terminal(io.StringIO):
+    def isatty(self):
+        return True
 
 
 class OwnerOperationsTests(unittest.TestCase):
@@ -42,6 +51,19 @@ class OwnerOperationsTests(unittest.TestCase):
         self.config['reasoning'].pop('credentials')
         report = diagnose(self.config, goal())
         self.assertFalse(report['ready']); self.assertEqual(report['checks']['reasoning'], 'not_checked')
+
+    def test_doctor_names_an_origin_or_base_branch_that_does_not_fit(self):
+        run(['git', '-C', str(self.product), 'remote', 'add', 'origin', 'https://github.com/owner/product.git'])
+        self.config['execution'].update(kind='podman', image='tests@sha256:' + '0' * 64)
+        for repository, tip, reason in (  # Letter case makes no difference to GitHub.
+                ('Owner/Product', b'0' * 40 + b'\trefs/heads/main', None), ('Owner/Product', b'', 'Git origin has no branch main'),
+                ('owner/other', b'', 'Git origin differs from authorized repository')):
+            self.config['publication'] = {'kind': 'github', 'repository': repository, 'token_env': 'ABSENT_AUDIT_TOKEN',
+                                          'required_checks': [{'name': 'tests', 'app_id': 15368}]}
+            with self.subTest(repository, reason=reason), patch.object(GitRepository, 'remote', return_value=tip), \
+                    patch('agent_runtime.doctor.Verification.preflight', return_value={}):
+                report = diagnose(self.config, goal())
+                self.assertEqual(report['git_transport'].get('reason'), reason)
 
     def test_real_adapter_handshake_performs_no_http_request(self):
         import agent_runtime
@@ -120,6 +142,46 @@ class OwnerOperationsTests(unittest.TestCase):
         self.assertEqual(result['status'], 'COMPLETED')
         self.assertEqual(delays, [2, 4])
         self.assertEqual(read_json(self.root/'run/health.json')['state'], 'finished')
+
+    def test_the_terminal_waits_for_a_step_or_command_in_progress(self):
+        # `resume` must also wait for the owner command that ran between two of its steps.
+        for command, code, status in ((['resume', '--max-steps', '1'], 2, 'RUNNING'), (['cancel'], 0, 'CANCELLED')):
+            with self.subTest(command), tempfile.TemporaryDirectory(dir=self.root) as directory:
+                engine = Controller.start(Path(directory) / 'run', self.config, goal(), trusted_local=True)
+                engine.reasoning, answer = InProcessProvider(), []
+                terminal = threading.Thread(target=lambda: answer.append(main([*command, '--state', str(engine.root)])))
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(Terminal()) as notice, \
+                        patch.object(Controller, 'resume', return_value=engine):
+                    with locked(engine.root):
+                        terminal.start()
+                        deadline = time.monotonic() + 30
+                        while not notice.getvalue() and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertIn('starts when it ends', notice.getvalue())
+                        self.assertEqual((answer, output.getvalue()), ([], ''))
+                    terminal.join(30)
+                self.assertEqual((answer, json.loads(output.getvalue())['status']), ([code], status))
+
+    def test_a_program_that_waits_reads_no_notice_before_the_error_document(self):
+        with redirect_stderr(io.StringIO()) as errors:
+            announce_wait()
+        self.assertEqual(errors.getvalue(), '')
+
+    def test_a_waiting_command_gets_its_turn_before_the_next_step(self):
+        order, waiting = [], threading.Event()
+
+        def command():
+            with locked(self.root, busy=waiting.set):
+                order.append('command')
+
+        with locked(self.root):
+            terminal = threading.Thread(target=command)
+            terminal.start()
+            self.assertTrue(waiting.wait(30))
+        with locked(self.root, busy=lambda: None):  # A loop starts its next step at once.
+            order.append('step')
+        terminal.join(30)
+        self.assertEqual(order, ['command', 'step'])
 
     def test_backup_roundtrip_resumes_without_repeating_recorded_discovery(self):
         engine = self.start(); engine.tick(); action(engine.root, 'pause')

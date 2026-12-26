@@ -101,13 +101,25 @@ def atomic_json(path, value):
 
 
 @contextlib.contextmanager
-def locked(directory):
+def locked(directory, *, busy=None):
+    """Another writer is an error, unless busy() announces it. Then this one waits for its turn.
+
+    Whoever waits holds the turn. A loop can therefore not start its next step first.
+    """
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (directory / "writer.lock").open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Busy("Another writer owns this run") from None
+    with (directory / "writer.turn").open("a") as turn, (directory / "writer.lock").open("a") as writer:
+        announced = False
+        for stream in (turn, writer):
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not busy:
+                    raise Busy("Another writer owns this run") from None
+                if not announced:
+                    busy()
+                announced = True
+                fcntl.flock(stream, fcntl.LOCK_EX)
+        fcntl.flock(turn, fcntl.LOCK_UN)
         yield
 
 

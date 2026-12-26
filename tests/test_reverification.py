@@ -66,7 +66,7 @@ class ReverificationTests(unittest.TestCase):
                        {"frozen_tests": {}}, {"working_set": []}, {"approvable": True}, {"hold_kind": "BLOCKED_POLICY"}):
             changed = copy.deepcopy(original); changed["task"].update(fields)
             self.assertIsNone(recovery_binding(changed))
-        for fields in ({"pending": {"kind": "model"}}, {"policy_hash": "different"},
+        for fields in ({"pending": {"kind": "model"}}, {"owner_intent": "cancel"}, {"policy_hash": "different"},
                        {"runtime_hash": "different"}, {"goal": {"objective": "different"}}):
             self.assertIsNone(recovery_binding({**original, **fields}))
         with self.assertRaises(Closed): action(engine.root, "reverify", "0" * 64)

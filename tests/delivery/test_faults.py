@@ -1,4 +1,7 @@
-"""Every contact with the outside fails once, in every way. Then late merges and mixtures.
+"""From the first publication on, every contact with the outside fails once, in every planned way.
+
+The controller also dies around every durable write, and after the merge every local Git
+process breaks once. Then come late merges and mixtures.
 
 A single fault must cost neither an owner action nor the attempt. Whatever happens, the
 run ends completed or cancelled, after at most one merge. If a pull request stays open,
@@ -12,7 +15,7 @@ import random
 import tempfile
 import unittest
 
-from harness import FAULTS, Delivery, DeliveryTestCase, Refused, prepared
+from harness import FATAL, FAULTS, KILLED, Delivery, DeliveryTestCase, Refused, prepared
 
 STAGES = {
     "publication lost": ("POST pulls", "drop-before"),
@@ -22,9 +25,22 @@ STAGES = {
     "merge unanswered": ("PUT", "drop-after")}
 
 
-def single(run, position, fault):
-    """One fault at one contact of an otherwise ordinary delivery."""
-    run.disturb(position, fault)
+def single(run, moved, position, fault):
+    """One fault at one contact of a delivery whose base may move while its checks run."""
+    if position:
+        run.disturb(position, fault)
+    if moved:
+        run.disturb("GET commits", "base")
+
+
+def killed(run, position, moment):
+    """The controller process ends around one durable write."""
+    run.last_write = (position, moment)
+
+
+def crippled(run, position, ending):
+    """One local Git process breaks after the merge."""
+    run.broken = position, ending
 
 
 def late(run, delay, followed):
@@ -63,8 +79,9 @@ def mixture(run, seed):
 def command(run, stage, name, position, fault):
     """One fault while an owner command settles what the run has published."""
     run.drive_into(*STAGES[stage])
+    run.contacts.clear()  # Positions count from the command.
     if position:
-        run.disturb(len(run.contacts) + position, fault)
+        run.disturb(position, fault)
     run.act(name)
 
 
@@ -74,11 +91,11 @@ def disturbed(job):
     with tempfile.TemporaryDirectory() as temporary:
         run = Delivery.copy(directory, Path(temporary) / "run", **options)
         scenario(run, *arguments)
-        contacts = len(run.contacts)
         used = run.settle()
         state = run.state
-        return {**run.outcome(), "used": used, "calls": len(run.calls), "contacts": (contacts, run.contacts),
-                "reached": all(where == "" for where, _ in run.plan), "reason": state.get("reason"),
+        return {**run.outcome(), "used": used, "stopped": run.stopped, "reason": state.get("reason"),
+                "contacts": len(run.contacts), "writes": run.writes, "moves": run.moves,
+                "reached": all(where == "" for where, _ in run.plan),
                 "current": state.get("criteria_head") == run.remote.resolve("main")}
 
 
@@ -104,26 +121,49 @@ class FaultTests(DeliveryTestCase):
         self.assertEqual({key: row[key] for key in expected}, expected, row)
 
     def test_no_single_fault_costs_an_owner_action_or_the_attempt(self):
+        for moved in (False, True):
+            undisturbed = self.delivery()
+            single(undisturbed, moved, None, None)
+            undisturbed.drive()
+            cases = [(moved, position, fault) for position in range(1, len(undisturbed.contacts) + 1) for fault in FAULTS]
+            for (_, position, fault), row in self.rows(single, cases, gateway=moved):
+                with self.subTest(moved=moved, contact=undisturbed.contacts[position - 1], position=position, fault=fault):
+                    self.assert_settled(row, reached=True, status="COMPLETED", used=[], pulls=1, open=0)
+
+    def test_the_controller_can_die_around_any_durable_write(self):
         undisturbed = self.delivery()
         undisturbed.drive()
-        cases = [(position, fault) for position, label in enumerate(undisturbed.contacts, 1) for fault in FAULTS
-                 if fault != "refuse" or not label.startswith("git ")]
-        for gateway in (False, True):
-            for case, row in self.rows(single, cases, gateway=gateway):
-                with self.subTest(gateway=gateway, case=case, contact=undisturbed.contacts[case[0] - 1]):
-                    self.assert_settled(row, reached=True, status="COMPLETED", used=[], pulls=1, open=0)
+        cases = [(position, moment) for position in range(1, undisturbed.writes + 1) for moment in ("before", "after")]
+        for case, row in self.rows(killed, cases):
+            with self.subTest(case=case):
+                self.assertGreaterEqual(row["writes"], case[0])
+                self.assert_settled(row, status="COMPLETED", used=[], pulls=1, open=0)
+
+    def test_a_broken_local_process_does_not_cost_merged_work(self):
+        undisturbed = self.delivery()
+        undisturbed.drive()
+        cases = [(position, ending) for position in range(1, undisturbed.processes + 1) for ending in (KILLED, FATAL)]
+        self.assertGreater(len(cases), 40)
+        for case, row in self.rows(crippled, cases):
+            with self.subTest(case=case):
+                self.assert_settled(row, status="COMPLETED", used=[], pulls=1, open=0)
 
     def test_a_merge_that_takes_place_later_than_its_answer_is_found_once(self):
         cases = [(delay, followed) for delay in range(1, 13) for followed in (False, True)]
+        landed = 0
         for case, row in self.rows(late, cases, gateway=True):
             with self.subTest(case=case):
                 self.assert_settled(row, status="COMPLETED", used=[], pulls=1, open=0)
+                landed += row["moves"]  # The base moves only after a late merge that took place.
+        self.assertGreater(landed, 5)
 
     def test_mixtures_of_faults_leave_nothing_behind(self):
         completed = 0
         for case, row in self.rows(mixture, [(seed,) for seed in range(60)]):
             with self.subTest(seed=case):
                 self.assert_settled(row)
+                if row["stopped"]:
+                    self.assertIn("budget exhausted", row["stopped"], row)
                 completed += row["status"] == "COMPLETED"
         self.assertGreater(completed, 20)
 
@@ -131,11 +171,12 @@ class FaultTests(DeliveryTestCase):
         cases = []
         for (stage, name, *_), row in self.rows(command, [
                 (stage, name, None, None) for stage in STAGES for name in ("cancel", "replan")], gateway=True):
-            before, _ = row["contacts"]
-            cases += [(stage, name, position, fault) for position in range(1, before + 1) for fault in FAULTS]
+            contacts = min(row["contacts"], 4)  # Then a new attempt goes on like any other delivery.
+            cases += [(stage, name, position, fault) for position in range(1, contacts + 1) for fault in FAULTS]
         for (stage, name, position, fault), row in self.rows(command, cases, gateway=True):
             with self.subTest(stage=stage, command=name, position=position, fault=fault):
-                self.assert_settled(row, used=[], open=0, status="CANCELLED" if name == "cancel" else "COMPLETED")
+                self.assert_settled(row, reached=True, used=[], open=0,
+                                    status="CANCELLED" if name == "cancel" else "COMPLETED")
                 if name == "cancel":
                     self.assertEqual(row["completed"], row["merges"], row)  # a merge that took place is verified
 

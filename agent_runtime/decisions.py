@@ -40,6 +40,7 @@ def owner_actions(state, diagnostic=None):
         allowed.extend(["reconcile-effect", "retry-effect"] if pending["kind"] == "model" else ["reconcile"])
     if (task and not task.get("merge_sha") and not risk_exceeded(state) and state.get("owner_intent") != "cancel"
             and state.get("owner_replans", {}).get(task["id"], 0) < 2
+            and state["model_calls"] < state["policy"]["limits"]["model_calls"]
             or can_replan_discovery(state)):
         allowed.append("replan")
     if recovery_binding(state):
@@ -75,7 +76,7 @@ def decision_document(state):
         "diagnostic": diagnostic,
         "technical_recovery": state.get("technical_recovery"),
         "reverification_binding": recovery_binding(state),
-        "verification_recovery": task.get("verification_recovery"),
+        "verification_recovery": task.get("verification_recovery") or state.get("completion_recovery"),
         "technical_continue_allowed": not drift and technical_continue_allowed(state),
         "reviews": frame.get("role_results", {}), "feedback": frame.get("feedback", []),
         "discovery": discovery_document(state),

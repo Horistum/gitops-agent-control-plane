@@ -19,6 +19,12 @@ def _reject(item, reason, head):
                  code="RETAINED_EVIDENCE_CHANGED", details={"item": item, "head": head})
 
 
+def undocumented(repo, base, head, paths):
+    """Documentation counts when it has changed since the base of its item and is not empty."""
+    changed = repo.changed(base, head)
+    return [path for path in paths if path not in changed or not (repo.read(head, path) or b"").strip()]
+
+
 def require_retained(engine, head, receipt):
     """Check all earlier commitments, even if a fresh baseline no longer runs them.
 
@@ -33,10 +39,11 @@ def require_retained(engine, head, receipt):
         raise Closed("Completion ledger differs from retained evidence")
     current = engine.task or records[-1]
     require_revision_identity({"head": head, "base": current["base"]}, receipt)
-    if receipt.get("spec_hash") != current["spec_hash"] or receipt.get("passed") is not True:
-        raise Closed("Current revision lacks passing verification")
-
     junit = receipt["junit"]
+    if receipt.get("spec_hash") != current["spec_hash"] or receipt.get("passed") is not True:
+        broken = sorted({*junit["failed_identities"], *junit["error_identities"]})
+        raise Closed("Current revision lacks passing verification"
+                     + (f"; {len(broken)} failing, including {broken[0]}" if broken else ""))
     passed = set(junit["executed_identities"])
     for field in ("skipped_identities", "failed_identities", "error_identities"):
         passed.difference_update(junit[field])
@@ -51,6 +58,8 @@ def require_retained(engine, head, receipt):
                 or original["spec_hash"] != previous["spec_hash"]
                 or original["passed"] is not True or previous["obligations"]["complete"] is not True):
             _reject(item, "missing or stale completion proof", head)
+        if not engine.repo.contains(head, previous["merge_sha"]):
+            _reject(item, f"the revision does not contain its verified merge {previous['merge_sha']}", head)
         frozen = previous["frozen_tests"]
         required = set(original["junit"]["executed_identities"])
         required.update(row["test_id"] for row in frozen["bindings"])
@@ -70,9 +79,8 @@ def require_retained(engine, head, receipt):
                 _reject(item, f"frozen assertion changed at {path}", head)
         for row in items[item]["acceptance"]:
             if row["kind"] == "documentation":
-                for path in row["paths"]:
-                    if not (engine.repo.read(head, path) or b"").strip():
-                        _reject(item, f"documentation disappeared at {path}", head)
+                for path in undocumented(engine.repo, previous["base"], head, row["paths"]):
+                    _reject(item, f"documentation disappeared at {path}", head)
 
 
 def require_integration(engine):
@@ -87,30 +95,46 @@ def require_integration(engine):
 
 
 def require_goal_revision(engine):
-    """Never project historical booleans onto another branch tip: observe that tip once.
+    """Never project historical booleans onto another branch tip: confirm the goal there once.
 
-    Other people may commit after the last merge. Their revision is verified like a candidate,
-    without a model call. One that does not keep the goal completes nothing and ends nothing:
-    the run waits for a newer tip, and its owner can have this one observed again.
+    Other people may commit after the last merge. Their revision needs what the merged commit
+    needed, trusted checks and the same verification, but no model call. A tip that does not
+    confirm the goal completes nothing and ends nothing: the run waits for a newer one, and its
+    owner can have a failed observation repeated.
     """
-    head = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
-    state, last = engine.state, engine.state["archive"][-1]
+    state, last, head = engine.state, engine.state["archive"][-1], engine.base_tip()
+    if (state.get("completion_recovery") or {}).get("head") != head:
+        state.pop("completion_recovery", None)  # That observation was about another tip.
     if head == last["merge_sha"]:
         require_retained(engine, head, last["postmerge_evidence"])
+        if state.get("pending"):
+            engine.store.release("the base branch shows the verified merge again")
         return
-    recovery = state.get("completion_recovery") or {}
-    if recovery.get("head") != head:
-        recovery = {"head": head, "reverifications": 0}
+
+    def unconfirmed(reason):
+        return ExternalPending(f"Base branch moved to {head}, and the goal is not confirmed there ({reason}); "
+                               "waiting for a newer tip", code="GOAL_NOT_CONFIRMED", details={"head": head})
+
+    if not engine.repo.contains(head, last["merge_sha"]):
+        raise unconfirmed(f"it no longer contains the verified merge {last['merge_sha']}")
+    if engine.github:
+        status = engine.github.checks(head)["status"]
+        if status == "pending":
+            raise ExternalPending(f"Base branch moved to {head}; waiting for its trusted checks")
+        if status != "success":
+            raise unconfirmed(f"result of its trusted checks: {status}")
     from .lifecycle import observe
     try:
-        if engine.repo.command("merge-base", "--is-ancestor", last["merge_sha"], head, check=False).returncode:
-            _reject(last["id"], "its verified merge is no longer part of the base branch", head)
-        receipt = observe(engine, "completion", head, external=True,
-                          task={**last, "reverifications": recovery["reverifications"]})
+        receipt = observe(engine, "completion", head, external=True, task=last)
         require_retained(engine, head, receipt)
     except (Closed, CoreError) as exc:
-        state["completion_recovery"] = {**recovery, "reason": str(exc)}
-        raise ExternalPending(f"Base branch moved to {head}, which does not keep the goal ({exc}); waiting for a newer tip",
-                              code="GOAL_NOT_KEPT", details={"head": head}) from exc
+        if getattr(exc, "code", None) == "PROCESS_FAILED":
+            raise  # A broken tool on this machine says nothing about the tip.
+        earlier = state.get("completion_recovery") or {"reverifications": 0}
+        state["completion_recovery"] = {"head": head, "reason": str(exc), "receipt": engine.store.last_effect_id,
+                                        "reverifications": earlier["reverifications"]}
+        raise unconfirmed(exc) from exc
+    if engine.base_tip() != head:
+        raise ExternalPending("Base branch moved again during the observation; the next step observes the newer tip")
     state.pop("completion_recovery", None)
     state.update(base=head, criteria_head=head, cli_cases={key: row["passed"] for key, row in receipt["cli"].items()})

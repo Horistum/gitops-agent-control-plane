@@ -38,7 +38,8 @@ def diagnose(policy, goal, *, junit_root=None):
             repo = GitRepository(policy["product"], policy["base_branch"])
             if not names_repository(repo.text("remote", "get-url", "origin"), policy["publication"]["repository"]):
                 raise Closed("Git origin differs from authorized repository")
-            repo.text("ls-remote", "--exit-code", "origin", "refs/heads/" + policy["base_branch"])
+            if not repo.remote("ls-remote", "origin", "refs/heads/" + policy["base_branch"]):
+                raise Closed("Git origin has no branch " + policy["base_branch"])
             return {"read": "passed", "write": "not_checked", "credentials": "git-transport"}
         probes["git_transport"] = git_read
     for name, probe in probes.items():

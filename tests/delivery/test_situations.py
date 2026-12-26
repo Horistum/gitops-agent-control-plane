@@ -9,7 +9,7 @@ import shutil
 import unittest
 from unittest.mock import patch
 
-from harness import Controller, Delivery, DeliveryTestCase, InProcessProvider, goal, policy
+from harness import Controller, Delivery, DeliveryTestCase, InProcessProvider, Store, explanation_document, goal, policy
 
 CLEAN_PASS = 10  # model calls of one item without a disturbance
 MOVED_BASE = 4  # the reviews of a candidate that was refreshed on another base
@@ -56,13 +56,14 @@ class PublicationTests(DeliveryTestCase):
         run = self.delivery(gateway=True).disturb("POST pulls", "base+drop-after")
         self.assert_delivered(run, calls=MOVED_BASE)
 
-    def conflicting(self):
-        run = self.waiting_for_checks()
+    def conflicting(self, goal_kind="one"):
+        run = self.waiting_for_checks(goal_kind)
         run.commit({"app.py": "def value():\n    return 1  # reviewed\n"})
         report = run.drive()
         self.assertEqual(report["status"], "BLOCKED_POLICY", report)
         self.assertIn("conflict", report["reason"])
         self.assertLessEqual({"cancel", "replan"}, set(run.decision["actions"]))
+        self.assertEqual(run.advice, "replan")
         return run
 
     def test_05a_a_conflicting_base_change_can_be_left_by_cancelling(self):
@@ -76,8 +77,22 @@ class PublicationTests(DeliveryTestCase):
         # The new attempt keeps the accepted tests, so nobody writes them again.
         self.assert_delivered(run, calls=CLEAN_PASS - 1, pulls=2)
 
+    def test_05c_a_conflicting_base_change_is_taken_back(self):
+        run = self.conflicting()
+        run.commit({"app.py": "def value():\n    return 1\n"})
+        self.assertEqual(run.act("reconcile"), "RUNNING")
+        self.assert_delivered(run, calls=MOVED_BASE)
+
+    def test_05d_the_base_branch_is_set_back_to_the_verified_commit(self):
+        run = self.conflicting("approval")
+        run.remote.text("update-ref", "refs/heads/main", run.state["task"]["base"])
+        self.assertEqual(run.act("reconcile"), "RUNNING")
+        self.assertEqual(run.drive()["status"], "NEEDS_DECISION")
+        self.assertEqual(run.act("approve", binding=run.decision["binding"]), "RUNNING")
+        self.assert_delivered(run)
+
     def test_06_the_policy_spells_the_repository_in_another_letter_case(self):
-        run = Delivery.start(self.directory / "run", spelling="Owner/Product")
+        run = Delivery.start(self.directory / "run", spelling="OWNER/product")
         self.assert_delivered(run, calls=CLEAN_PASS)
 
     def test_07_the_owner_cancels_while_the_publication_is_unanswered(self):
@@ -93,6 +108,22 @@ class ChecksTests(DeliveryTestCase):
         run = self.waiting_for_checks()
         run.move_base()
         self.assert_delivered(run, calls=MOVED_BASE)
+
+    def test_08b_the_base_moves_again_before_the_refreshed_candidate_is_published(self):
+        run = self.refreshed()
+        run.move_base()
+        self.assert_delivered(run, calls=2 * MOVED_BASE)
+
+    def test_08c_a_base_branch_that_moves_after_every_refresh_stops_the_attempt(self):
+        run = self.waiting_for_checks()
+        for _ in range(run.state["policy"]["limits"]["repairs"]):
+            run.move_base()
+            self.assertEqual(run.drive(until=lambda step: step["phase"] == "ci")["phase"], "ci")
+        run.move_base()
+        report = run.drive()
+        self.assertEqual((report["status"], report["reason"]), ("BLOCKED_POLICY", "Base refresh budget exhausted"))
+        self.assertEqual(run.act("cancel"), "CANCELLED")
+        self.assert_cancelled(run)
 
     def assert_waits_once(self, contact, fault):
         run = self.waiting_for_checks().disturb(contact, fault)
@@ -128,6 +159,10 @@ class MergeTests(DeliveryTestCase):
     def test_14a_the_owner_cancels_an_unanswered_merge_that_took_place(self):
         run = self.unanswered("drop-after")
         self.assertEqual(run.act("cancel"), "RUNNING")
+        report = explanation_document(Store(run.run))
+        self.assertIn(run.github.pr["merge_commit_sha"], report["summary"])
+        self.assertIn("The run ends after its verification", report["summary"])
+        self.assertIn("The run ends as soon as", " ".join(report["guidance"]))
         self.assert_cancelled(run, completed=1, merges=1)
         self.assertTrue(run.state["archive"][0]["postmerge_evidence"]["passed"])
 
@@ -171,6 +206,26 @@ class CompletionTests(DeliveryTestCase):
         self.assertEqual(report["status"], "WAITING_EXTERNAL", report)
         self.assertNotIn("goal_evidence", run.state)
         run.commit({"app.py": delivered + "# Restored\n"})
+        self.assert_delivered(run)
+
+    def test_16c_someone_reverts_the_change_while_the_commit_before_is_verified(self):
+        run = self.merged()
+        run.move_base()
+        run.disturb("GET commits", lambda: run.commit({"app.py": "def value():\n    return 1\n"}) and None)
+        report = run.drive(limit=4)
+        self.assertEqual(report["status"], "WAITING_EXTERNAL", report)
+        self.assertNotIn("goal_evidence", run.state)
+
+    def test_16d_the_trusted_checks_of_the_following_commit_count_as_well(self):
+        run = self.merged()
+        run.move_base()
+        for conclusion, code in ((None, "EXTERNAL_PENDING"), ("failure", "GOAL_NOT_CONFIRMED"),
+                                 ("cancelled", "GOAL_NOT_CONFIRMED"), ({"unexpected": "shape"}, "GOAL_NOT_CONFIRMED")):
+            with self.subTest(conclusion=conclusion):
+                run.github.checks = lambda revision: conclusion
+                report = run.drive(limit=2)
+                self.assertEqual((report["status"], report["diagnostic"]["code"]), ("WAITING_EXTERNAL", code), report)
+        run.github.checks = lambda revision: "success"
         self.assert_delivered(run)
 
     def assert_own_copy(self, *, restart):

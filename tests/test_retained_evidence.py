@@ -5,11 +5,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from control_plane_core import CoreError
 from agent_runtime.actions import action
 from agent_runtime.controller import Controller
 from agent_runtime.decisions import decision_document
 from agent_runtime.io import Closed, digest
-from agent_runtime.retained import needs_integration, require_integration
+from agent_runtime.retained import needs_integration, require_integration, undocumented
 from runtime_support import InProcessProvider, build_product, goal, policy
 
 
@@ -109,6 +110,28 @@ class RetainedEvidenceTests(unittest.TestCase):
         self.assert_blocked("documentation disappeared", before)
         self.assertEqual(self.engine.task["resume_phase"], "baseline")
 
+    def test_documentation_counts_only_when_the_item_has_changed_it(self):
+        self.start()
+        base = self.repo.resolve("main")
+        head = self.advance_main({"README.md": "New words\n"})
+        self.assertEqual(undocumented(self.repo, base, head, ["README.md", "app.py"]), ["app.py"])
+
+    def test_equal_content_does_not_replace_the_verified_merge(self):
+        self.start()
+        self.drive(completed=1, phase="reconcile")
+        first = self.engine.state["archive"][0]
+        rewritten = self.repo._commit_tree(self.repo.text("rev-parse", "main^{tree}"), [first["base"]], "rewritten")
+        self.repo.text("update-ref", "refs/heads/main", rewritten)
+        self.assert_blocked(f"does not contain its verified merge {first['merge_sha']}", rewritten)
+
+    def test_completion_checks_the_archived_proof_again(self):
+        self.start()
+        self.drive(completed=2, phase="reconcile")
+        archive = self.engine.state["archive"]
+        archive[0] = {**archive[0], "obligations": {"complete": False}}
+        self.engine.store.save()
+        self.assert_blocked("missing or stale completion proof", self.repo.resolve("main"))
+
     def test_unrelated_base_change_preserves_regressions_and_rebinds_results(self):
         self.start()
         self.drive(completed=1, phase="reconcile")
@@ -147,7 +170,8 @@ class RetainedEvidenceTests(unittest.TestCase):
         self.drive(completed=2, phase="reconcile")
         observed = self.engine.state["criteria_head"]
         before = self.advance_main({"app.py": (self.product / "app.py").read_text()})
-        self.assert_blocked(f"Base branch moved to {before}, which does not keep the goal", before, status="WAITING_EXTERNAL")
+        self.assert_blocked(f"Base branch moved to {before}, and the goal is not confirmed there", before,
+                            status="WAITING_EXTERNAL")
         self.assertEqual(self.engine.state["criteria_head"], observed)
         self.assertNotIn("replan", decision_document(self.engine.state)["actions"])
         with self.assertRaisesRegex(Closed, "Merged work"):
@@ -163,6 +187,16 @@ class RetainedEvidenceTests(unittest.TestCase):
         self.assertEqual([call.args[1] for call in observation.call_args_list], [moved])
         self.assertEqual(self.engine.state["criteria_head"], moved)
         self.assertEqual(len(self.engine.reasoning.calls), calls)
+
+    def test_an_observation_that_cannot_be_judged_does_not_confirm_the_tip(self):
+        self.start()
+        self.drive(completed=2, phase="reconcile")
+        moved = self.advance_main({"README.md": "Additional instructions\n"})
+        problem = "Malformed external process observation"
+        with patch.object(self.engine.verification, "observe", side_effect=CoreError(problem)):
+            self.assert_blocked(problem, moved, status="WAITING_EXTERNAL")
+        self.assertIsNone(decision_document(self.engine.state)["verification_recovery"]["receipt"])
+        self.assertEqual(self.drive()["status"], "COMPLETED")
 
     def test_postmerge_skip_never_advances_criteria_or_completed_ledger(self):
         self.start()

@@ -37,7 +37,7 @@ COMMAND_HELP = {
     "approve-work": "Authorize the accepted work plan, scenarios and source scope for this attempt.",
     "retry": "Retired command; use a displayed bound reverify or technical continue action.",
     "reverify": "Repeat completed verification against unchanged source, scope and frozen assertions; no model replay.",
-    "reconcile": "Resume a replay-safe pending non-model effect.",
+    "reconcile": "Look at a pending non-model effect again now, without waiting for the next attempt.",
     "reconcile-effect": "Consume the original receipt of an exact pending model call; no new call.",
     "retry-effect": "Abandon an uncertain model call and allow a replacement; possible duplicate cost.",
     "replan": "Retire the current attempt and plan again within the existing budget.",
@@ -116,6 +116,7 @@ def action_guidance(store, decision):
     code = (decision.get("diagnostic") or {}).get("code")
     unstarted = pending.get("kind") == "model" and pending.get("dispatch_state") == "not_started"
     technical_continue = decision.get("technical_continue_allowed", False)
+    asked_to_wait = (state.get("technical_recovery") or {}).get("asked_to_wait")
     receipt = None
     if pending.get("kind") == "model" and not unstarted:
         if not re.fullmatch(r"[0-9a-f]{64}", pending.get("id", "")):
@@ -155,15 +156,14 @@ def action_guidance(store, decision):
         elif name == "cancel":
             condition = ("Repeating cancel ends the run now. The reason then names what stays open or unverified."
                          if state.get("owner_intent") == "cancel" or state.get("stop_after_merge") else
-                         "Closes an open pull request, or verifies a merge that already took place, before the run ends. A second cancel ends it at once.")
+                         "Closes the pull request unless somebody else changed it, or verifies a merge that already took place, before the run ends. A second cancel ends it at once.")
         elif name == "continue":
             condition = ("Explicitly renews this exhausted technical retry episode while preserving its pending effect and lifetime budgets."
                          if technical_continue else "Only removes pause. A hold still requires its own recovery action.")
         elif name == "reconcile":
-            condition = "Resume only the recorded replay-safe non-model effect; then run one tick."
+            condition = "The next step looks at the recorded non-model effect again; then run one tick."
         if state["status"] in {"COMPLETED", "CANCELLED"}:
-            enabled = False
-            condition = "This run is terminal; no recovery step is required."
+            condition = "This run has ended. Only a backup needs it paused."
         actions.append({"id": name, "label": name, "description": COMMAND_HELP[name],
                         "command": _command(root, name, *args), "condition": condition, "enabled": enabled})
 
@@ -181,13 +181,24 @@ def action_guidance(store, decision):
                 "condition": "Explicitly retires this eligible unchanged held attempt." if suspend else
                              "No pending effect or active task; keeps the run paused."})
             break
-    if (code not in {"RUNTIME_CHANGED", "AUTHORITY_CHANGED"} and (not pending or unstarted)
+    # A step replays a recorded answer without another call, and a refused replay holds the run.
+    unknown = pending.get("kind") == "model" and not unstarted and not (receipt["present"] and state["status"] == "RUNNING")
+    if (code not in {"RUNTIME_CHANGED", "AUTHORITY_CHANGED"} and not unknown
             and not state["paused"] and state["status"] in {"RUNNING", "WAITING_EXTERNAL"}):
+        due = " A step before the next attempt is due does nothing." if state.get("technical_recovery") else ""
+        condition = "Restore the unavailable dependency first." + due
+        if unstarted:
+            condition = "The model was not dispatched; retain its reservation and retry after the persisted technical deadline."
+        elif state["status"] == "RUNNING":
+            condition = "May execute work and reserve a model call within the authorized budget."
+        elif asked_to_wait:
+            condition = "The provider asked for this pause." + due
+        elif code == "GOAL_NOT_CONFIRMED":
+            condition = "The step looks for a newer commit of the base branch and at its checks. It does not repeat a failed verification."
+        elif code == "EXTERNAL_PENDING":
+            condition = "The step asks again." + due
         actions.append({"id": "tick", "label": "Run one step", "description": COMMAND_HELP["tick"],
-                        "command": _command(root, "tick"), "enabled": True,
-                        "condition": "The model was not dispatched; retain its reservation and retry after the persisted technical deadline."
-                                     if unstarted else "Restore the unavailable dependency first." if state["status"] == "WAITING_EXTERNAL"
-                                     else "May execute work and reserve a model call within the authorized budget."})
+                        "command": _command(root, "tick"), "enabled": True, "condition": condition})
 
     preferred = None
     if state["status"] not in {"COMPLETED", "CANCELLED"}:
@@ -196,13 +207,19 @@ def action_guidance(store, decision):
         elif code != "AUTHORITY_CHANGED":
             if technical_continue:
                 preferred = "continue"
-            elif pending and not unstarted:
+            elif unknown:
                 # Never recommend another paid dispatch as the default recovery.
-                preferred = "reconcile-effect" if pending["kind"] == "model" else "reconcile"
+                preferred = "reconcile-effect"
+            elif state["paused"] and state["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
+                preferred = "continue"
+            elif (pending and not unstarted and state["status"] != "RUNNING"
+                  and code != "EXTERNAL_PENDING" and not asked_to_wait):
+                # What was refused for a reason, such as a conflict with the base, is refused again.
+                preferred = "replan" if code in {"POLICY_BLOCKED", "PULL_REQUEST_CHANGED"} else "reconcile"
             elif decision["approvable"]:
                 preferred = decision["approval_action"]
             elif state["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
-                preferred = "continue" if state["paused"] else "tick"
+                preferred = "tick"
             elif state["status"] == "FAILED":
                 preferred = "reverify"
             elif code in {"DISCOVERY_NOT_SELECTED", "CONTEXT_LIMIT"}:
@@ -221,7 +238,7 @@ def explanation_document(store, limit=10):
     actions, next_action, receipt = action_guidance(store, decision)
     message = (diagnostic or {}).get("message") or state.get("reason")
     if not message:
-        message = {"COMPLETED": "The authorized goal is complete; inspect the merged result in the run repository.",
+        message = {"COMPLETED": "The authorized goal is complete; inspect the merge commit in the run repository.",
                    "CANCELLED": "This run was cancelled.",
                    "RUNNING": "The run is ready for its next controller step.",
                    "WAITING_EXTERNAL": "The run is waiting for an external dependency.",
@@ -233,7 +250,8 @@ def explanation_document(store, limit=10):
                    if receipt else "A replay-safe non-model effect is pending. The next step reconciles it.")
     if state["paused"]:
         message = "Advancement is paused. " + message
-    guidance = recovery_steps((diagnostic or {}).get("code"), state) if diagnostic or state.get("pending") else []
+    leaving = state.get("owner_intent") or state.get("stop_after_merge")
+    guidance = recovery_steps((diagnostic or {}).get("code"), state) if diagnostic or state.get("pending") or leaving else []
     warnings = []
     try:
         log = recent_events(store.root, limit)

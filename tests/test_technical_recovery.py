@@ -1,11 +1,12 @@
 """Real durable state and Git with controlled transport failures."""
+import contextlib
 import copy
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runtime.actions import action
+from agent_runtime.actions import action, upgrade
 from agent_runtime.controller import Controller
 from agent_runtime.io import Closed, ExternalPending, NotDispatched, Unavailable
 from agent_runtime.store import Store
@@ -23,6 +24,73 @@ class TechnicalRecoveryTests(unittest.TestCase):
 
     def restart(self):
         self.engine = Controller(self.engine.root, clock=lambda: self.now)
+
+    def drive(self, phase=None):
+        for _ in range(60):
+            report = self.engine.tick()
+            if report["status"] != "RUNNING" or report["phase"] == phase:
+                return report
+        self.fail("The run did not converge")
+
+    def exhaust(self, target, failure):
+        with patch(target, side_effect=failure):
+            for _ in range(7):
+                report = self.engine.tick()
+                self.now = self.engine.state["technical_recovery"]["next_attempt"]
+        self.assertEqual((report["status"], report["diagnostic"]["code"]), ("FAILED", "TECHNICAL_RETRY_EXHAUSTED"))
+        self.assertIn(f"Last failure: {failure}", report["reason"])
+
+    def continue_with_a_new_version(self, **options):
+        """The rest of the test runs with the installed new version."""
+        with contextlib.ExitStack() as stack:
+            for name in ("store", "controller", "actions"):
+                stack.enter_context(patch(f"agent_runtime.{name}.runtime_fingerprint", return_value="f" * 64))
+            self.addCleanup(stack.pop_all().close)
+        action(self.engine.root, "pause")
+        self.assertTrue(upgrade(self.engine.root, **options)["paused"])
+        self.assertEqual(RunService(self.engine.root).explain()["next_action"]["id"], "continue")
+        self.assertEqual(action(self.engine.root, "continue")["status"], "RUNNING")
+        self.restart()
+
+    def test_an_upgrade_ends_the_exhausted_episode_of_the_old_version(self):
+        for phase in (None, "architect"):
+            with self.subTest(phase=phase):
+                self.doCleanups()  # The second case starts with the old version again.
+                self.setUp()
+                if phase:
+                    self.drive(phase)
+                self.exhaust("agent_runtime.reasoning.Reasoning.prepare", Unavailable("offline"))
+                self.continue_with_a_new_version(suspend=phase is not None)
+                self.assertNotIn("technical_recovery", self.engine.state)
+                self.assertEqual(self.drive()["status"], "COMPLETED")
+
+    def test_an_upgrade_leaves_a_cancelled_run_cancelled(self):
+        self.exhaust("agent_runtime.reasoning.Reasoning.prepare", Unavailable("offline"))
+        episode = self.engine.state["technical_recovery"]
+        self.assertEqual(action(self.engine.root, "cancel")["status"], "CANCELLED")
+        self.restart()
+        self.engine.state["technical_recovery"] = episode  # Version 1.10.1 kept it in a cancelled run.
+        self.engine.store.save()
+        action(self.engine.root, "pause")
+        upgrade(self.engine.root)
+        self.assertEqual(Store(self.engine.root).state["status"], "CANCELLED")
+
+    def test_a_new_version_looks_again_at_a_goal_that_an_older_one_did_not_complete(self):
+        with patch("agent_runtime.retained.require_goal_revision", side_effect=Closed("Base moved after final verification")):
+            self.assertEqual(self.drive()["status"], "BLOCKED_POLICY")
+        self.assertEqual((self.engine.state["completed"], self.engine.task), (["TASK-1"], None))
+        self.continue_with_a_new_version()
+        self.assertEqual(self.drive()["status"], "COMPLETED")
+
+    def test_continue_sends_the_reserved_call_of_an_attempt(self):
+        self.drive("architect")
+        self.exhaust("agent_runtime.reasoning.run", NotDispatched("no child"))
+        pending, calls = copy.deepcopy(self.engine.state["pending"]), self.engine.state["model_calls"]
+        action(self.engine.root, "continue")
+        self.restart()
+        self.assertEqual(self.engine.tick()["status"], "RUNNING")
+        self.assertIn(pending["id"], self.engine.state["receipts"])
+        self.assertEqual((self.engine.state["model_calls"], self.engine.task["attempt"]), (calls, 1))
 
     def test_not_dispatched_reservation_survives_restart_and_deadline(self):
         with patch("agent_runtime.reasoning.run", side_effect=NotDispatched("no child")):

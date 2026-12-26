@@ -1,7 +1,6 @@
 """Authenticated GitHub observations, idempotent PR publication and exact merge."""
 from __future__ import annotations
 
-import contextlib
 from http.client import HTTPException
 import time
 from urllib import error, parse, request
@@ -28,7 +27,7 @@ def _secondary_limit(exc):
     except (InvalidJSON, ValueError, OSError, HTTPException, RecursionError):
         return False
     message = body.get("message") if isinstance(body, dict) else None
-    return isinstance(message, str) and message.startswith("You have exceeded a secondary rate limit.")
+    return isinstance(message, str) and message.startswith("You have exceeded a secondary rate limit")
 
 
 def _retry_delay(exc):
@@ -44,32 +43,12 @@ def _retry_delay(exc):
         if reset is not None:
             delay = max(delay or 0, reset - int(time.time()))
         delay = delay or 60
-    # Do not silently shorten a provider deadline to the core's retry cap.
-    if delay and delay > 3600:
-        raise Closed("GitHub retry delay exceeds the one-hour automatic retry limit", code="GITHUB_REFUSED",
-                     details={"http_status": exc.code, "retry_after": delay}) from None
     return delay or 0
 
 
-def outage(exc):
+def outage(exc, message=None, code=None):
     """The same report as a technical failure: retried a bounded number of times."""
-    details = getattr(exc, "details", {})
-    return Unavailable(str(exc), code=getattr(exc, "code", None), details=details, retry_after=details.get("retry_after", 0))
-
-
-@contextlib.contextmanager
-def refusals_wait():
-    """In the middle of a delivery, treat a refused question like an outage of bounded length.
-
-    A token gets rotated, permissions change, and GitHub can answer 404 during an incident.
-    That is no reason to lose reviewed work. The doctor and the start of a run refuse at once.
-    """
-    try:
-        yield
-    except Closed as exc:
-        if exc.code != "GITHUB_REFUSED":
-            raise
-        raise outage(exc) from exc
+    return Unavailable(message or str(exc), code=code or getattr(exc, "code", None), details=getattr(exc, "details", {}))
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -85,7 +64,7 @@ class GitHub:
         self.opener = request.build_opener(NoRedirect())
         self.credentials = credentials or CredentialResolver()
 
-    def api(self, path, method="GET", body=None, optional=False):
+    def api(self, path, method="GET", body=None, optional=False, shape=dict):
         if (path != self.prefix and not path.startswith(self.prefix + "/")) or ".." in path:
             raise Closed("GitHub path exceeds configured repository")
         if self.transport:
@@ -106,7 +85,10 @@ class GitHub:
                 data = response.read(8_000_001)
                 if len(data) > 8_000_000:
                     raise Closed("GitHub response exceeds byte limit")
-                return loads(data)
+                answer = loads(data)
+            if not isinstance(answer, shape):
+                raise Unavailable("GitHub answered with another kind of JSON")
+            return answer
         except error.HTTPError as exc:
             if optional and exc.code == 404:
                 return None
@@ -125,10 +107,11 @@ class GitHub:
     def pages(self, path, key=None):
         rows = []
         for page in range(1, 51):
-            value = self.api(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}")
-            part = value[key] if key else value
+            value = self.api(path + ("&" if "?" in path else "?") + f"per_page=100&page={page}",
+                             shape=dict if key else list)
+            part = value.get(key) if key else value
             if not isinstance(part, list):
-                raise Closed("Malformed paginated GitHub response")
+                raise Unavailable(f"GitHub answered without {key}")
             rows.extend(part)
             if len(part) < 100:
                 return rows
@@ -148,40 +131,55 @@ class GitHub:
         if type(number) is not int or number < 1:
             raise Closed("Invalid pull request number")
         pull = self.api(self.prefix + f"/pulls/{number}")
-        if not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] != number:
+        if type(pull.get("number")) is not int:
+            raise Unavailable("GitHub answered without a pull request")
+        if pull["number"] != number:
             raise Closed("GitHub answered with another pull request")
         return pull
 
     def identity(self, pull, head):
-        """This is the attempt's own pull request, and it shows exactly this candidate.
+        """This is the attempt's own pull request, open or merged, and it shows exactly this candidate.
 
         base.sha is deliberately not compared. GitHub records it when a pull request is opened
         or pushed, so it does not say where the base branch is now. Only Git shows that.
         """
         base, source = pull.get("base") or {}, pull.get("head") or {}
-        repository = self.config["repository"].lower()  # GitHub ignores the letter case of names.
-        if base.get("ref") != self.branch or any(
-                str((side.get("repo") or {}).get("full_name")).lower() != repository for side in (base, source)):
-            raise Closed(f"Pull request {pull.get('number')} belongs to another repository or base branch")
-        if source.get("sha") != sha(head):
-            raise Closed(f"Pull request {pull.get('number')} shows commit {source.get('sha')}, not the candidate {head}")
+        if pull.get("state") == "closed" and not pull.get("merged_at"):
+            problem = "was closed outside this run without a merge"
+        elif base.get("ref") != self.branch or not self.owns(base) or not self.owns(source):
+            problem = "belongs to another repository or base branch"
+        elif source.get("sha") != sha(head):
+            problem = f"shows commit {source.get('sha')}, not the candidate {head}"
+        else:
+            return
+        raise Closed(f"Pull request {pull.get('number')} {problem}", code="PULL_REQUEST_CHANGED")
 
-    def exact_pull(self, number, head):
+    def owns(self, side):
+        """GitHub ignores the letter case of repository names."""
+        return str((side.get("repo") or {}).get("full_name")).lower() == self.config["repository"].lower()
+
+    def exact_pull(self, repo, number, head):
+        """The attempt's pull request, once it shows this candidate."""
         pull = self.pull(number)
+        shown = (pull.get("head") or {}).get("sha")
+        if pull.get("state") == "open" and shown != head and repo.contains(head, shown):
+            # Nobody has added anything. GitHub can show a push late, also after it was seen once.
+            raise ExternalPending(f"Pull request {number} still shows the earlier commit {shown}")
         self.identity(pull, head)
         return pull
 
-    def merged(self, number, head):
+    def merged(self, repo, number, head):
         """The commit that merged this exact candidate, or None while it is not merged."""
-        pull = self.exact_pull(number, head)
+        pull = self.exact_pull(repo, number, head)
         return sha(pull["merge_commit_sha"]) if pull.get("merged_at") else None
 
     def find(self, branch):
         """An attempt owns its branch name, so its pull request can be found without a number."""
         query = parse.urlencode({"state": "all", "head": self.config["repository"].split("/")[0] + ":" + branch})
-        # GitHub skips a filter that it cannot read and then lists every pull request.
+        # GitHub skips a filter that it cannot read and then lists every pull request. The
+        # filter names an owner, so it also matches a fork that belongs to the same owner.
         rows = [row for row in self.pages(self.prefix + "/pulls?" + query)
-                if (row.get("head") or {}).get("ref") == branch]
+                if (row.get("head") or {}).get("ref") == branch and self.owns(row["head"])]
         if len(rows) > 1:
             raise Closed(f"Branch {branch} has several pull requests: " + ", ".join(str(row["number"]) for row in rows))
         return rows[0] if rows else None
@@ -197,22 +195,26 @@ class GitHub:
                     "draft": False})
             except Closed as exc:
                 # "It already exists" is a refusal too. The next step looks again.
-                raise Unavailable(f"The pull request is not confirmed ({exc})", code="PUBLICATION_NOT_CONFIRMED",
-                                  details=exc.details) from exc
-        if pull.get("state") == "closed" and not pull.get("merged_at"):
-            raise Closed(f"Pull request {pull['number']} was closed outside this run without a merge")
+                raise outage(exc, f"The pull request is not confirmed ({exc})", "PUBLICATION_NOT_CONFIRMED") from exc
+            if type(pull.get("number")) is not int:
+                raise Unavailable("The pull request is not confirmed", code="PUBLICATION_NOT_CONFIRMED")
         shown = (pull.get("head") or {}).get("sha")
         if shown != head and pull.get("state") == "open":
             # Repairs and base refreshes extend the published candidate; an
             # unrelated external rewrite must never be silently overwritten.
-            extends = repo.command("merge-base", "--is-ancestor", sha(shown), sha(head), check=False).returncode == 0
-            self.identity(pull, shown if extends else head)
+            self.identity(pull, shown if repo.contains(head, shown) else head)
             repo.publish_branch(branch, head)
-            pull = self.pull(pull["number"])
-            if (pull.get("head") or {}).get("sha") == shown:
-                raise ExternalPending("GitHub does not show the pushed candidate yet")
+            pull = self.exact_pull(repo, pull["number"], head)
         self.identity(pull, head)
         return {"number": pull["number"], "head": head, "base": base, "url": pull["html_url"]}
+
+    def close(self, number):
+        """Ask GitHub to close it. A refusal proves nothing, so the answer is only reported."""
+        try:
+            self.api(self.prefix + f"/pulls/{number}", "PATCH", {"state": "closed"})
+        except Closed as exc:
+            return str(exc)
+        return "GitHub accepted the request to close it"
 
     def preflight(self):
         metadata = self.api(self.prefix)
@@ -254,29 +256,27 @@ class GitHub:
                     observed = {(row.get("context"), row.get("integration_id")) for row in params.get("required_status_checks", [])}
                     checks_ok |= params.get("strict_required_status_checks_policy") is True and required <= observed
         if not checks_ok or not {"pull_request", "deletion", "non_fast_forward"} <= types:
-            raise Closed("Required server-side PR, strict trusted checks and no-bypass governance absent")
+            # GitHub also hides existing rules from a token without the permission to see them.
+            raise Closed("Required server-side PR, strict trusted checks and no-bypass governance absent",
+                         code="GITHUB_REFUSED")
 
-    def prepare_merge(self, number, head):
+    def prepare_merge(self, repo, number, head):
         """Check readiness before reserving a write. Only the returned call can send it."""
-        pull = self.exact_pull(number, head)
-        if pull.get("merged_at"):
-            merged = sha(pull["merge_commit_sha"])
-            return lambda: merged
+        pull = self.exact_pull(repo, number, head)
         self.governance()
-        if pull.get("state") == "closed":
-            raise Closed(f"Pull request {number} was closed outside this run without a merge")
         if pull.get("draft") or pull.get("mergeable") is not True or pull.get("mergeable_state") != "clean":
-            raise ExternalPending("GitHub mergeability/review/strict checks are not ready")
-        if not self.checks(head)["passed"]:
-            raise ExternalPending("Exact candidate checks are not successful")
+            raise ExternalPending(f"Pull request {number} cannot be merged yet; "
+                                  f"GitHub shows its state as {pull.get('mergeable_state')}")
+        observed = self.checks(head)
+        if not observed["passed"]:
+            raise ExternalPending(f"Exact candidate checks are not successful ({observed['status']})")
 
         def submit():
             try:
                 result = self.api(self.prefix + f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "merge"})
             except Closed as exc:
                 # A refusal does not prove that an earlier request had no effect. The next step looks.
-                raise Unavailable(f"The merge is not confirmed ({exc})", code="MERGE_NOT_CONFIRMED",
-                                  details=exc.details) from exc
+                raise outage(exc, f"The merge is not confirmed ({exc})", "MERGE_NOT_CONFIRMED") from exc
             if result.get("merged") is not True:
                 raise Unavailable("The merge is not confirmed", code="MERGE_NOT_CONFIRMED")
             return sha(result["sha"])

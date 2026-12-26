@@ -7,7 +7,7 @@ import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from control_plane_core import evaluate_predicates
-from .io import Closed, Unavailable, digest, isolated_environment, loads, run
+from .io import Closed, Unavailable, digest, failure, isolated_environment, loads, run
 
 
 class ObservationRejected(Closed):
@@ -108,7 +108,10 @@ class Verification:
                 "--workdir", "/workspace", "--volume", str(root) + ":/workspace:rw,Z",
                 "--entrypoint", argv[0], self.config["image"], *argv[1:]]
         try:
-            return self._execute(args)
+            result = self._execute(args)
+            if result.returncode == 125:  # Podman itself failed. That says nothing about the product.
+                raise failure(result)
+            return result
         finally:
             # A timed-out client must not leave a worker running with the mount.
             run(["podman", "rm", "--force", "--ignore", name], timeout=30)
