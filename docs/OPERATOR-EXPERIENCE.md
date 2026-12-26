@@ -43,10 +43,11 @@ making a decision.
 | Advance once / drive until stopped | tick / resume | Executes ready work; does not clear a hold or pause |
 | Remove a pause | continue | Unpauses; a blocked hold still needs its own recovery |
 | Re-observe failed verification | reverify --binding ... | Repeats completed verification on unchanged source, scope and frozen tests |
-| Recover a pending non-model effect | reconcile | Resumes a replay-safe effect; follow with a tick |
+| Look at a pending non-model effect again now | reconcile | Skips the retry delay of a replay-safe effect; follow with a tick |
 | Recover a pending model result | reconcile-effect --binding ... | Requires the original receipt; no replacement call |
 | Explicitly replace an uncertain model call | retry-effect --binding ... | May incur duplicate cost; retains the lifetime budget |
-| Retire an attempt and plan again | replan | Requires cleared pending effects and remaining authority/budget |
+| Retire an attempt and plan again | replan | Closes its open PR first; requires remaining authority/budget |
+| End the run | cancel | Closes the open PR or verifies a merge that took place; repeat it to end without an answer |
 | Accept changed runtime bytes | pause, then upgrade | Requires a quiescent boundary; eligible unchanged held attempts can require explicit --suspend |
 
 Each command's `--help` explains its scope. Existing names remain supported.

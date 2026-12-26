@@ -94,15 +94,19 @@ Commit statuses alone are insufficient.
 | A high or critical defect in a proposal | Repair and review again. Owner approval remains required for that item's corrected SHA across replans. A change risk above the goal ceiling still blocks work. |
 | A required test disappears, skips or fails | Stop delivery. Restore the earlier behavior and assertions. A frozen test file must retain its exact contents, even if the change is a comment. |
 | A required document vanishes or becomes empty | Restore the document. The check cannot evaluate whether its prose is correct. |
-| A check fails after merge | Preserve the merge SHA and investigate. Reverify unchanged inputs only when offered. A different fix requires fresh authority. |
+| A check fails after merge | Preserve the merge SHA and investigate. Reverify unchanged inputs only when offered. A different fix requires fresh authority. Cancel ends the run and names the unverified merge. |
 | GitHub is still waiting for review | The controller polls before recording a merge intent. It checks the current base and approval before attempting a new write. |
-| GitHub confirms throttling | Respect the retry delay. A delay over one hour stops automation. A permission denial blocks. Read-only PR context retries reuse the recorded model request. |
+| GitHub confirms throttling | Nothing to do. The run respects the whole retry delay. Read-only PR context retries reuse the recorded model request. |
+| GitHub or the Git remote does not answer or refuses a question | Restore the connection, token or permission. The run asks a bounded number of times and then offers `continue`. A write is never sent again before the PR shows that it had no effect. |
+| Somebody else changed, closed or merged the PR | Inspect the named commit. Cancel ends the run and leaves that PR as it is. Close a changed PR yourself before a replan. |
+| The run should end now | Cancel, at any point. Repeat it if GitHub does not answer, then settle the PR or merge that the reason names. |
 | A verifier process stops with malformed JUnit, a timeout or excessive output | Inspect the recorded failure. Reverify after fixing the external cause, or retire unmerged work. Uncertain cleanup keeps the pending operation. |
 | A model call might have been sent | Restore the exact receipt and use the offered reconciliation. Only an explicit replacement can risk another charge. |
 
 Earlier tests, frozen assertions, documentation and integration obligations
 remain active throughout the run. The controller checks the branch tip again
-before reporting success. This is a point-in-time guarantee. Future changes
+before reporting success. It verifies commits that followed the last merge first,
+without a model call. This is a point-in-time guarantee. Future changes
 outside this run require their own checks. See [verification limits](VERIFICATION.md)
 for assumptions about the test harness and the product.
 

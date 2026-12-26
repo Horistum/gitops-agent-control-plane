@@ -123,7 +123,10 @@ The state directory is owned by one OS user and protected by an advisory writer
 lock. Each effect persists an intent before execution. Its receipt binds run,
 policy, runtime, item, attempt, turn and exact request. Receipt consumption and
 phase advancement are saved together. Git commit identities are deterministic;
-GitHub publication and merge reconcile server observations after lost responses.
+GitHub publication, merge and closing are settled by looking at the pull request
+after a lost or refused response, never by interpreting the error. An interrupted
+commit, base refresh or verification writes only inside the run directory, so it
+never holds up the next decision.
 
 A crash after a model response was recorded reuses it without another turn. A
 crash during an unrecorded model call has an unknowable billing/result outcome;
@@ -132,10 +135,11 @@ call from the existing budget. No exactly-once billing claim is made.
 
 Approvals bind base/head/specification/risk/policy/runtime/run. Merge rechecks
 current identity, trusted checks and server-side governance. Only two-parent
-merge commits are supported. A changed base requires a fresh attempt; it does
-not inherit stale approval. A replan retires the prior attempt, keeps frozen tests
-and receives a distinct branch/effect identity. Pending or merged effects cannot
-be casually discarded as cancellation.
+merge commits are supported. A changed base refreshes the candidate within its
+attempt and repair budget; no evidence or approval is inherited. A replan retires the
+prior attempt, keeps frozen tests and receives a distinct branch/effect identity.
+Cancellation settles published work first. Only a repeated cancel ends the run
+without an answer, and the archived attempt names what stayed unsettled.
 
 Runtime source changes invalidate resumption. Upgrade requires an authoritative
 pause and no active work, or explicit suspension of a held, unchanged attempt.

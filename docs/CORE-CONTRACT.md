@@ -24,7 +24,8 @@ authority; planning or authority drift revokes it. `approve` grants only merge
 authority over the exact verified candidate. The two purposes are not
 interchangeable, and historical approvals cannot acquire a new purpose. Replan reconciles a published
 PR and preserves frozen tests and risk. Cancel reconciles and verifies any observed
-merge before stopping. Retrying does not reset the lifetime call budget. See
+merge before stopping. A repeated cancel stops without an answer and names what stays
+unsettled. Retrying does not reset the lifetime call budget. See
 [OPERATIONS.md](OPERATIONS.md) for the command contract.
 
 The remaining artifact names and `approve`/`reject`/`request_changes` examples

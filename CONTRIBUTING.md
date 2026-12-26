@@ -16,6 +16,14 @@ regression tests for changed behavior and fail-closed cases, and run:
 python3 scripts/check_publication.py
 ```
 
+For changes to delivery, recovery or owner commands, also run the delivery tests.
+They disturb a run at every exchange with GitHub and the Git remote, which takes
+several minutes, so they are not part of `validate`:
+
+```bash
+python3 -m unittest discover -s tests/delivery
+```
+
 For distribution changes, also run the package round-trip described in
 [RELEASES](docs/RELEASES.md). Actual rootless Podman execution is a separate CI
 job; fixture tests do not replace it. Never use live model credentials for an

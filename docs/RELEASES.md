@@ -63,6 +63,17 @@ package namespace, inspect the final archives, and use a separately approved
 publication workflow/credential. The repository's CI only builds/tests artifacts;
 it does not upload to PyPI, enable public visibility or grant release authority.
 
+## Unreleased: every stopped delivery has a way forward
+
+- A lost or refused answer of GitHub or the Git remote is an outage with bounded retries. The pull request itself shows whether a publication, merge or closing took place, so an unanswered write no longer locks a run.
+- `cancel` is offered until the run ends, and `replan` while the attempt is unmerged, also with an unanswered effect. Repeating `cancel` ends the run without an answer and names the pull request or merge that stays unsettled.
+- The tip of the base branch comes from Git. `base.sha` of a pull request only records where that branch once was. Commits that follow the last merge are verified once, without a model call, before the goal completes.
+- A pull request that somebody else changes, closes, squashes or retargets stops the run with the commit named, and stays untouched.
+- Proposals can delete and move files, and search covers names and contents in any encoding. `GIT_DIR` and related variables of a calling Git hook no longer redirect the run, and repository names ignore letter case like GitHub does.
+- `tests/delivery` disturbs a delivery at every exchange with GitHub and the Git remote, with a strict double of the GitHub API and real Git remotes. A live GitHub repository and a live model were not part of these tests.
+
+Policy, goal and receipt formats are unchanged. The changed runtime bytes need the usual pause and `upgrade` at a quiescent boundary, and worker attestations need renewed commissioning. A run that an earlier version stopped with a pending effect cannot cross that boundary: settle its pull request by hand and start a new run.
+
 ## 1.10.1: audited recovery and worker fixes
 
 - Exact-bound owner reverification for completed observations; the retired generic retry never grants authority.

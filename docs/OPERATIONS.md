@@ -108,14 +108,14 @@ execution is not a sandbox for untrusted generated code.
 | Status or action | Behavior |
 |---|---|
 | `RUNNING` | Continue the bounded loop |
-| `WAITING_EXTERNAL` | No success inferred; resume observes the provider again |
+| `WAITING_EXTERNAL` | No success inferred; the next steps observe the provider again |
 | `NEEDS_DECISION` | Review the purpose and use `approve-work` for an accepted plan or `approve` for the exact merge candidate; otherwise replan/cancel |
 | `FAILED` | Inspect concrete failed verification/CI; an offered `reverify --binding HASH` repeats only the exact completed verification |
-| `BLOCKED_POLICY` | No ordinary approval bypass; inspect the policy, identity or protocol reason |
+| `BLOCKED_POLICY` | No ordinary approval bypass; inspect the policy, identity or protocol reason, then use an offered action |
 | `pause` / `continue` | Change authoritative pause state; in-progress effects first finish under the writer lock |
-| `replan` | Close/reconcile an unmerged PR, retire the attempt, preserve frozen tests and allocate new identities |
-| `cancel` | Retire only after pending/merge races are resolved; does not undo a merge |
-| `reconcile` | Re-observe/replay a pending non-model effect before other work |
+| `replan` | Close the attempt's open PR, retire the attempt, preserve frozen tests and allocate new identities; a merge that already took place is verified and kept |
+| `cancel` | End the run at any point: close the open PR, or verify a merge that already took place. Never undoes a merge. Repeat it to end the run without an answer |
+| `reconcile` | Look at a pending non-model effect again now, without waiting for the retry delay |
 | `retry-effect --binding ID` | Explicitly accept another call after an unrecorded model outcome; lifetime budget remains consumed |
 
 ```bash
@@ -144,8 +144,8 @@ in a webhook request thread. See [the scheduling examples](../examples/operation
 
 A non-conflicting movement of the base records a durable refresh intent, merges
 without force-push, reruns the new baseline and frozen negative controls, and
-invalidates old candidate/CI/review/approval evidence. Conflicts and a base that
-already contains an unverified candidate stop for diagnosis. Refreshes and CI
+invalidates old candidate/CI/review/approval evidence. A conflict stops the
+attempt; `replan` starts another one from the current base. Refreshes and CI
 repairs are bounded by the repair policy. Only a latest trusted definitive
 failure or timed-out candidate check sends the observation to the developer; the same PR is updated only after local gates
 pass again. Independent assertions remain frozen. Missing or untrusted checks
@@ -156,6 +156,16 @@ Typed transport failure or proven non-dispatch uses bounded persisted backoff.
 Exhaustion requires explicit owner continuation; restarting cannot reset it.
 Normal pending CI is separate from an infrastructure failure. A dispatched model
 turn without a completed matching receipt is never retried automatically.
+A run in progress treats a question that GitHub refuses, a missing GitHub
+credential and a Git remote without an answer like an outage, because a token
+gets rotated and permissions change. `doctor` and `start` report them at once.
+
+Publishing, merging and closing a PR are the only effects that a later step has
+to settle. An error message never decides about them. The next step looks at the
+PR. It records what already took place, or drops the unanswered intent and decides
+again from the current base, checks, rules and approval. The tip of the base
+branch comes from Git; `base.sha` of a PR only records where that branch once was.
+An attempt has one branch and one PR, and GitHub merges exactly the named head.
 
 Roles can use `requested_searches` (literal bounded terms), `requested_files`
 (including `path#L20-L100`) and `requested_facts` (`pr:N` in the authorized GitHub
@@ -167,6 +177,28 @@ role verdicts, and challenge review reconstructs the problem without the old pla
 An approval is invalid after the candidate, base, risk, goal, policy or runtime
 changes. Replanning does not reset the run's model-call budget. A post-merge failure
 blocks subsequent work; this runtime does not automatically roll back a product.
+
+A goal is complete only for the current tip of the base branch. When other commits
+follow the last merge, the run verifies that tip once, without a model call, and
+completes for it. A tip that does not keep the goal completes nothing: the run waits
+for a newer one. After correcting an external cause, use the offered `reverify`.
+
+### When other people touch the pull request
+
+Leave the PR of an attempt to the run. When somebody pushes to it, closes it,
+selects another base branch, squashes it or merges it before its checks were seen,
+the run stops and names the commit. It never changes such a PR. `cancel` ends the
+run and its reason says what was left. `replan` starts a new attempt once a changed
+PR is closed. The merge that the run is about to send may also be sent by somebody
+else: it is verified in the same way, and a required approval stays required.
+
+### Leave a run
+
+`cancel` is offered until the run ends, also with an unanswered effect. It asks
+GitHub what became of the published work. An answer decides at once, even when the PR
+is no longer the attempt's own. Without an answer the command is saved, and the next
+steps finish it. Repeating `cancel` ends the run immediately; its reason then names the
+PR that may still be open or the merge that was not verified.
 
 For a hold before any item is selected, inspect `agent-control decision --state RUN`
 before paying for another discovery. `status` and `decision` include discovery's
@@ -219,7 +251,7 @@ Official transport references: [Codex non-interactive output](https://learn.chat
 
 ## Re-observing completed verification
 
-`agent-control reverify --state PATH --binding BINDING` is offered only after a completed verification observation caused a FAILED hold. The displayed binding names the failed observation, current source/base/specification, goal and policy authority, runtime, approved working set and frozen assertions. No pending effect, approval decision, changed authority or stale binding can use it. At most three such owner requests are allowed per task attempt.
+`agent-control reverify --state PATH --binding BINDING` is offered only after a completed verification observation caused a FAILED hold, or while a finished goal waits because the current base tip does not keep it. The displayed binding names the failed observation, current source/base/specification, goal and policy authority, runtime, approved working set and frozen assertions. No pending effect, approval decision, changed authority or stale binding can use it. At most three such owner requests are allowed per task attempt, and per base tip of a finished goal.
 
 Each request retains the failed observation and allocates a fresh verification receipt; it does not reset model, context, repair or replan budgets and cannot redispatch an uncertain model call. Product failures still use bounded repair or replan; reverification is useful after an external verification dependency has been corrected. Post-merge work remains blocked until the same merged SHA satisfies every completion gate. Old holds without a recorded verification binding do not gain one from their reason text.
 
