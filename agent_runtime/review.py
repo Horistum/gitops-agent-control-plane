@@ -11,11 +11,20 @@ from .diagnostics import error_response
 from .review_assets import PAGE, SCRIPT, STYLE
 
 
-def create_server(root, token, *, port=8765):
+def create_server(root, token, *, port=8765, after_action=None):
+    """Serve one run. Only the trusted replay host supplies a post-action callback.
+
+    The callback receives (name, status) after a successful write and returns
+    the updated status. A normal review server never advances a run itself.
+    """
     if (not isinstance(token, str) or not 32 <= len(token) <= 512
             or any(ord(c) < 33 or ord(c) > 126 for c in token)):
         raise Closed("Review requires a private printable token of at least 32 characters")
     service = RunService(root)
+    page = PAGE.replace(b"<body>", b"<body data-replay>") if after_action is not None else PAGE
+    assets = {"/": (page, "text/html; charset=utf-8"),
+              "/app.js": (SCRIPT, "text/javascript; charset=utf-8"),
+              "/style.css": (STYLE, "text/css; charset=utf-8")}
 
     class Handler(BaseHTTPRequestHandler):
         def setup(self):
@@ -24,6 +33,11 @@ def create_server(root, token, *, port=8765):
 
         def log_message(self, *_):
             pass  # Never log authentication headers or request bodies.
+
+        def action_result(self, name, result):
+            if after_action is not None:
+                result = after_action(name, result)
+            self.send(200, result)
 
         def send(self, status, value, content_type="application/json"):
             data = value if isinstance(value, bytes) else canonical(value)
@@ -44,9 +58,6 @@ def create_server(root, token, *, port=8765):
             origins = self.headers.get_all("Origin", [])
             if origins and origins != ["http://" + host]:
                 return self.send(403, {"reason": "Cross-origin request forbidden"})
-            assets = {"/": (PAGE, "text/html; charset=utf-8"),
-                      "/app.js": (SCRIPT, "text/javascript; charset=utf-8"),
-                      "/style.css": (STYLE, "text/css; charset=utf-8")}
             if self.command == "GET" and self.path in assets:
                 return self.send(200, *assets[self.path])
             auth = self.headers.get_all("Authorization", [])
@@ -77,13 +88,14 @@ def create_server(root, token, *, port=8765):
                             or not re.fullmatch(r"[0-9a-f]{64}", value["binding"])))
                         or value["action"] == "retry-effect" and not value["accept_duplicate_cost"]):
                     return self.send(400, {"reason": "Exact action binding and explicit cost acknowledgement required"})
-                return self.send(200, service.act(value["action"], value["decision_hash"],
+                return self.action_result(value["action"], service.act(value["action"], value["decision_hash"],
                     binding=value["binding"], reason=value["reason"]))
             if (not isinstance(value, dict) or set(value) != {"binding", "decision_hash"}
                     or any(not isinstance(v, str) or len(v) != 64 for v in value.values())):
                 return self.send(400, {"reason": "Exact binding and decision hash required"})
             approve = service.approve_work if self.path == "/api/approve-work" else service.approve
-            return self.send(200, approve(value["binding"], value["decision_hash"]))
+            return self.action_result(self.path.rsplit("/", 1)[-1],
+                                      approve(value["binding"], value["decision_hash"]))
 
         def handle_operation(self):
             try:
