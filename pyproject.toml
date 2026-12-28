@@ -34,6 +34,7 @@ Security = "https://github.com/Horistum/gitops-agent-control-plane/security/poli
 [project.scripts]
 agent-control = "agent_runtime.cli:main"
 agent-reasoning-openai = "agent_runtime.openai_adapter:main"
+agent-reasoning-local = "agent_runtime.local_adapter:main"
 agent-reasoning-anthropic = "agent_runtime.anthropic_adapter:main"
 agent-verify-adapter = "agent_runtime.adapter_check:main"
 

@@ -55,6 +55,11 @@ def complete(envelope, *, url, key, timeout, max_tokens, opener=None):
     transport = opener or request.build_opener(request.ProxyHandler({}), NoRedirect())
     with transport.open(req, timeout=timeout) as response:
         data = response.read(2_000_001)
+    return decode_completion(data, model=envelope["model"], provider="openai-chat-completions")
+
+
+def decode_completion(data, *, model, provider):
+    """Normalize one Chat Completions response for the existing v2 contract."""
     if len(data) > 2_000_000:
         raise Closed("Provider response exceeds byte limit")
     value = loads(data)
@@ -78,7 +83,7 @@ def complete(envelope, *, url, key, timeout, max_tokens, opener=None):
     # Finished but invalid/truncated/refused answers are recorded by the
     # controller's bounded protocol repair path, with usage when available.
     return {"schema": "command-reasoning/v2", "result": result if isinstance(result, dict) else {},
-            "usage": usage, "provider": {"id": "openai-chat-completions", "model": envelope["model"],
+            "usage": usage, "provider": {"id": provider, "model": model,
                 "request_id": str(value.get("id", ""))[:500]}}
 
 

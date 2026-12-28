@@ -12,6 +12,8 @@ Usage: scripts/agentctl <command> [args...]
   run <start|resume|status|doctor|...>  Run the operational controller
   tour                   See one verified merge and one blocked edit offline
   pilot                  Fix a scale-to-zero bug with the operational controller
+  local-adapter          Connect a command/v2 request to a loopback model server
+  init                   Prepare a bounded goal for your own Git product
   demo [scenario|all]    Run showcase scenarios
   loop [scenario]        Run fixture control loop (default autonomous-two-item)
   conformance            Run all conformance scenarios
@@ -60,7 +62,15 @@ main() {
       usage
       ;;
     run)
+      export AGENT_CONTROL_LAUNCHER=checkout
       exec "$PYTHON" -S -m agent_runtime "$@"
+      ;;
+    local-adapter)
+      exec "$PYTHON" -B -P -S -m agent_runtime.local_adapter "$@"
+      ;;
+    init)
+      export AGENT_CONTROL_LAUNCHER=checkout
+      exec "$PYTHON" -S -m agent_runtime init "$@"
       ;;
     tour)
       exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
