@@ -6,6 +6,7 @@ recursive-include agent_worker *.py *.md *.json
 recursive-include agent_runtime *.py
 recursive-include reference_runtime *.py
 recursive-include docs *.md
+include docs/media/agentctl-tour.gif docs/media/social-preview.png
 recursive-include config *.json
 recursive-include schemas *.json *.md
 recursive-include examples *
