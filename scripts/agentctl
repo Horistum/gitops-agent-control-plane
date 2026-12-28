@@ -11,6 +11,7 @@ Usage: scripts/agentctl <command> [args...]
 
   run <start|resume|status|doctor|...>  Run the operational controller
   tour                   See one verified merge and one blocked edit offline
+  pilot                  Fix a scale-to-zero bug with the operational controller
   demo [scenario|all]    Run showcase scenarios
   loop [scenario]        Run fixture control loop (default autonomous-two-item)
   conformance            Run all conformance scenarios
@@ -63,6 +64,9 @@ main() {
       ;;
     tour)
       exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
+      ;;
+    pilot)
+      exec "$PYTHON" -I -B -S "$ROOT/scripts/scale_pilot.py" "$@"
       ;;
     demo)
       run_demo "$@"

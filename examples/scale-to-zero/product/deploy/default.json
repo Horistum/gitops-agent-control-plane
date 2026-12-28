@@ -1,0 +1,12 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {"name": "default"},
+  "spec": {
+    "selector": {"matchLabels": {"app": "default"}},
+    "template": {
+      "metadata": {"labels": {"app": "default"}},
+      "spec": {"containers": [{"name": "web", "image": "example.invalid/web:1"}]}
+    }
+  }
+}

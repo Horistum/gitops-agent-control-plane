@@ -2,31 +2,41 @@
 
 **AI writes the code. You control what gets merged.**
 
+Choose a model, limit which files it can edit and require an independent
+test to fail on the original code, pass on the fix and pass again on the merge.
+
 [**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
-![Offline terminal tour. A greeting passes checks on the merged commit. An edit to a protected file is blocked before a candidate is created.](docs/media/agentctl-tour.gif)
+A preview environment asks for zero replicas. A bug in a manifest reader
+turns that into one. Watch the controller verify a one-line fix, then reject
+the same patch when it also changes the production manifest.
 
-Choose a model, limit which files it can edit and require an independent
-test to fail on the original code, pass on the fix and pass again on the
-merged commit. If a later task skips an earlier regression test, delivery stops.
+![The independent test fails on the original code and passes on the fix. The merged CLI prints zero. The production edit is blocked.](docs/media/scale-to-zero.gif)
 
 ## Try it locally
 
-From a trusted checkout on Linux with Python 3.11+, Bash and Git, run two
-**deterministic fixtures** in temporary repositories. No API key, account,
-container image or product checkout is required.
+From a trusted checkout on Linux or WSL with Python 3.11+, Bash and Git:
 
 ```bash
-./scripts/agentctl tour
+./scripts/agentctl pilot
 ```
 
-| What the proposal does | What the controller observes |
-| --- | --- |
-| Adds a greeting function | **COMPLETED** after independent probes pass on the exact local merge |
-| Also tries to edit protected policy | **BLOCKED_POLICY** before creating a candidate or merging anything |
+The **operational controller** replays reviewed AI proposals against a small
+example product. It creates local Git commits, runs tests and checks the CLI
+on the exact merge. The second run deliberately adds a forbidden edit.
+No API key, account, container image or Kubernetes cluster is required.
 
-The tour removes its temporary repositories. Use `./scripts/agentctl demo happy-path`
-to inspect the patch, verification results and event log under `.demo/runs/`.
+| Proposal | Result |
+| --- | --- |
+| Preserve an explicit zero | **COMPLETED** The new test fails on the original, then passes on the candidate and merge. |
+| Also change production from three replicas to zero | **BLOCKED_POLICY** The whole proposal is rejected before a candidate is created. |
+
+[Inspect both runs or use your own model](examples/scale-to-zero/README.md)
+to see the patch, evidence and decision. The default run cleans up after itself.
+
+For the shorter [greeting tour](docs/media/agentctl-tour.gif), run
+`./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep
+that reference fixture's results in `.demo/runs/`.
 
 ### Preview a real policy offline
 

@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "id": "DEPLOYMENT-REPLICAS",
+  "objective": "Keep a preview Deployment scaled down when the manifest explicitly requests zero replicas.",
+  "risk_ceiling": "low",
+  "auto_merge_ceiling": "none",
+  "items": [
+    {
+      "id": "FIX-ZERO",
+      "dependencies": [],
+      "ready": true,
+      "risk": "low",
+      "description": "Fix replicas.py only. Preserve the default of 1 for an omitted field, positive counts and validation of invalid values. Leave every manifest and the test runner unchanged. Add an independent unittest in a new tests/test_*.py file.",
+      "context": [
+        "replicas.py", "tests/test_existing.py", "deploy/preview.json",
+        "deploy/production.json", "deploy/default.json", "tools/test.py"
+      ],
+      "acceptance": [
+        {
+          "id": "ZERO",
+          "text": "An explicit integer spec.replicas of 0 must yield 0. Exercise the public replicas(manifest) function with an assertion.",
+          "kind": "behavior",
+          "paths": [],
+          "targets": []
+        }
+      ]
+    }
+  ],
+  "machine_conditions": [
+    {"id": "test", "kind": "criterion", "item": "FIX-ZERO", "criterion": "ZERO"},
+    {"id": "preview", "kind": "cli_case", "case": "preview"},
+    {"id": "production", "kind": "cli_case", "case": "production"},
+    {"id": "default", "kind": "cli_case", "case": "default"}
+  ]
+}

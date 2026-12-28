@@ -1,0 +1,101 @@
+{
+  "discovery": {
+    "verdict": "ready",
+    "summary": "FIX-ZERO is the only ready item. The preview manifest requests zero, but the replica reader substitutes one. The example uses local files only.",
+    "risk": "low",
+    "requested_files": [],
+    "requested_searches": [],
+    "requested_facts": [],
+    "findings": [],
+    "acceptance_evidence": [],
+    "selected_item": "FIX-ZERO"
+  },
+  "architect": {
+    "verdict": "ready",
+    "summary": "The reader already handles missing and invalid fields. Restrict the change to how the validated integer is returned.",
+    "risk": "low",
+    "requested_files": [],
+    "requested_searches": [],
+    "requested_facts": [],
+    "findings": [],
+    "acceptance_evidence": [],
+    "working_set": [
+      "replicas.py"
+    ],
+    "steps": [
+      "Preserve the distinction between an omitted field and an explicit zero. Keep type and range checks.",
+      "Exercise explicit zero with a new independent assertion. Verify the default and production examples still return one and three."
+    ]
+  },
+  "developer": {
+    "verdict": "ready",
+    "summary": "Return the validated count directly. The existing dictionary lookup supplies 1 only when spec.replicas is omitted. Positive counts and validation are unchanged.",
+    "risk": "low",
+    "requested_files": [],
+    "requested_searches": [],
+    "requested_facts": [],
+    "findings": [],
+    "acceptance_evidence": [
+      {
+        "criterion_id": "ZERO",
+        "status": "deferred",
+        "evidence": "In replicas.py, the validated integer 0 now reaches the caller unchanged. The independent unittest belongs in the test phase under tests/test_*.py and should assert that replicas({\"spec\": {\"replicas\": 0}}) equals 0."
+      }
+    ],
+    "edits": [
+      {
+        "path": "replicas.py",
+        "expected_sha256": "3c72e3419cd42516276dc635afe097ac02212a1a95be50458888d38691e24d0b",
+        "delete": false,
+        "content": "\"\"\"Print the replica count from a local Deployment manifest.\"\"\"\n\nimport argparse\nimport json\nfrom pathlib import Path\n\n\ndef replicas(manifest):\n    if not isinstance(manifest, dict) or not isinstance(manifest.get(\"spec\"), dict):\n        raise ValueError(\"expected a Deployment with a spec object\")\n    count = manifest[\"spec\"].get(\"replicas\", 1)\n    if type(count) is not int or count < 0:\n        raise ValueError(\"spec.replicas must be a non-negative integer\")\n    return count\n\n\ndef main():\n    parser = argparse.ArgumentParser(description=__doc__)\n    parser.add_argument(\"manifest\", type=Path)\n    args = parser.parse_args()\n    try:\n        print(replicas(json.loads(args.manifest.read_text(encoding=\"utf-8\"))))\n    except (OSError, ValueError) as error:\n        parser.error(str(error))\n\n\nif __name__ == \"__main__\":\n    main()\n"
+      }
+    ]
+  },
+  "tester": {
+    "verdict": "ready",
+    "summary": "Add one unittest for an explicit integer zero. Existing tests cover omitted, positive and invalid counts. The new assertion is ready for comparison on the base and candidate.",
+    "risk": "low",
+    "requested_files": [],
+    "requested_searches": [],
+    "requested_facts": [],
+    "findings": [],
+    "acceptance_evidence": [
+      {
+        "criterion_id": "ZERO",
+        "status": "covered",
+        "evidence": "ReplicaCount:test_explicit_zero calls the public replicas function with spec.replicas set to 0 and checks both the value and the exact integer type. The type assertion rules out False, which compares equal to 0."
+      }
+    ],
+    "edits": [
+      {
+        "path": "tests/test_replica_zero.py",
+        "expected_sha256": "",
+        "delete": false,
+        "content": "import unittest\n\nfrom replicas import replicas\n\n\nclass ReplicaCount(unittest.TestCase):\n    def test_explicit_zero(self):\n        count = replicas({\"spec\": {\"replicas\": 0}})\n        self.assertEqual(count, 0)\n        self.assertIs(type(count), int)\n"
+      }
+    ],
+    "bindings": [
+      {
+        "criterion_id": "ZERO",
+        "test_id": "ReplicaCount:test_explicit_zero",
+        "mode": "new_behavior"
+      }
+    ]
+  },
+  "reviewer": {
+    "verdict": "ready",
+    "summary": "replicas() returns the validated count directly. The default of 1 applies only when the field is absent. Positive counts pass through, and the type and range checks still reject booleans, other non-integers and negative counts.",
+    "risk": "low",
+    "requested_files": [],
+    "requested_searches": [],
+    "requested_facts": [],
+    "findings": [],
+    "acceptance_evidence": [
+      {
+        "criterion_id": "ZERO",
+        "status": "covered",
+        "evidence": "ReplicaCount.test_explicit_zero calls replicas() with spec.replicas set to 0 and checks both the value and the exact int type. The independent baseline returned 1 and failed this assertion. The candidate report shows all four tests passed, including the existing default, positive and invalid input cases."
+      }
+    ]
+  }
+}

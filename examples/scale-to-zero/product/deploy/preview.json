@@ -1,0 +1,13 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {"name": "preview"},
+  "spec": {
+    "replicas": 0,
+    "selector": {"matchLabels": {"app": "preview"}},
+    "template": {
+      "metadata": {"labels": {"app": "preview"}},
+      "spec": {"containers": [{"name": "web", "image": "example.invalid/web:1"}]}
+    }
+  }
+}

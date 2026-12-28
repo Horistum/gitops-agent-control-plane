@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +40,8 @@ def main():
         assert evidence["independent_baseline"]["junit"]["failed_identities"] == ["TASK1:test_value"]
         assert evidence["postmerge_evidence"]["passed"]
         print("Verified actual rootless Podman baseline, negative control, candidate and merge execution. Model transport: test protocol peer.")
+    subprocess.run([str(ROOT / "scripts" / "agentctl"), "pilot", "--image", args.image],
+                   cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":
