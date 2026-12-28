@@ -1,6 +1,6 @@
 """Bounded discovery observations and retry hints, never task authority."""
 import copy
-from .authorization import risk_exceeded
+from .recovery import can_replan
 
 
 def discovery_document(state):
@@ -21,10 +21,7 @@ def discovery_document(state):
 
 
 def can_replan_discovery(state):
-    return bool(not state.get("task") and not state.get("pending") and not state.get("owner_intent")
-        and not risk_exceeded(state) and not state.get("projection", {}).get("satisfied")
-        and state["status"] not in {"COMPLETED", "CANCELLED"}
-        and state["model_calls"] < state["policy"]["limits"]["model_calls"])
+    return not state.get("task") and can_replan(state)
 
 
 def remember_discovery(state):

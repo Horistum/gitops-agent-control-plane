@@ -232,7 +232,13 @@ class OperationalRuntimeTests(unittest.TestCase):
         result=self.drive(engine)
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)
-        action(engine.root,'replan')
+        from agent_runtime.service import RunService
+        before = (engine.root / "state.json").read_bytes()
+        self.assertFalse(result["recovery"]["replan"])
+        self.assertNotIn("replan", RunService(engine.root).decision()["actions"])
+        with self.assertRaisesRegex(Closed, "budget"):
+            action(engine.root, "replan")
+        self.assertEqual((engine.root / "state.json").read_bytes(), before)
         result=self.drive(Controller(engine.root,reasoning=provider))
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)

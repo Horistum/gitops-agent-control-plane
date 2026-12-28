@@ -13,13 +13,26 @@ from .context import context_revision, requested_context, resolve_context, role_
 from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize_role_output
 from .discovery import initial_discovery
 from .authorization import risk_exceeded
-from .git import GitRepository
+from .git import GitRepository, RejectedEdit
 from .github import GitHub
 from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_json
 from .reasoning import Reasoning
 from .store import Store, runtime_fingerprint, validate_authority
 from .diagnostics import record, safe_text
 from .verification import ObservationRejected, Verification
+
+
+def replan_feedback(state, item, head):
+    """Carry one refusal across a replan, never sources, approvals or a proposal."""
+    previous = next((row for row in reversed(state["archive"]) if row.get("id") == item["id"]), None)
+    if not previous or previous.get("phase") != "cancelled" or previous.get("base") != head:
+        return []
+    if previous.get("spec_hash") != fingerprint(item) or not previous.get("rejected_edit"):
+        return []
+    refusal = previous["rejected_edit"]
+    return [{"phase": refusal["role"], "kind": "previous_edit_rejected", "path": refusal["path"],
+             "detail": f"The entire proposal was rejected because this path exceeded {refusal['constraint']}. "
+                       "Check current authority before proposing a correction."}]
 
 
 class Controller:
@@ -97,6 +110,9 @@ class Controller:
         self.state["diagnostic"] = record(self.root, self.state, exc=exc, message=reason,
                                           operation="tick", phase=phase, kind=status)
         if self.task:
+            if isinstance(exc, RejectedEdit) and phase in {"apply_developer", "apply_tester"}:
+                self.task["rejected_edit"] = {"role": phase.removeprefix("apply_"),
+                                              "path": exc.path, "constraint": exc.constraint}
             self.task.update(resume_phase=self.task["phase"], phase="await_human", hold_kind=kind,
                              approvable=approvable, retryable=False)
             self.task.pop("verification_recovery", None)
@@ -262,7 +278,8 @@ class Controller:
         self.state["task"] = {"id": item["id"], "goal_id": self.goal["id"], "goal_hash": fingerprint(self.goal),
             "phase": "baseline", "base": head, "head": head, "spec_hash": fingerprint(item),
             "risk": max((item["risk"], self.state.get("carried_risks", {}).get(item["id"], "low")), key=risk_rank), "context": item["context"], "attempt": attempt, "repairs": 0, "turn": 0,
-            "feedback": [], "memory": {}, "role_results": {}, "working_set": [], "completed_phases": [],
+            "feedback": replan_feedback(self.state, item, head),
+            "memory": {}, "role_results": {}, "working_set": [], "completed_phases": [],
             "frozen_tests": self.state.get("carried_tests", {}).get(item["id"])}
         self.state["discovery"] = None
         self.state.pop("discovery_retry", None)

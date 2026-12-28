@@ -55,5 +55,7 @@ class RunService:
         if not decision["head"] or decision_hash != decision["decision_hash"]:
             raise Closed("Displayed decision changed; reload before reading diff")
         repo = GitRepository(self.root / "product.git", state["policy"]["base_branch"])
+        patch = repo.command("diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                             decision["base"], decision["head"], "--")
         return {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
-                "diff": repo.text("diff", "--no-ext-diff", "--no-textconv", decision["base"], decision["head"], "--")}
+                "diff": patch.stdout.decode("utf-8")}

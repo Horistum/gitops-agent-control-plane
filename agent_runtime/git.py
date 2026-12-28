@@ -12,6 +12,13 @@ from .io import Closed, digest, run
 from .paths import LEGACY, may_write, valid_path
 
 
+class RejectedEdit(Closed):
+    """A path-specific refusal before any write, suitable for bounded feedback."""
+    def __init__(self, path, constraint):
+        self.path, self.constraint = path, constraint
+        super().__init__(f"Edit exceeds {constraint}: {path}")
+
+
 def safe_path(path):
     if not valid_path(path):
         raise Closed("Unsafe repository path")
@@ -189,9 +196,9 @@ class GitRepository:
         for row in edits:
             path = row["path"]
             if not may_write(path, allowed=allowed, protected=protected, path_syntax=path_syntax):
-                raise Closed("Edit exceeds path authority: " + path)
+                raise RejectedEdit(path, "path authority")
             if working_set is not None and path not in working_set:
-                raise Closed("Edit exceeds architect working set: " + path)
+                raise RejectedEdit(path, "architect working set")
             old = self.read(parent, path)
             if additions_only and (old is not None or row["delete"]):
                 raise Closed("Independent tester may only add new files")

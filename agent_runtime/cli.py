@@ -80,7 +80,7 @@ def main(argv=None):
             p.add_argument("--reason", default="")
         if name == "upgrade":
             p.add_argument("--suspend", action="store_true")
-        if name in {"approve", "approve-work", "reverify"}:
+        if name in {"approve", "approve-work", "reverify", "replan", "cancel"}:
             p.add_argument("--decision-hash")
         if name == "review":
             p.add_argument("--port", type=int, default=8765)

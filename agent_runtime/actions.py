@@ -6,13 +6,12 @@ import uuid
 
 from control_plane_core import fingerprint, require_merge_identity, retirement, upgrade_boundary
 from .controller import Controller
-from .authorization import risk_exceeded
 from .decisions import approval_binding, decision_document, work_binding
 from .discovery import remember_discovery
 from .io import Closed, locked
 from .store import Store, runtime_fingerprint, validate_authority
 from .observations import status_document
-from .recovery import task_recovery
+from .recovery import TERMINAL, require_model_budget, require_replan, reset_technical_recovery
 
 
 def close_unmerged(engine):
@@ -94,17 +93,21 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
         if not isinstance(reason, str) or len(reason) > 1000:
             raise Closed("Owner reason must be a bounded string")
         before = status_document(state)
+        if state["status"] in TERMINAL:
+            if name == "cancel" and state["status"] == "CANCELLED":
+                return before  # A repeated cancellation is a read, not another retirement.
+            if name not in {"pause", "continue"}:
+                raise Closed("This run has already ended")
         if ((state.get("technical_recovery") or {}).get("exhausted")
                 and name not in {"continue", "pause", "cancel"}):
             raise Closed("Technical retry budget exhausted; continue the exact episode before another recovery action")
         if name == "pause":
             state["paused"] = True
         elif name == "continue":
-            from .recovery import reset_technical_recovery
-            reset_technical_recovery(state)
+            if state["status"] not in TERMINAL:
+                reset_technical_recovery(state)
             state["paused"] = False
         elif name in {"approve", "approve-work"}:
-            document = decision_document(state)
             work = name == "approve-work"
             purpose = "work-plan" if work else "candidate-merge"
             required = "work_approval_required" if work else "approval_required"
@@ -115,8 +118,6 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
                     or binding != task.get(required) or not binding
                     or not document["approvable"] or binding != current):
                 raise Closed("Approval must name the exact current " + ("work-plan" if work else "candidate") + " binding and purpose")
-            if decision_hash is not None and decision_hash != document["decision_hash"]:
-                raise Closed("Displayed decision changed; reload before approving")
             task["work_approval" if work else "approval"] = binding
             task["phase"] = task["resume_phase"]
             state["status"] = "RUNNING"
@@ -142,6 +143,7 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             engine.store.recover_model_receipt(binding, getattr(engine.reasoning, "recover_completed", None))
             if (root / "receipts" / (binding + ".json")).exists():
                 raise Closed("A recorded model result must be reconciled, not repeated")
+            require_model_budget(state)
             state.setdefault("abandoned_effects", []).append(pending)
             state["pending"] = None
             state["effect_epoch"] += 1
@@ -149,20 +151,14 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             if task and task["phase"] == "await_human":
                 task["phase"] = task["resume_phase"]
         elif name in {"replan", "cancel"}:
-            if (name == "replan" and ((task or {}).get("merge_sha")
-                    or state.get("projection", {}).get("satisfied"))):
-                raise Closed("Merged work cannot be replanned. Review the merged revision and its evidence.")
-            if name == "replan" and risk_exceeded(state):
-                raise Closed("Replanning cannot lower risk above the hard goal ceiling", code="RISK_CEILING")
             if state.get("owner_intent") not in {None, name}:
                 raise Closed("Reconcile the existing owner intent first")
             if state.get("pending") and not (state.get("owner_intent") == name
                     and state["pending"]["kind"] == "close-pr"):
                 raise Closed("Reconcile pending effects before retiring an attempt")
-            if task and name == "replan" and state.get("owner_replans", {}).get(task["id"], 0) >= 2:
-                raise Closed("Owner replan budget exhausted")
-            if not task and name == "replan" and state["model_calls"] >= engine.policy["limits"]["model_calls"]:
-                raise Closed("Model call budget exhausted; discovery replan cannot reset it", code="MODEL_BUDGET_EXHAUSTED")
+            # A previously committed intent may have to finish a PR close.
+            if name == "replan" and not state.get("owner_intent"):
+                require_replan(state)
             state["owner_intent"] = name
             engine.store.save()
             retire_attempt(engine)

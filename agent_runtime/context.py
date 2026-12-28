@@ -104,6 +104,8 @@ def _observation(receipt):
 
 def _feedback(row):
     out = {k: row[k] for k in ("phase", "kind", "head", "selected_item", "verdict") if k in row}
+    if row.get("kind") == "previous_edit_rejected":
+        out["path"] = row["path"]
     for key in ("summary", "detail", "reason"):
         if row.get(key):
             out[key] = row[key][:1200]
