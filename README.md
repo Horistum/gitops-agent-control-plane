@@ -34,9 +34,10 @@ No API key, account, container image or Kubernetes cluster is required.
 [Inspect both runs or use your own model](examples/scale-to-zero/README.md)
 to see the patch, evidence and decision. The default run cleans up after itself.
 
-For the shorter [greeting tour](docs/media/agentctl-tour.gif), run
-`./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep
-that reference fixture's results in `.demo/runs/`.
+The shorter [greeting tour](docs/media/agentctl-tour.gif) runs two
+**deterministic fixtures** with `./scripts/agentctl tour`. Use
+`./scripts/agentctl demo happy-path` to keep the reference fixture results
+in `.demo/runs/`.
 
 ### Preview a real policy offline
 
