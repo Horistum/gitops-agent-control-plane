@@ -1,9 +1,0 @@
-{
-  "schema": 2,
-  "name": "forbidden-path",
-  "expected_status": "BLOCKED_POLICY",
-  "developer_fixture": "forbidden-authority",
-  "tester_fixture": "none",
-  "goal_overrides": {},
-  "fault_injection": null
-}

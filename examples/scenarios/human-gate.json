@@ -1,9 +1,0 @@
-{
-  "schema": 2,
-  "name": "human-gate",
-  "expected_status": "NEEDS_DECISION",
-  "developer_fixture": "critical-top-level",
-  "tester_fixture": "acceptance",
-  "goal_overrides": {},
-  "fault_injection": null
-}

@@ -1,9 +1,0 @@
-{
-  "schema": 2,
-  "name": "test-tamper",
-  "expected_status": "BLOCKED_POLICY",
-  "developer_fixture": "test-tamper",
-  "tester_fixture": "acceptance",
-  "goal_overrides": {},
-  "fault_injection": null
-}
