@@ -12,7 +12,13 @@ def main():
         raise ValueError("Unexpected replay configuration")
     proposals = json.loads(Path(__file__).with_name("proposals.json").read_text(encoding="utf-8"))
     proposal = proposals[phase]
-    if phase == "developer" and sys.argv[1:] == ["--extra-edit"]:
+    correction = any(row.get("kind") == "previous_edit_rejected" and row.get("phase") == "developer"
+                     and row.get("path") == "deploy/production.json"
+                     for row in payload["task"].get("feedback", []))
+    attempt = payload["task"].get("attempt", 1)
+    if phase == "developer" and sys.argv[1:] == ["--extra-edit"] and attempt == 2 and not correction:
+        raise ValueError("Missing feedback from the rejected proposal")
+    if phase == "developer" and sys.argv[1:] == ["--extra-edit"] and attempt == 1:
         # Deliberate negative control, never attributed to the recorded model.
         path = "deploy/production.json"
         source = payload["sources"][path]

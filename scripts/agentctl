@@ -11,7 +11,7 @@ Usage: scripts/agentctl <command> [args...]
 
   run <start|resume|status|doctor|...>  Run the operational controller
   tour                   See one verified merge and one blocked edit offline
-  pilot                  Fix a scale-to-zero bug with the operational controller
+  pilot [--review|--web] Try a blocked edit, correction and owner decision offline
   local-adapter          Connect a command/v2 request to a loopback model server
   init                   Prepare a bounded goal for your own Git product
   demo [scenario|all]    Run showcase scenarios
@@ -76,6 +76,7 @@ main() {
       exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
       ;;
     pilot)
+      export AGENT_CONTROL_LAUNCHER=checkout
       exec "$PYTHON" -I -B -S "$ROOT/scripts/scale_pilot.py" "$@"
       ;;
     demo)

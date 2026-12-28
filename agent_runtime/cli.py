@@ -33,12 +33,16 @@ def drive(engine, steps, poll):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["pilot"]:
+        from agent_pilot.cli import main as pilot
+        return pilot(argv[1:])
     if argv[:1] == ["init"]:
         from .onboarding import main as init
         return init(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__,
         epilog="Use explain --state RUN to find the next step.")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("pilot", help="Run the offline sample, review a candidate or prepare a provider trial.")
     sub.add_parser("init", help="Prepare a private policy and goal for your Git product.")
     for name in ("start", "doctor", "plan"):
         p = sub.add_parser(name, help=COMMAND_HELP[name], description=COMMAND_HELP[name])

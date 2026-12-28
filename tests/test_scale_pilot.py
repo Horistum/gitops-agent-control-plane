@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from agent_runtime.controller import Controller
 from agent_runtime.git import GitRepository
-from scripts import scale_pilot as pilot
+from agent_pilot import cli as pilot
 
 CLI = pilot.ROOT / "scripts" / "agentctl"
 IMAGE = "docker.io/library/python@sha256:" + "a" * 64
@@ -77,6 +77,15 @@ class ScalePilotTests(unittest.TestCase):
                 pilot.verify_block(bad, base)
         self.invoke("pilot", "--keep", run, ok=False)
         self.assertEqual(Controller(run / "fix").repo.resolve("main"), merge)
+
+    def test_keep_refuses_a_dangling_link_and_the_bundled_sample(self):
+        target = self.root / "private"
+        link = self.root / "link"
+        link.symlink_to(target)
+        self.assertIn("Choose a new directory", self.invoke("pilot", "--keep", link, ok=False))
+        self.assertFalse(target.exists())
+        with self.assertRaisesRegex(ValueError, "Choose a new directory"):
+            pilot.destination(pilot.EXAMPLE / "product" / "new-trial")
 
     def test_prepare_uses_only_provider_and_image_without_running_them(self):
         dest, owner = self.root / "live", self.root / "owner.json"

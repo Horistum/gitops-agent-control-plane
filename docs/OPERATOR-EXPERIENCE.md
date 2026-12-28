@@ -51,6 +51,24 @@ making a decision.
 
 Each command's `--help` explains its scope. Existing names remain supported.
 
+## Review the outcome
+
+For a completed goal, `decision` selects the most recent merged task in the
+completion ledger. Its `head` and `base` identify the last candidate diff.
+`merge_sha` identifies the verified merge. The archived view has no active
+binding or approval authority. Inspect `explain` for the recent attempts,
+including retired proposals. Use `usage` for the full reservation accounting.
+If a candidate needs approval, the action list includes the correct approval
+verb. After an approval, `resume` advances the run. The ordinary review server
+leaves this step to the operator. Only the [offline browser exercise](../examples/scale-to-zero/README.md#review-in-a-browser)
+drives its own newly created recorded run.
+
+After a refused path edit, an explicit replan passes the path and constraint
+to the new attempt for the same item, specification and base. It grants no
+extra rights. A model may still submit another invalid edit. Check the
+reported budget and choose whether to replan or cancel unmerged work.
+A finished run allows maintenance but cannot be cancelled or replanned.
+
 ## Where did my change go?
 
 `status.product` names both locations:

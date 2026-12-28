@@ -39,9 +39,10 @@ agent-reasoning-anthropic = "agent_runtime.anthropic_adapter:main"
 agent-verify-adapter = "agent_runtime.adapter_check:main"
 
 [tool.setuptools.packages.find]
-include = ["control_plane_core*", "agent_worker*", "agent_runtime*", "reference_runtime*"]
+include = ["control_plane_core*", "agent_worker*", "agent_runtime*", "reference_runtime*", "agent_pilot"]
 namespaces = false
 
 [tool.setuptools.package-data]
+agent_pilot = ["goal.json", "proposals.json", "product/replicas.py", "product/deploy/*.json", "product/tests/test_existing.py", "product/tools/test.py"]
 control_plane_core = ["*.md", "*.json"]
 agent_worker = ["*.md", "*.json"]

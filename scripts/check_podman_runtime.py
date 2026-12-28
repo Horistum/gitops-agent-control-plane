@@ -12,6 +12,45 @@ from agent_runtime.controller import Controller
 from runtime_support import build_product, goal, policy
 
 
+def check_project_setup(root, product, configuration):
+    """Run the public setup and approval commands against the test product."""
+    cli = ROOT / "scripts" / "agentctl"
+    profile, output = root / "provider.json", root / "inputs"
+    readiness = {"schema": "command-reasoning/check/v1", "ready": True, "protocol": 1, "model_called": False}
+    peer = dict(configuration["reasoning"], check_argv=[sys.executable, "-c", f"print({json.dumps(readiness)!r})"])
+    profile.write_text(json.dumps({"reasoning": peer, "execution": configuration["execution"]}))
+    subprocess.run([cli, "init", "--non-interactive", "--product", product, "--output", output,
+                    "--provider-policy", profile, "--source", "app.py", "--test-file", "tests/test_task_1.py",
+                    "--protect", "tools/**", "--command", "python3 tools/test.py", "--junit", "results/*.xml",
+                    "--objective", "Change the return value", "--acceptance", "Calling value() must return 2."],
+                   cwd=ROOT, check=True)
+    inputs = ["--policy", output / "policy.json", "--goal", output / "goal.json"]
+    state = ["--state", output / "run"]
+
+    def invoke(*args, expected=0):
+        result = subprocess.run([cli, "run", *args], cwd=ROOT, text=True, stdout=subprocess.PIPE)
+        if result.returncode != expected or not result.stdout.strip():
+            raise SystemExit(f"Unexpected {args[0]} result ({result.returncode}): {result.stdout[-1000:]}")
+        return json.loads(result.stdout.splitlines()[-1])
+
+    if not invoke("doctor", *inputs)["ready"]:
+        raise SystemExit("The prepared owner profile was not ready")
+    if invoke("start", *inputs, *state, expected=2)["status"] != "NEEDS_DECISION":
+        raise SystemExit("The initialized run did not stop for review")
+    decision = invoke("decision", *state)
+    if not decision["approvable"] or decision["approval_purpose"] != "candidate-merge":
+        raise SystemExit("Expected owner approval of the tested candidate")
+    invoke("approve", *state, "--binding", decision["binding"], "--decision-hash", decision["decision_hash"])
+    if invoke("resume", *state)["status"] != "COMPLETED":
+        raise SystemExit("The owner-approved run did not complete")
+    final = Controller(output / "run")
+    if (final.policy["execution"]["kind"] != "podman" or final.policy["publication"]["kind"] != "local"
+            or final.repo.parents(final.repo.resolve("main")) != [decision["base"], decision["head"]]
+            or not final.state["archive"][0]["postmerge_evidence"]["passed"]):
+        raise SystemExit("The owner-approved local merge did not match the reviewed candidate")
+    print("Verified project setup, readiness, mandatory approval and merge using the offline test peer.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -40,8 +79,14 @@ def main():
         assert evidence["independent_baseline"]["junit"]["failed_identities"] == ["TASK1:test_value"]
         assert evidence["postmerge_evidence"]["passed"]
         print("Verified actual rootless Podman baseline, negative control, candidate and merge execution. Model transport: test protocol peer.")
+        check_project_setup(root, product, configuration)
     subprocess.run([str(ROOT / "scripts" / "agentctl"), "pilot", "--image", args.image],
                    cwd=ROOT, check=True)
+    reviewed = subprocess.run([ROOT / "scripts" / "agentctl", "pilot", "--review", "--image", args.image],
+                              cwd=ROOT, input="approve\n", text=True, stdout=subprocess.PIPE, check=True)
+    print(reviewed.stdout)
+    if not all(status in reviewed.stdout for status in ("BLOCKED_POLICY", "NEEDS_DECISION", "COMPLETED")):
+        raise SystemExit("The interactive pilot did not complete the corrected, approved merge")
 
 
 if __name__ == "__main__":

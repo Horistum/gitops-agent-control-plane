@@ -27,7 +27,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTABLE_PACKAGES = ("control_plane_core", "agent_worker")
-PACKAGES = PORTABLE_PACKAGES + ("agent_runtime", "reference_runtime")
+PACKAGES = PORTABLE_PACKAGES + ("agent_runtime", "reference_runtime", "agent_pilot")
+PILOT_DATA = {"agent_pilot/goal.json", "agent_pilot/proposals.json",
+              "agent_pilot/product/deploy/default.json", "agent_pilot/product/deploy/preview.json",
+              "agent_pilot/product/deploy/production.json"}
 PORTABLE_LOCK = "CONTROL-CORE.lock.json"
 SOURCE_DIRS = PACKAGES + ("docs", "config", "schemas", "examples", "scripts", "tests", ".github", "validation")
 LEGAL_FILES = ("LICENSE", "NOTICE", "TRADEMARKS.md")
@@ -53,7 +56,7 @@ def source_files(root: Path) -> dict[str, bytes]:
         if any(part in IGNORED_DIRS or part.endswith(".egg-info") for part in rel.parts):
             continue
         if len(rel.parts) == 1:
-            selected = path.name in {"LICENSE", "NOTICE", "pyproject.toml", "MANIFEST.in", ".gitignore", PORTABLE_LOCK, "PORTABLE-ORIGINS.json"} or path.suffix == ".md" or path.name.startswith("requirements") and path.suffix == ".txt"
+            selected = path.name in {"LICENSE", "NOTICE", "pyproject.toml", "MANIFEST.in", ".gitignore", ".gitattributes", PORTABLE_LOCK, "PORTABLE-ORIGINS.json"} or path.suffix == ".md" or path.name.startswith("requirements") and path.suffix == ".txt"
         else:
             selected = rel.parts[0] in SOURCE_DIRS
         if not selected:
@@ -175,7 +178,7 @@ def validate_archives(sdist: Path, wheel: Path, expected: dict[str, bytes]) -> d
     allowed_wheel.update(f"{prefix}/licenses/{name}" for name in LEGAL_FILES)
     for name, data in expected.items():
         parts = PurePosixPath(name).parts
-        if parts[0] in PACKAGES and (name.endswith(".py") or parts[0] in PORTABLE_PACKAGES and name.endswith((".md", ".json"))):
+        if name in PILOT_DATA or parts[0] in PACKAGES and (name.endswith(".py") or parts[0] in PORTABLE_PACKAGES and name.endswith((".md", ".json"))):
             allowed_wheel.add(name)
             require(installed.get(name) == data, f"Wheel lost or changed package file: {name}")
     require(not set(installed) - allowed_wheel, "Unexpected wheel content")
@@ -257,6 +260,8 @@ def check_distribution(root: Path, output: Path) -> dict:
             run([str(python), "-I", "-c", probe], work, env, logs)
             for command in project["project"]["scripts"]:
                 run([str(python.parent / command), "--help"], work, env, logs)
+            for command in (["pilot"], ["init", "--help"]):
+                run([str(python.parent / "agent-control"), *command], work, env, logs)
             run([str(python), "-I", "-m", "control_plane_core.conformance"], work, env, logs)
             result.update(passed=True, scope="sdist-wheel-clean-install", backend="setuptools.build_meta",
                           backend_version=backend_version, python=sys.version.split()[0],

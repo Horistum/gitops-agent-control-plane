@@ -7,37 +7,38 @@ test to fail on the original code, pass on the fix and pass again on the merge.
 
 [**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
-A preview environment asks for zero replicas. A bug in a manifest reader
-turns that into one. Watch the controller verify a one-line fix, then reject
-the same patch when it also changes the production manifest.
-
-![The independent test fails on the original code and passes on the fix. The merged CLI prints zero. The production edit is blocked.](docs/media/scale-to-zero.gif)
-
 ## Try it locally
 
-From a trusted checkout on Linux or WSL with Python 3.11+, Bash and Git:
+A preview environment asks for zero replicas. A bug in a manifest reader returns
+one. Decide whether to merge the fix after the controller rejects a proposal that
+also changes production. Run this in a trusted checkout on Linux or WSL with
+Python 3.11+, Bash and Git.
 
 ```bash
-./scripts/agentctl pilot
+./scripts/agentctl pilot --review
 ```
 
-The **operational controller** replays reviewed AI proposals against a small
-example product. It creates local Git commits, runs tests and checks the CLI
-on the exact merge. The second run deliberately adds a forbidden edit.
-No API key, account, container image or Kubernetes cluster is required.
+The example uses **recorded proposals and deterministic fixtures**. It runs the
+operational controller, Git and tests on your machine, with no paid calls or
+cluster access. The corrected candidate needs your approval. Type `approve` to
+verify the local merge or `reject` to leave the branch unchanged.
 
-| Proposal | Result |
-| --- | --- |
-| Preserve an explicit zero | **COMPLETED** The new test fails on the original, then passes on the candidate and merge. |
-| Also change production from three replicas to zero | **BLOCKED_POLICY** The whole proposal is rejected before a candidate is created. |
+| What you want to do | From the checkout | After installing this revision |
+| --- | --- | --- |
+| Review and decide in the terminal | `./scripts/agentctl pilot --review` | `agent-control pilot --review` |
+| [Review in a browser](examples/scale-to-zero/README.md#review-in-a-browser) with a private token | `./scripts/agentctl pilot --web` | `agent-control pilot --web` |
+| Replay both cases unattended | `./scripts/agentctl pilot` | `agent-control pilot` |
+| [Set up a product](docs/PROJECT-SETUP.md) | `./scripts/agentctl init` | `agent-control init` |
 
-[Inspect both runs or use your own model](examples/scale-to-zero/README.md)
-to see the patch, evidence and decision. The default run cleans up after itself.
+[Inspect the history or try your own model](examples/scale-to-zero/README.md).
+Use `--keep NEW_DIR` to save private evidence. The animation shows the unattended
+variant. Its two runs use independent local repositories.
 
-The shorter [greeting tour](docs/media/agentctl-tour.gif) runs two
-**deterministic fixtures** with `./scripts/agentctl tour`. Use
-`./scripts/agentctl demo happy-path` to keep the reference fixture results
-in `.demo/runs/`.
+![The regression fails on the original code and passes on the fix. The deliberate extra production edit is blocked.](docs/media/scale-to-zero.gif)
+
+The shorter [greeting tour](docs/media/agentctl-tour.gif) runs with
+`./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep the
+reference fixture results in `.demo/runs/`.
 
 ### Preview a real policy offline
 

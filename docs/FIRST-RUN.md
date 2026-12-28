@@ -9,7 +9,14 @@ Git repository. Owner approval is a gate before merge, not a PR-only mode.
 
 ## 1. See a decision
 
-Run `./scripts/agentctl tour` from the repository root. It runs two trusted,
+Start with [the owner review](../examples/scale-to-zero/README.md) using
+`./scripts/agentctl pilot --review` or `agent-control pilot --review`. Use
+the recorded proposals to try rejecting a change or approving its exact
+candidate. The [project wizard](PROJECT-SETUP.md) prepares owner-controlled
+inputs for your own repository. See [local inference](LOCAL-MODEL.md) for a
+model running on the controller host.
+
+For a shorter reference tour run `./scripts/agentctl tour` from the repository root. It runs two trusted,
 deterministic reference fixtures, checks the actual merge evidence and validates
 the policy rejection. For a persistent example, run
 `./scripts/agentctl demo forbidden-path` and inspect the printed evidence directory.
