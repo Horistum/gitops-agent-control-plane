@@ -62,6 +62,24 @@ ruleset named `public-release-tag-integrity`, applying to `refs/tags/v*` without
 exclusions. Tag creation and release approval remain separate maintainer actions.
 Review existing and inherited rules rather than replacing them blindly.
 
+## Repository presentation
+
+After merging the reviewed changes, upload [social-preview.png](media/social-preview.png) under
+**Settings > General > Social preview > Edit**. Use the original 1280 × 640
+PNG, under 1 MB. Reload Settings and check the preview. Merging this file does
+not update GitHub's [social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
+
+Use the [traffic comparison](REPOSITORY-TRAFFIC.md) to record the baseline
+around the merge date and compare a full week after rollout. Keep counts private.
+
+The preview uses AI-generated artwork with the Horistum name and project
+tagline. The [terminal replay](media/agentctl-tour.gif) shows selected output
+from the two local fixtures with edited timing. Regenerate it with
+`./scripts/render-tour.sh` from a trusted checkout with ImageMagick 7 and
+DejaVu Sans Mono installed. The replay needs no model or customer data.
+See [provenance](PROVENANCE.md) and
+[trademarks](../TRADEMARKS.md) before reusing brand assets.
+
 ## Actions and security
 
 In Settings > Actions > General, use read-only default workflow permissions,

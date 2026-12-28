@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import json
+import struct
 import subprocess
 import unittest
 
@@ -12,6 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class PublicationPolicyTests(unittest.TestCase):
     """Documentation/publication consistency checks, not runtime security proofs."""
+
+    def test_social_preview_is_a_shareable_png(self):
+        image = (ROOT / "docs" / "media" / "social-preview.png").read_bytes()
+        self.assertLess(len(image), 1_000_000)
+        self.assertTrue(image.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"))
+        self.assertEqual(struct.unpack_from(">II", image, 16), (1280, 640))
 
     def test_private_security_reporting_policy_is_defined(self):
         text = (ROOT / ".github" / "SECURITY.md").read_text()

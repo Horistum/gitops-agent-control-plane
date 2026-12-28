@@ -1,14 +1,14 @@
 # GitOps Agent Control Plane
 
-**Give a coding agent a scoped task. See the test fail on the original code,
-pass on the proposed fix and pass again on the merged commit.**
+**AI writes the code. You control what gets merged.**
 
-For teams that want to choose their own model and keep release authority in
-Git and CI. The controller checks each proposed edit against your policy,
-runs your verification commands and records the evidence for the exact revision.
-If a later task silently skips an earlier regression test, delivery stops.
+[**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
-[Try it locally](#try-it-locally) | [Plan a pilot](docs/FIRST-RUN.md) | [Connect an adapter](docs/MIDDLEWARE.md) | [Review a decision](docs/OPERATOR-EXPERIENCE.md)
+![Offline terminal tour. A greeting passes checks on the merged commit. An edit to a protected file is blocked before a candidate is created.](docs/media/agentctl-tour.gif)
+
+Choose a model, limit which files it can edit and require an independent
+test to fail on the original code, pass on the fix and pass again on the
+merged commit. If a later task skips an earlier regression test, delivery stops.
 
 ## Try it locally
 
@@ -44,9 +44,22 @@ running your own project.
 
 ## How it works
 
-The model proposes changes. Your policy controls writable files, the test
-harness, trusted checks and approval thresholds. The controller runs on
-**one owner-operated host** with a per-run lock, private local state and
+The model proposes a patch. The controller checks the owner's policy before
+applying it. The decision core evaluates evidence and determines which step
+is allowed next. Only the runtime executes commands and talks to Git or CI.
+
+```mermaid
+flowchart TD
+    accTitle: How the controller checks a proposed change
+    accDescr: The runtime takes a patch and owner policy, asks the decision core for the next step and collects evidence from tests and Git.
+    agent["Coding agent"] -->|Proposed patch| runtime["Controller runtime"]
+    owner["Owner"] -->|Policy and approvals| runtime
+    runtime <-->|Evidence and decisions| core["Decision core"]
+    runtime <-->|Tests and results| runner["Test runner"]
+    runtime <-->|Commits and checks| git["Git and CI"]
+```
+
+The controller runs on **one owner-operated host** with a per-run lock, private local state and
 durable receipts. No external database is required.
 
 | Stage | Decision |
@@ -55,6 +68,8 @@ durable receipts. No external database is required.
 | Verify | Run existing tests. Check new behavior on the original and proposed code using the same independent tests. |
 | Review | Inspect the actual patch. A severe finding requires repair and owner review of the corrected candidate. |
 | Deliver | Check the exact SHA, verify merge parents and rerun acceptance. Preserve earlier obligations across tasks. |
+
+[Plan a pilot](docs/FIRST-RUN.md) | [Connect an adapter](docs/MIDDLEWARE.md) | [Review a decision](docs/OPERATOR-EXPERIENCE.md)
 
 Version 1.10.1 includes `agent_runtime`, the operational controller, and
 `control_plane_core`, the shared decision logic. Use the controller or
