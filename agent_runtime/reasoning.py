@@ -9,7 +9,7 @@ from control_plane_core.schema import SchemaValidationError, validate_instance
 from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
-from .usage import validate_usage
+from .usage import codex_usage, validate_usage
 from .prompts import SHARED_INSTRUCTIONS, codex_request
 from .diagnostics import command_failure, safe_text
 
@@ -225,6 +225,12 @@ class Reasoning:
                         complete, usage = True, event.get("usage", {})
                 if not complete or not output_path.is_file():
                     raise Closed("Codex produced no completed structured turn")
+                try:
+                    usage, provider = codex_usage(usage, provider)
+                except Closed:
+                    # Preserve a completed protocol failure instead of leaving
+                    # an indeterminate call or breaking later usage reports.
+                    return {"protocol_error": "Codex usage violates the token contract"}
                 value = read_json(output_path)
         value = normalize_role_output(value)
         try:

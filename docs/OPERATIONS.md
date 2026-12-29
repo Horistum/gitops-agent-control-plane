@@ -86,6 +86,21 @@ the recovery verbs and state layout; the [phase map](WORKFLOW.md) shows the grap
 
 ## Provider protocol and local operation
 
+The direct Codex CLI reports token counts in the JSONL `turn.completed`
+event. In `agent-control usage`, the portable totals contain input, output
+and cached input tokens. Additional CLI counters `cache_write_input_tokens`
+and `reasoning_output_tokens` are available per call under
+`provider.codex_usage_details`. They are never added to those totals.
+The reader also accepts the older direct CLI receipts with these counters
+inside `usage` and leaves the original files unchanged. Command adapters and
+brokered workers retain their own contracts.
+
+If an older run reported a usage error after a completed model turn, check
+`status` and the pending effect before taking any action. An observation
+failure alone does not justify redispatching the model. Use a fresh state
+directory for an independent trial with a new controller revision. Follow
+the upgrade procedure below for existing runs.
+
 `reasoning.kind=command` invokes the owner-provided `argv` in an empty directory
 with an allowlisted environment. Stdin contains `{instructions,input,output_schema}`;
 The legacy protocol (absent `protocol`, or `protocol=1`) returns one role JSON
