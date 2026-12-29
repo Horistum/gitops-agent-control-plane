@@ -13,6 +13,13 @@ from .usage import codex_usage, validate_usage
 from .prompts import SHARED_INSTRUCTIONS, codex_request
 from .diagnostics import command_failure, safe_text
 
+REVIEW_EVIDENCE = (
+    " For ready, include exactly one acceptance_evidence row per criterion_id. Cite the applicable "
+    "controller observations and changed source. Use covered for demonstrated candidate criteria and "
+    "deferred for integration or postmerge criteria. Report a current gap with a concrete finding and "
+    "a non-ready verdict. Never infer a pass from a proposal."
+)
+
 ROLE_INSTRUCTIONS = {
     "discovery": (
         "Select work for planning, not final acceptance. eligible_items is the controller-computed list of "
@@ -37,11 +44,25 @@ ROLE_INSTRUCTIONS = {
     "test_design": "Design independent executable scenarios for every test criterion before implementation.",
     "chief_plan": "Assess the plan, scope, test design and risks against the owner's goal. Reject gaps.",
     "developer": "Implement the bounded plan using complete file edits and exact prior content hashes.",
-    "tester": "Add new independent executable tests. Never edit production or existing tests. Bind every test criterion to observed JUnit class:name identities. New-behavior tests must fail by assertion on base and pass on candidate; regression tests pass both.",
-    "reviewer": "Review the actual changed files and observed test results. Identify concrete defects; do not rubber-stamp previous roles.",
-    "challenge_review": "Independently challenge assumptions, missed edge cases and evidence quality in the actual diff.",
-    "architect_accept": "Compare implemented changes with the approved architecture and all current acceptance obligations.",
-    "chief_accept": "Assess the complete candidate against the bounded goal and staged evidence. Future CI/delivery evidence must remain deferred.",
+    "tester": (
+        "Propose independent executable tests for the controller to run next. Return ready with complete "
+        "new files under authority.test_paths and bindings when the proposal is ready to execute. "
+        "Never edit production or existing tests. For direct JSON edits use expected_sha256='' and delete=false "
+        "for new files. Derive each test_id from the proposed test and runner's JUnit classname:name convention. "
+        "Supply bindings now, before execution. They declare expected test identities and do not certify a result. "
+        "The controller checks them against actual execution on base and candidate "
+        "after apply_tester. Pending execution is expected. Do not request it as context, flag it as a finding, "
+        "or claim coverage. Leave acceptance_evidence empty. "
+        "Bind each behavior criterion to at least one new_behavior test. Bind every intended assertion failure "
+        "on base as new_behavior. Those tests must pass on candidate. A regression must pass on both. "
+        "Use only regression for compatibility and no bindings for other criterion kinds. "
+        "If there are no executable criteria, return empty edits and bindings. "
+        "After a rejected independent_baseline, use the test mismatch feedback to submit a complete replacement."
+    ),
+    "reviewer": "Review the actual changed files and observed test results for concrete defects." + REVIEW_EVIDENCE,
+    "challenge_review": "Independently challenge assumptions, missed edge cases and evidence quality in the actual diff." + REVIEW_EVIDENCE,
+    "architect_accept": "Compare implemented changes with the approved architecture and all current acceptance obligations." + REVIEW_EVIDENCE,
+    "chief_accept": "Assess the complete candidate against the bounded goal and staged evidence." + REVIEW_EVIDENCE,
 }
 
 

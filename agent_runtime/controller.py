@@ -9,7 +9,7 @@ from control_plane_core import (CoreError, context_checkpoint, context_files, co
     evaluate_goal_conditions, fingerprint, goal_projection, recovery_actions,
     risk_rank)
 from control_plane_core.schema import SchemaValidationError
-from .context import context_revision, requested_context, resolve_context, role_view
+from .context import charge_round, context_limit, context_revision, requested_context, resolve_context, role_view
 from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize_role_output
 from .discovery import initial_discovery
 from .authorization import risk_exceeded
@@ -170,8 +170,9 @@ class Controller:
         if "context_retrieval" in task:
             resolve_context(self, task, phase)
             return None
-        if task.get("context_rounds", 0) >= limits["context_rounds"]:
-            raise Closed("Context/protocol round budget exhausted", code="CONTEXT_LIMIT")
+        rounds_left = limits["context_rounds"] - task.get("context_rounds", 0)
+        if rounds_left <= 0:
+            raise context_limit(task, limits, "Context/protocol round budget exhausted")
         revision = context_revision(task, self.state["policy_hash"])
         memory = task.setdefault("memory", {})
         previous = context_view(memory, phase, revision)
@@ -189,6 +190,8 @@ class Controller:
         sources = self.repo.context(task["head"], paths, limits["context_bytes"])
         payload = {"phase": phase, "goal": self.goal, "task": role_view(task, phase),
                    "sources": sources, "omitted_paths": omitted, "memory": previous,
+                   "retrieval": {"context_followups_remaining": rounds_left - 1,
+                                 "pr_facts_available": self.github is not None},
                    "authority": {"path_syntax": self.policy.get("path_syntax", "legacy-v1"),
                                  **{key: self.policy[key] for key in
                                     ("allowed_paths", "test_paths", "protected_paths", "critical_paths")}},
@@ -209,7 +212,7 @@ class Controller:
                 discard()
         task["turn"] = task.get("turn", 0) + 1
         if result.get("protocol_error"):
-            task["context_rounds"] = task.get("context_rounds", 0) + 1
+            charge_round(task, "protocol")
             task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
@@ -226,11 +229,10 @@ class Controller:
             facts=task.get("external_facts", {}),
             turn_id=str(task["turn"]))
         if output["verdict"] == "need_context":
-            if memory[phase]["repeats"] >= 2:
-                raise Closed("Context request makes no progress", code="CONTEXT_LIMIT")
             requested_context(self, task, phase, output)
             return None
         task["requested_files"], task["context_rounds"] = [], 0
+        task.pop("context_activity", None)
         task.pop("external_facts", None)
         task.pop("search_results", None)
         task.setdefault("role_results", {})[phase] = {"summary": output["summary"], "head": task["head"],

@@ -9,11 +9,12 @@ import os
 import re
 import shlex
 
-from control_plane_core import CoreError, fingerprint, graph_level, upgrade_boundary, workflow_transition
+from control_plane_core import CoreError, fingerprint, graph_level, upgrade_boundary
 from .decisions import decision_document
 from .diagnostics import recent_events, recovery_steps, safe_text
 from .io import Closed
 from .observations import attempt_history, status_document
+from .planning import replan_minimum, workflow_path
 from .recovery import TERMINAL
 from .usage import usage_report
 
@@ -60,22 +61,6 @@ PHASE_LABELS = {
     "ci": "Verify integration", "merge": "Merge exact candidate",
     "postmerge": "Verify merged result", "done": "Finish item", "await_human": "Await owner decision",
 }
-
-
-def workflow_path(*, risk="low", adaptive=True, critical=False, challenge=False):
-    """Derive the normal route from the actual reducer, never a second graph."""
-    frame = {"phase": "baseline", "risk": risk, "adaptive": adaptive,
-             "critical": critical, "challenge": challenge}
-    phases = []
-    for _ in range(64):
-        phase = frame["phase"]
-        if phase in phases:
-            raise Closed("Workflow route unexpectedly loops")
-        phases.append(phase)
-        if phase == "done":
-            return phases
-        frame = workflow_transition(frame, {"kind": "advance"})
-    raise Closed("Workflow route exceeds presentation limit")
 
 
 def workflow_document(state):
@@ -143,6 +128,8 @@ def action_guidance(store, decision):
                    "note": "Presence only; reconciliation validates the exact request and receipt."}
     actions = []
     names = list(decision["actions"])
+    remaining = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+    minimum = replan_minimum(state) if "replan" in names else 0
     if "reconcile-effect" in names and "retry-effect" not in names:
         # Keep the explanation for a disabled replacement outside the executable action list.
         names.append("retry-effect")
@@ -174,6 +161,9 @@ def action_guidance(store, decision):
             args = ["--decision-hash", decision["decision_hash"]]
             condition = ("Inspect the failure and correct its cause first. The model budget is not reset."
                          if name == "replan" else "Retire only the work shown in this decision.")
+            if name == "replan" and remaining < minimum:
+                condition = (f"Insufficient budget to finish after replan. Remaining model calls: {remaining}. "
+                             f"Minimum needed: {minimum}. Replanning preserves the lifetime limit.")
         elif name == "continue":
             condition = ("Explicitly renews this exhausted technical retry episode while preserving its pending effect and lifetime budgets."
                          if technical_continue else "Only removes pause. A hold still requires its own recovery action.")
@@ -222,7 +212,7 @@ def action_guidance(store, decision):
             preferred = "continue" if state["paused"] else "tick"
         elif state["status"] == "FAILED":
             preferred = "reverify"
-        elif code in {"DISCOVERY_NOT_SELECTED", "CONTEXT_LIMIT"}:
+        elif code in {"DISCOVERY_NOT_SELECTED", "CONTEXT_LIMIT"} and remaining >= minimum:
             preferred = "replan"
     recommendation = next((row for row in actions if row["id"] == preferred and row["enabled"]), None)
     return actions, recommendation, receipt

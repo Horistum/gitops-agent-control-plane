@@ -4,6 +4,7 @@ from __future__ import annotations
 from control_plane_core import (acceptance_evidence, completion_transition, evaluate_obligations,
     fingerprint, merge_authority, require_merge_identity, require_revision_identity,
     test_criteria, test_failure_kind, verification_transition)
+from .context import summarize_mismatch
 from .contracts import criteria
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
@@ -89,10 +90,11 @@ def verification_step(engine):
         failures = set(receipt["junit"]["failed_identities"])
         expected = {row["test_id"] for row in tests["bindings"] if row["mode"] == "new_behavior"}
         executed = set(receipt["junit"]["executed_identities"])
+        baseline = set(task["baseline"]["junit"]["executed_identities"])
+        bound = {row["test_id"] for row in tests["bindings"]}
         # A previously passing regression cannot become a negative control.
-        valid = (not receipt["junit"]["error_identities"] and failures == expected and preserved(task, receipt)
-                 and failures.isdisjoint(task["baseline"]["junit"]["executed_identities"])
-                 and all(row["test_id"] in executed for row in tests["bindings"])
+        valid = (not receipt["junit"]["error_identities"] and failures == expected and baseline <= executed
+                 and failures.isdisjoint(baseline) and bound <= executed
                  and (not expected or any(row["exit_code"] != 0 for row in receipt["commands"])))
         if not valid:
             if task["frozen_tests"]:
@@ -100,7 +102,15 @@ def verification_step(engine):
             else:
                 task["head"] = task["production_head"]
                 task.pop("proposed_tests", None)
-                repair(engine, verification_transition(phase, False), {"phase": phase, "observation": receipt})
+                mismatch = summarize_mismatch({
+                    "bindings_not_executed": bound - executed,
+                    "expected_assertions_missing": expected - failures,
+                    "unexpected_failures": failures - expected,
+                    "baseline_failures": baseline & failures,
+                    "baseline_not_executed": baseline - executed,
+                })
+                repair(engine, verification_transition(phase, False),
+                       {"phase": phase, "observation": receipt, "test_mismatch": mismatch})
             return
         task["frozen_tests"] = tests
         task["independent_baseline"] = receipt

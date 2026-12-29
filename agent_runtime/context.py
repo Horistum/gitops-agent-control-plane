@@ -12,17 +12,41 @@ def context_revision(task, policy_hash):
                        {"authority": policy_hash})
 
 
+def context_limit(task, limits, message):
+    """Keep operator diagnostics independent of provider text and repository data."""
+    activity = task.get("context_activity", [])
+    details = {"rounds_used": task.get("context_rounds", 0), "round_limit": limits["context_rounds"],
+               "repairs_used": task.get("repairs", 0), "repair_limit": limits["repairs"],
+               "context_requests": sum(event["kind"] == "need_context" for event in activity),
+               "invalid_requests": sum(event["kind"] == "context_protocol" for event in activity),
+               "provider_protocol_errors": sum(event["kind"] == "protocol" for event in activity)}
+    if activity:
+        details["last_round"] = activity[-1]
+    return Closed(message, code="CONTEXT_LIMIT", details=details)
+
+
+def charge_round(task, kind, **counts):
+    task["context_rounds"] = task.get("context_rounds", 0) + 1
+    task.setdefault("context_activity", []).append({"kind": kind, **counts})
+
+
 def requested_context(engine, task, phase, output):
     """Charge one context round. Only the read-only retrieval can be retried."""
-    task["context_rounds"] = task.get("context_rounds", 0) + 1
     files, searches, facts = (output[key] for key in ("requested_files", "requested_searches", "requested_facts"))
     reason = None
     if not (files or searches or facts):
         reason = "need_context requires files, literal searches or supported facts"
-    elif any(not engine.github or not re.fullmatch(r"pr:[1-9][0-9]{0,8}", fact) for fact in facts):
+    elif facts and not engine.github:
+        reason = "This run has no GitHub context provider. Use repository files or literal searches only."
+    elif any(not re.fullmatch(r"pr:[1-9][0-9]{0,8}", fact) for fact in facts):
         reason = "Supported facts are pr:N in the configured GitHub repository"
     elif any("\n" in term or "\0" in term for term in searches):
         reason = "Search terms must be bounded literal single-line strings"
+    charge_round(task, "context_protocol" if reason else "need_context",
+                 files=len(files), searches=len(searches), facts=len(facts),
+                 unsubmitted_edits=len(output.get("edits", [])))
+    if task["memory"][phase]["repeats"] >= 2:
+        raise context_limit(task, engine.policy["limits"], "Context request makes no progress")
     if reason:
         task.setdefault("feedback", []).append({"phase": phase, "kind": "context_protocol", "detail": reason})
         return
@@ -102,7 +126,12 @@ def _observation(receipt):
     return summary
 
 
-def _feedback(row):
+def summarize_mismatch(groups):
+    """Keep only bounded, deterministic samples of failed negative control checks."""
+    return {name: _sample(sorted(values), 1200) for name, values in groups.items()}
+
+
+def _feedback(row, phase):
     out = {k: row[k] for k in ("phase", "kind", "head", "selected_item", "verdict") if k in row}
     if row.get("kind") == "previous_edit_rejected":
         out["path"] = row["path"]
@@ -111,6 +140,8 @@ def _feedback(row):
             out[key] = row[key][:1200]
     if "observation" in row:
         out["observation"] = _observation(row["observation"])
+    if phase == "tester" and "test_mismatch" in row:
+        out["test_mismatch"] = row["test_mismatch"]
     if "findings" in row:
         out["findings"] = _sample([{**v, "description": v["description"][:800]} for v in row["findings"]])
     if "checks" in row:
@@ -144,8 +175,9 @@ def role_view(task, phase):
                                    "bindings": _sample(tests["bindings"])}
     feedback = task.get("feedback", [])
     if phase in {"reviewer", "challenge_review", "tester"}:
-        feedback = [row for row in feedback if row.get("phase") == phase]
+        visible = {"tester", "independent_baseline"} if phase == "tester" else {phase}
+        feedback = [row for row in feedback if row.get("phase") in visible]
     if feedback:
         value.update(feedback_hash=fingerprint(feedback), earlier_feedback_count=max(0, len(feedback) - 3))
-    value["feedback"] = [_feedback(row) for row in feedback[-3:]]
+    value["feedback"] = [_feedback(row, phase) for row in feedback[-3:]]
     return copy.deepcopy(value)
