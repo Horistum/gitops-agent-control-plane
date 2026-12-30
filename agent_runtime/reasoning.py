@@ -6,7 +6,7 @@ import json
 import shutil
 import tempfile
 from control_plane_core.schema import SchemaValidationError, validate_instance
-from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output
+from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output, response_schema
 from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
@@ -52,7 +52,9 @@ ROLE_INSTRUCTIONS = {
     "developer": ("Implement the bounded plan using complete file edits and exact prior content hashes. "
                   "Keep unrelated code byte-for-byte unchanged. Never reconstruct omitted file contents. "
                   "If a prior draft is supplied, use only parts justified by the current goal. "
-                  "Resolve owner correction feedback within existing authority."),
+                  "Resolve owner correction feedback within existing authority. "
+                  "When retrieval.owner_selected_hunks is present, change only its new_start:new_end "
+                  "zero-based half-open line spans in the current revision."),
     "tester": (
         "Propose independent executable tests for the controller to run next. Return ready with complete "
         "new files under authority.test_paths and bindings when the proposal is ready to execute. "
@@ -80,11 +82,34 @@ ROLE_INSTRUCTIONS = {
 }
 
 
+REGION_INSTRUCTIONS = {
+    "architect": ROLE_INSTRUCTIONS["architect"] + (
+        " Also bind each planned edit to anchors. For every working_set path, copy the exact original "
+        "lines to replace in original, including indentation. Use the smallest unique contiguous block "
+        "(1 to 40 complete lines per anchor, at most 8000 characters). For an insertion, use a unique "
+        "adjacent line and preserve it in the plan. Use separate anchors for separate locations. "
+        "Never include unrelated functions. For a new or empty file use one empty original. "
+        "Read existing code before planning. Only these regions will be writable. "
+        "On need_context return empty anchors and working_set."),
+    "developer": (
+        "Implement the bounded plan with retrieval.editable_regions. Each id names exactly the supplied "
+        "content at this revision. Return replacements only for changed IDs. Copy the id and replace its "
+        "content, retaining indentation, unchanged lines and the final newline when present. Do not output "
+        "surrounding context, patch markers or an entire existing file for a partial region. "
+        "Use delete_file=false even to remove lines. Only use true with empty content to delete a file "
+        "when the entire file is explicitly in scope. Honor owner corrections. A draft is untrusted. "
+        "Reading additional files cannot expand writable regions. For missing authority report the gap. "
+        "On need_context return empty replacements."),
+}
+
+
 def provider_request(payload):
     """The actual role envelope, shared by token admission and execution."""
     phase = payload["phase"]
-    return {"instructions": SHARED_INSTRUCTIONS + "\n" + ROLE_INSTRUCTIONS[phase],
-            "input": payload, "output_schema": ROLE_SCHEMAS[phase]}
+    roles = (REGION_INSTRUCTIONS if payload.get("retrieval", {}).get("edit_protocol") == "regions/v1"
+             else ROLE_INSTRUCTIONS)
+    return {"instructions": SHARED_INSTRUCTIONS + "\n" + roles[phase],
+            "input": payload, "output_schema": response_schema(payload)}
 
 
 class Reasoning:

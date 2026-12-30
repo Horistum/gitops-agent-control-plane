@@ -159,6 +159,33 @@ class ProjectDelivery(TestCase):
         self.assertEqual(Store(self.project.root()).state["model_calls"], len(self.calls) - count)
         self.assertEqual(self.case.git("rev-parse", "HEAD"), self.base)
 
+    def test_omit_hunk_previews_a_clean_draft_without_modifying_a_prior_run(self):
+        from agent_runtime.git import GitRepository
+        from agent_runtime.project_restore import source_hunks
+        self.invoke(*self.cli_args, "--review-code", answer="run", expected=2)
+        root = self.project.root()
+        state = Store(root).state
+        repo = GitRepository(root / "product.git", state["policy"]["base_branch"])
+        change, = [h for h in source_hunks(repo, state["task"]) if h.path == "display.py"]
+        before, calls = (root / "state.json").read_bytes(), len(self.calls)
+        args = (*self.cli_args, "--from-run", root.name, "--omit-hunk", change.id)
+        self.assertIn(change.id, self.invoke("restore"))
+        self.assertIn(change.id, self.invoke("diff"))
+        preview = self.invoke(*args, "--dry-run")
+        self.assertIn("+    return 2", preview)
+        self.assertNotIn("display.py b/display.py", preview)
+        self.assertIn("stale", self.invoke(*args, "--omit-hunk", "bad", "--dry-run", expected=2))
+        self.assertIn("cancelled", self.invoke(*args, expected=2))
+        self.assertEqual((root / "state.json").read_bytes(), before)
+        self.assertEqual(len(self.calls), calls)
+        self.invoke("cancel", answer="cancel")
+        self.invoke(*args, "--one", answer="run", expected=2)
+        draft = Store(self.project.root()).state["project_draft"]
+        self.assertEqual(draft["paths"], ["app.py"])
+        self.assertEqual(draft["excluded_hunks"], [change.id])
+        self.assertIn(draft["digest"], preview)
+        self.assertNotIn("display.py", draft["patch"])
+
     def test_draft_rejects_branch_drift_and_narrower_scope_and_excludes_prior_tests(self):
         self.invoke(*self.cli_args, answer="run", expected=2)
         run = self.project.root().name

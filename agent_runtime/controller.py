@@ -10,7 +10,7 @@ from control_plane_core import (CoreError, context_checkpoint, context_files, co
     risk_rank)
 from control_plane_core.schema import SchemaValidationError
 from .context import charge_round, context_limit, context_revision, requested_context, resolve_context, role_view
-from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize_role_output
+from .contracts import ROLE_SCHEMAS, criteria, validate_configuration, normalize_role_output, response_schema
 from .cooldown import CooldownActive
 from .discovery import initial_discovery
 from .authorization import risk_exceeded
@@ -181,8 +181,11 @@ class Controller:
             retained = task.get("working_set", [])
         project = is_project(self.state)
         maximum = limits["context_bytes"]
+        edit_context = {}
         if project:
             retained, maximum = project_seeds(self.policy, task, phase, previous, retained)
+            from .project_edits import edit_context_for
+            edit_context, retained, maximum = edit_context_for(self, phase, retained, maximum)
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
         if project:
@@ -195,7 +198,7 @@ class Controller:
                        or "content" not in sources.get(k.rsplit("#L", 1)[0], {})}
         payload = {"phase": phase, "goal": self.goal, "task": role_view(task, phase),
                    "sources": sources, "omitted_paths": omitted, "memory": previous,
-                   "retrieval": {"context_followups_remaining": rounds_left - 1,
+                   "retrieval": {**edit_context, "context_followups_remaining": rounds_left - 1,
                                  "pr_facts_available": self.github is not None},
                    "authority": {"path_syntax": self.policy.get("path_syntax", "legacy-v1"),
                                  **{key: self.policy[key] for key in
@@ -234,7 +237,7 @@ class Controller:
         output = normalize_role_output(result["result"])
         # Validate here too: alternative in-process adapters have no privileged bypass.
         from control_plane_core.schema import validate_instance
-        validate_instance(output, ROLE_SCHEMAS[phase])
+        validate_instance(output, response_schema(payload))
         if phase == "discovery":
             task["last_result"] = {key: output[key] for key in ("verdict", "summary", "selected_item")}
         memory[phase] = context_checkpoint(previous, revision=revision, phase=phase,

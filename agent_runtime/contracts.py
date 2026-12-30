@@ -59,6 +59,23 @@ ROLE_SCHEMAS = {
     **{name: obj(COMMON) for name in ("chief_plan", "reviewer", "challenge_review", "architect_accept", "chief_accept")},
 }
 
+# Local direct providers can use narrower proposals. The independent tester
+# still creates complete files. Do not overload the legacy 'content' string.
+SCOPED_SCHEMAS = {
+    "architect": obj({**ROLE_SCHEMAS["architect"]["properties"],
+                      "anchors": array(obj({"path": text(500, 1), "original": text(8000)}), 64)}),
+    "developer": obj({**COMMON, "replacements": array(obj({
+        "id": text(16, 16), "content": text(1_000_000), "delete_file": {"type": "boolean"}}), 64)}),
+}
+
+
+def response_schema(payload):
+    phase = payload["phase"]
+    if payload.get("retrieval", {}).get("edit_protocol") == "regions/v1":
+        return SCOPED_SCHEMAS[phase]
+    return ROLE_SCHEMAS[phase]
+
+
 PROVIDER_RESPONSE_SCHEMA = obj({
     "schema": {"type": "string", "const": "command-reasoning/v2"},
     "result": {"type": "object"},

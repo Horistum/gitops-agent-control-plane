@@ -22,7 +22,8 @@ Usage: scripts/agentctl <command> [args...]
   status | usage | history    Inspect runs, costs and next steps
        history --status STATUS --limit N --json    Filter recent runs
   budget [--tokens TOTAL]   Inspect or increase this run's token budget
-  revise "feedback"      Request corrections before merging
+  revise "feedback" [--hunk ID]   Request a correction within the plan
+  restore [--hunk ID]    List or undo chosen source changes without a model
   limits | status --limits    Query current Codex limits without generation
   diff | approve | reject     Review and decide in the terminal
   resume | retry | replan | cancel    Continue or recover a run
@@ -90,7 +91,7 @@ main() {
         *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
       esac
       ;;
-    status|usage|limits|history|budget|revise|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
+    status|usage|limits|history|budget|revise|restore|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
       exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)

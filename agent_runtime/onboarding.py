@@ -19,12 +19,12 @@ from .profiles import read_provider_profile
 class _Checkout(GitRepository):
     """Observe the selected checkout independently of the caller's Git environment."""
 
-    def command(self, *args, check=True, limit=8_000_000, file_transport=False):
+    def command(self, *args, data=b"", check=True, limit=8_000_000, file_transport=False):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
         env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file" if file_transport else "",
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         return run(["git", "-C", str(self.directory), "-c", "core.hooksPath=/dev/null",
-                    "-c", "core.fsmonitor=false", *args], env=env, check=check, limit=limit)
+                    "-c", "core.fsmonitor=false", *args], data=data, env=env, check=check, limit=limit)
 
     def inspect(self):
         top = self.command("rev-parse", "--show-toplevel", check=False)

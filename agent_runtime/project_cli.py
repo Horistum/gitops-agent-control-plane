@@ -55,6 +55,8 @@ def parser():
     init.add_argument("--test-pattern", action="append", default=[], metavar="GLOB",
                       help="Select unittest filenames under --tests (default test_*.py). "
                            "Repeat to combine patterns. Quote wildcards. The new independent test is included.")
+    init.add_argument("--no-related-tests", action="store_true",
+                      help="Use only the configured unittest patterns and new independent test")
     init.add_argument("--test-file", help="New independent test file. {id} expands to a fresh suffix per run.")
     init.add_argument("--command", action="append", default=[], help="Custom test argv, quoted, no shell. Repeatable.")
     init.add_argument("--junit", action="append", default=[], help="Generated XML selector for custom commands")
@@ -72,6 +74,8 @@ def parser():
                        help="Require a regression test that passes before and after the change. Repeatable.")
     start.add_argument("--from-run", metavar="ID",
                        help="Offer a cancelled run's production diff to the developer as an untrusted draft")
+    start.add_argument("--omit-hunk", action="append", metavar="ID",
+                       help="Exclude this change from a --from-run draft. Repeat for more.")
     start.add_argument("--dry-run", action="store_true", help="Preview scope and budget offline")
     resume = add("resume", "Advance the current run with the original permissions and remaining budget.")
     for sub in (start, resume):
@@ -94,8 +98,12 @@ def parser():
     budget = add("budget", "Inspect token admission or explicitly increase this run's total.")
     budget.add_argument("--tokens", type=_positive_integer, metavar="TOTAL",
                         help="New total for this run, including charges already reserved")
-    add("revise", "Return the current candidate to the developer without merging.").add_argument(
-        "feedback", help="Describe the requested correction within the original goal and scope")
+    revise = add("revise", "Return the current candidate to the developer without merging.")
+    revise.add_argument("feedback", help="Describe the requested correction within the original goal and scope")
+    restore = add("restore", "List source changes or restore selected hunks locally without a model call.")
+    for sub in (restore, revise):
+        sub.add_argument("--hunk", action="append", metavar="ID",
+                         help="Limit the correction to this exact change from agentctl diff. Repeat for more.")
     add("diff", "Show plan, findings, verification and candidate patch.", historical=True)
     for name, description in (
         ("approve", "Review and authorize the displayed plan or merge in the private run repository."),
@@ -143,6 +151,8 @@ def _doctor(checkout, head, policy, goal):
     tests = result["junit"]
     print("Original tests", len(tests["executed_identities"]), "| failures", tests["assertion_failures"],
           "| errors", tests["errors"], "| skipped", len(tests["skipped_identities"]))
+    if tests["skipped_identities"]:
+        print("Skipped tests do not count as coverage. Check image dependencies and run the complete suite in CI.")
     if not result["passed"]:
         for identity in (tests["failed_identities"] + tests["error_identities"])[:5]:
             print("  ", repr(safe_text(identity)), repr(safe_text(tests["details"].get(identity, ""), limit=500)))
@@ -153,10 +163,13 @@ def _doctor(checkout, head, policy, goal):
 
 
 def _drive(engine, one, review_code=False):
+    from .project_progress import StepProgress
+
     for _ in range(1 if one else 256):
         before = (engine.task or {}).get("phase", engine.state["phase"])
         calls = engine.state["model_calls"]
-        summary = engine.tick()
+        with StepProgress(before) as progress:
+            summary = engine.tick()
         detail = ""
         frame = engine.task or engine.state.get("discovery") or {}
         activity = frame.get("context_activity")
@@ -169,6 +182,9 @@ def _drive(engine, one, review_code=False):
             detail += f" | tokens left {engine.store.token_budget.report()['remaining']}"
         print(f"{summary['status']:<18} {before} -> {summary['phase']} | "
               f"calls {summary['model_calls']}/{engine.policy['limits']['model_calls']}{detail}", flush=True)
+        if progress.stop_requested:
+            print("Stopped after the current step. Check agentctl status before continuing.", file=sys.stderr)
+            break
         if summary["status"] != "RUNNING" or summary["paused"]:
             break
         checkpoint = engine.policy.get("project_workflow", {}).get("review_code")
@@ -177,6 +193,8 @@ def _drive(engine, one, review_code=False):
             print("Original tests passed. Inspect with agentctl diff before resuming independent checks.")
             break
     print_status(engine.root)
+    if progress.stop_requested and summary["status"] != "COMPLETED":
+        return 130
     return 0 if summary["status"] == "COMPLETED" else 2
 
 
@@ -186,6 +204,10 @@ def _start(project, args):
         "Check project readiness" if doctor else args.objective, None if doctor else args.accept,
         keep=() if doctor else args.keep)
     _describe(policy, plan.get("test_patterns"))
+    if plan.get("related_tests") is not None:
+        print("Related tests", ", ".join(map(repr, plan["related_tests"])) or "(none)")
+    from .project_edits import scoped_provider
+    print("Source edits", "planned regions" if scoped_provider(policy) else "whole files (legacy adapter)")
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0
@@ -193,13 +215,21 @@ def _start(project, args):
     policy["project_workflow"]["review_code"] = args.review_code
     if args.review_code:
         print("Review    Stop after original tests, before requesting independent tests.")
+    if args.omit_hunk and not args.from_run:
+        raise Closed("--omit-hunk requires --from-run.")
     if args.from_run is not None:
         from .change_review import read_draft
-        draft = read_draft(project, args.from_run, policy, head, preview=args.dry_run)
+        draft = read_draft(project, args.from_run, policy, head, preview=args.dry_run, omit=args.omit_hunk)
         policy["project_workflow"]["draft_digest"] = draft["digest"]
         print("Draft    ", draft["run"], "| candidate", draft["head"])
         print("Draft SHA-256", draft["digest"], "| patch bytes", len(draft["patch"].encode()))
         print("Source changes for developer only", repr(draft["paths"]))
+        if args.omit_hunk:
+            print("Excluded source hunks", *args.omit_hunk)
+            if args.dry_run:
+                from .terminal_review import _escape
+                for line in draft["patch"].split("\n"):
+                    print("|", _escape(line))
         print("New run and budget. No prior approvals, evidence, tests or pending calls transfer.")
     print("Revision ", head)
     print("Objective", repr(goal["objective"]))
@@ -236,7 +266,10 @@ def _execute(project, args):
         return budget_command(root, args.tokens)
     if op == "revise":
         from .project_revision import revise
-        return revise(root, args.feedback)
+        return revise(root, args.feedback, args.hunk)
+    if op == "restore":
+        from .project_restore import restore
+        return restore(root, args.hunk)
     limits = None
     if op == "limits" or (op == "status" and args.limits):
         state = Store(root).state

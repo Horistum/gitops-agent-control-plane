@@ -25,10 +25,11 @@ agentctl run "Keep an explicit zero replica count when reading a manifest." \
   --keep "An absent replica count still defaults to one."
 ```
 
-At the owner decision, inspect `agentctl diff`. If something is wrong, use
-`agentctl revise "Describe the correction"` and `agentctl resume`. The same
-independent tests must pass again. To inspect code before spending a tester
-call, add `--review-code` to the initial run. To accept the reviewed candidate,
+Use `--review-code` to inspect `agentctl diff` before spending a tester call.
+To undo an unrelated change, use `agentctl restore --hunk ID` with the
+displayed ID. For a model correction, use `agentctl revise "Describe the correction" --hunk ID`.
+Both require confirmation and fresh verification on resume.
+To accept the reviewed candidate at the owner decision,
 run `agentctl approve`, then `agentctl resume` to verify the private merge.
 Use `agentctl export review/result` to create a new local branch without
 changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).

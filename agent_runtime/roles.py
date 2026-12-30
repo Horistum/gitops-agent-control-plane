@@ -9,6 +9,7 @@ from .paths import edit_scope, is_critical, may_write
 from .workflow import transition
 from .authorization import risk_exceeded, work_gate
 from .project_context import is_project
+from .project_edits import bind_regions, prepare_changes, scoped_provider
 
 
 def repair(engine, target, feedback):
@@ -93,7 +94,10 @@ def role_step(engine):
         engine.hold(output["summary"], kind="FAILED")
         return
     if output["verdict"] in {"fix", "replan"} or blocking:
-        repair(engine, repair_target(phase, output["verdict"], output["findings"]),
+        target = repair_target(phase, output["verdict"], output["findings"])
+        if task.get("revision_hunks") and target != "developer":
+            raise Closed("Selected correction cannot change planning scope. Review the current diff.")
+        repair(engine, target,
                {"phase": phase, "summary": output["summary"], "findings": output["findings"]})
         return
     if output["verdict"] != "ready":
@@ -115,6 +119,15 @@ def role_step(engine):
         if not working or len(set(working)) != len(working) or any(
                 not may_write(path, **scope) for path in working):
             raise Closed("Architect working set exceeds source authority")
+        if is_project(engine.state) and scoped_provider(policy):
+            try:
+                task["edit_regions"] = bind_regions(engine.repo, task, output, maximum=policy["limits"]["edit_bytes"])
+                task.pop("current_regions", None)
+            except Closed as exc:
+                if exc.code == "EDIT_SIZE_LIMIT" or task["repairs"] >= policy["limits"]["repairs"]:
+                    raise
+                repair(engine, "architect", {"phase": phase, "kind": "anchor", "detail": str(exc)})
+                return
         task["working_set"], task["plan"] = working, output["steps"]
         task["critical"] = task.get("critical", False) or any(is_critical(p, policy) for p in working)
     elif phase == "test_design":
@@ -144,7 +157,10 @@ def apply_step(engine):
     role = task["phase"].removeprefix("apply_")
     output = task["proposal"]
     tester = role == "tester"
-    edits = output["edits"]
+    if tester:
+        edits = output["edits"]
+    else:
+        edits, regions, selection = prepare_changes(engine.repo, task, output, policy["limits"])
     scope = edit_scope(policy, tester=tester)
     working_set = None if tester else task["working_set"]
     # Reject a deterministic authority/shape violation before dispatch: once
@@ -160,6 +176,11 @@ def apply_step(engine):
         working_set=working_set, additions_only=tester, maximum=policy["limits"]["edit_bytes"])})
     if tester:
         task["production_head"] = task["head"]
+    else:
+        if regions is not None:
+            task["current_regions"] = {"head": result["head"], "spans": regions}
+        if selection:
+            task["revision_hunks"] = selection
     task["head"] = result["head"]
     task["candidate_critical_paths"] = [path for path in engine.repo.changed(task["base"], task["head"])
                                         if is_critical(path, policy)]

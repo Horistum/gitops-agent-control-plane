@@ -219,7 +219,10 @@ class GitRepository:
             for row in edits:
                 path = row["path"]
                 if row["delete"]:
-                    self.text("update-index", "--force-remove", "--", path, env=env)
+                    # A bare run repository has no worktree for --force-remove.
+                    # Mode zero removes exactly this path from the private index.
+                    removal = ("0 " + "0" * 40 + "\t" + path + "\0").encode()
+                    self.text("update-index", "-z", "--index-info", data=removal, env=env)
                 else:
                     blob = self.text("hash-object", "-w", "--stdin", data=row["content"].encode())
                     mode = tree.get(path, ("100644", ""))[0]

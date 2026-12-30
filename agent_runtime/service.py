@@ -45,8 +45,8 @@ class RunService:
     def approve_work(self, binding, decision_hash):
         return action(self.root, "approve-work", binding, decision_hash=decision_hash)
 
-    def act(self, name, decision_hash, *, binding=None, reason=""):
-        return action(self.root, name, binding, decision_hash=decision_hash, reason=reason)
+    def act(self, name, decision_hash, *, binding=None, reason="", hunks=()):
+        return action(self.root, name, binding, decision_hash=decision_hash, reason=reason, hunks=hunks)
 
     def diff(self, decision_hash, *, include_paths=False):
         from .git import GitRepository

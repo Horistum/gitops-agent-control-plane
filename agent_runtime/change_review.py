@@ -25,7 +25,34 @@ def _patch(repo, base, head, paths):
     return data.decode("utf-8")
 
 
-def read_draft(project, key, policy, base, *, preview):
+def _filtered_patch(repo, state, task, paths, omit):
+    """Render a fresh, read-only proposal. Never import a prior commit or test file."""
+    from difflib import unified_diff
+    from .project_restore import select
+
+    _, edits = select(repo, dict(state, task=task), omit, restoring=True)
+    restored = {edit["path"]: None if edit["delete"] else edit["content"] for edit in edits}
+    if not restored.keys() <= set(paths):
+        raise Closed("Only production hunks may be excluded from a draft.")
+    retained, patch = [], []
+    for path in paths:
+        if path not in restored:
+            retained.append(path)
+            patch.append(_patch(repo, task["base"], task["head"], [path]))
+            continue
+        data = repo.read(task["base"], path)
+        old, new = None if data is None else data.decode(), restored[path]
+        if old == new:
+            continue
+        if old is None or new is None:
+            raise Closed("Partial file creation or removal is not a valid draft.")
+        retained.append(path)
+        for line in unified_diff(old.splitlines(True), new.splitlines(True), "a/" + path, "b/" + path, n=2):
+            patch.append(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
+    return retained, "".join(patch)
+
+
+def read_draft(project, key, policy, base, *, preview, omit=None):
     """Read only production hunks. Never resume the old runtime or import its authority."""
     root, state = project._run(key)
     validate_authority(state)
@@ -62,10 +89,15 @@ def read_draft(project, key, policy, base, *, preview):
         if path not in task["working_set"] or not all(
                 may_write(path, **edit_scope(p, tester=False)) for p in (state["policy"], policy)):
             raise Closed("Draft exceeds prior or current production scope.")
-    patch = _patch(repo, base, head, paths)
+    if omit:
+        paths, patch = _filtered_patch(repo, state, task, paths, omit)
+    else:
+        patch = _patch(repo, base, head, paths)
     if not patch or len(canonical(patch)) > MAX_PATCH:
         raise Closed("Draft is empty or too large to share in full. Start without --from-run.")
     draft = {"run": key, "base": base, "head": head, "paths": paths, "patch": patch}
+    if omit:
+        draft["excluded_hunks"] = sorted(omit)
     return {**draft, "digest": fingerprint(draft)}
 
 
@@ -120,7 +152,7 @@ def add_review_context(engine, payload):
     if phase == "developer":
         draft = engine.state.get("project_draft")
         has_draft = draft is not None or "draft_digest" in engine.policy["project_workflow"]
-        if has_draft and task["head"] == task["base"] and not task.get("repairs"):
+        if has_draft and task["head"] == task["base"]:
             retrieval["change_review"] = _draft(engine, draft)
         elif task.get("repairs") and task["head"] != task["base"]:
             retrieval["change_review"] = _change_evidence(engine.repo, task)

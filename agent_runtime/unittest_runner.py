@@ -26,11 +26,9 @@ def _patterns(patterns):
     return tuple(dict.fromkeys(patterns))
 
 
-def selected_files(directory, patterns, tree):
-    """Check explicit selectors against tracked modules without importing product code."""
-    patterns = _patterns(patterns)
+def discoverable_files(directory, tree):
+    """Yield tracked modules reachable by unittest discovery without importing them."""
     root = PurePosixPath(directory)
-    selected, matched = set(), set()
     for name in tree:
         path = PurePosixPath(name)
         if not path.is_relative_to(root) or not VALID_MODULE_NAME.fullmatch(path.name):
@@ -39,17 +37,25 @@ def selected_files(directory, patterns, tree):
         parents = path.relative_to(root).parents
         if any(str(root / parent / "__init__.py") not in tree for parent in parents if parent.parts):
             continue
+        yield path
+
+
+def selected_files(directory, patterns, tree):
+    """Check explicit selectors against tracked modules without importing product code."""
+    patterns = _patterns(patterns)
+    selected, matched = set(), set()
+    for path in discoverable_files(directory, tree):
         for pattern in patterns:
             if fnmatchcase(path.name, pattern):
                 matched.add(pattern)
-                selected.add(name)
+                selected.add(str(path))
     for pattern in patterns:
         if pattern not in matched:
             raise Closed(f"No tracked unittest module under {directory} matches --test-pattern {pattern!r}.")
     return selected
 
 
-def command(directory: str, report: str, patterns=(), *, independent=None) -> list[str]:
+def command(directory: str, report: str, patterns=(), *, independent=None, related=()) -> list[str]:
     """Return Podman argv. Test IDs are discovery-relative module.Class:method."""
     def literal(path):
         return valid_path(path) and len(path) <= 500 and not any(c in path for c in "*?[")
@@ -61,8 +67,15 @@ def command(directory: str, report: str, patterns=(), *, independent=None) -> li
     if independent is not None and (
             not literal(independent) or PurePosixPath(independent).parent != PurePosixPath(directory)):
         raise Closed("The independent unittest must be directly inside the discovery directory.")
+    if any(not literal(path) or not PurePosixPath(path).is_relative_to(directory) for path in related):
+        raise Closed("Use literal related test files inside the discovery directory.")
+    # Keep exact paths separate from filename globs, including in nested packages.
+    # valid_path excludes control characters, so a newline cannot appear in a filename.
+    extra = "\n".join([independent or ".", *related])
+    if len(extra) > ARGV["items"]["maxLength"]:
+        raise Closed("Related tests exceed command size. Narrow --allow or use --no-related-tests.")
     source = inspect.getsource(_run) + "\n_run()"
-    argv = ["python3", "-c", source, directory, report, independent or "."]
+    argv = ["python3", "-c", source, directory, report, extra]
     patterns = _patterns(patterns) or (DEFAULT_PATTERN,)
     limit = ARGV["maxItems"] - len(argv)
     if len(patterns) > limit:
@@ -82,7 +95,8 @@ def _run():
     import xml.etree.ElementTree as ET
 
     root = Path.cwd()
-    directory, report, extra = map(root.joinpath, sys.argv[1:4])
+    directory, report = map(root.joinpath, sys.argv[1:3])
+    extra = {str(root / path) for path in sys.argv[3].split("\n")}
     patterns = sys.argv[4:]
     del sys.argv[1:]
     if directory.resolve() != directory or report.resolve() != report:
@@ -93,13 +107,12 @@ def _run():
     top = directory
     while top != root and (top / "__init__.py").is_file():
         top = top.parent
-    package = ".".join(directory.relative_to(top).parts)
-    prefix = package + "." if package else ""
+    prefix = "".join(part + "." for part in directory.relative_to(top).parts)
     suite = ET.Element("testsuite")
 
     class Loader(unittest.TestLoader):
         def _match_path(self, path, full_path, pattern):
-            return full_path == str(extra) or any(fnmatchcase(path, p) for p in patterns)
+            return full_path in extra or any(fnmatchcase(path, p) for p in patterns)
 
     class Result(unittest.TestResult):
         current = None
@@ -122,7 +135,6 @@ def _run():
 
         def record(self, test, kind, message):
             row = self.case(test)
-            # A skipped subtest must never hide a failure in another subtest.
             if kind == "skipped" and len(row):
                 return
             skip = row.find("skipped")

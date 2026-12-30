@@ -5,7 +5,9 @@ from control_plane_core import fingerprint, required_reviews
 
 from .authorization import approval_binding, risk_exceeded
 from .cooldown import COOLDOWN_FILE, Cooldown
+from .git import GitRepository
 from .io import Closed
+from .project_restore import _display, select
 from .recovery import can_cancel_pending_model, pending_model_frame
 from .reverification import recovery_binding
 from .roles import repair
@@ -17,7 +19,7 @@ def _check_feedback(reason):
         raise Closed("Describe the required correction in 1 to 1000 characters.")
 
 
-def _require_revision(state, root):
+def _require_revision(state, root, *, restoring=False):
     """Same eligibility check for status, terminal preview and locked dispatch."""
     task = state.get("task") or {}
     policy = state["policy"]
@@ -35,6 +37,8 @@ def _require_revision(state, root):
     held = task["phase"] == "await_human"
     phase = task.get("resume_phase") if held else task["phase"]
     if pending:
+        if restoring:
+            raise Closed("Resolve the pending operation before restoring changes.")
         # Never discard a tester's proposal, a completed receipt or a worker
         # journal. A lost call needs a separate, named cost acknowledgement.
         if (not held or phase not in ["tester", *reviews] or not can_cancel_pending_model(state)
@@ -66,36 +70,44 @@ def _require_revision(state, root):
 
     if task["repairs"] >= policy["limits"]["repairs"]:
         raise Closed("Repair budget exhausted. Review the remaining options with agentctl status.")
-    minimum = 1 + int(not task.get("frozen_tests")) + len(reviews)
+    minimum = int(not restoring) + int(not task.get("frozen_tests")) + len(reviews)
     remaining = policy["limits"]["model_calls"] - state["model_calls"]
     if remaining < minimum:
         raise Closed(f"Revision needs at least {minimum} model calls. Only {remaining} remain.")
     return minimum
 
 
-def can_revise(state, root=None):
+def can_revise(state, root=None, *, restoring=False):
     try:
-        _require_revision(state, root)
+        _require_revision(state, root, restoring=restoring)
     except Closed:
         return False
     return True
 
 
-def _binding(state, feedback):
+def _intent(state, repo, feedback, ids, restoring):
+    selected, edits = select(repo, state, ids, restoring=restoring) if ids or restoring else ([], [])
+    if selected and "edit_regions" in state["task"]:
+        from .project_edits import active_regions
+        active_regions(repo, dict(state["task"], revision_hunks=[h.scope() for h in selected]))
     # The decision hash does not include every checkpoint or the new text.
-    return fingerprint({"purpose": "owner-revision/v1", "run": state["run_id"],
-                        "revision": state["revision"], "task": state["task"], "feedback": feedback,
-                        "pending": (state.get("pending") or {}).get("id")})
+    binding = fingerprint({"purpose": "owner-restore/v1" if restoring else "owner-revision/v2",
+                           "run": state["run_id"], "revision": state["revision"], "task": state["task"],
+                           "feedback": feedback, "selected": [h.scope() for h in selected], "edits": edits,
+                           "pending": (state.get("pending") or {}).get("id")})
+    return binding, selected, edits
 
 
-def revise_candidate(engine, name, binding, feedback):
+def revise_candidate(engine, name, binding, feedback, ids=()):
     """Invoked by actions.action under the writer lock. No provider dispatch."""
     state, task = engine.state, engine.task
     _check_feedback(feedback)
     pending = state.get("pending")
-    if binding != _binding(state, feedback) or (name == "revise-effect") != bool(pending):
+    restoring = name == "restore"
+    _require_revision(state, engine.root, restoring=restoring)
+    expected, selected, edits = _intent(state, engine.repo, feedback, ids, restoring)
+    if binding != expected or (name == "revise-effect") != bool(pending):
         raise Closed("Candidate revision changed. Review the candidate again.")
-    _require_revision(state, engine.root)
     # The active pointer is outside the run checkpoint and can move during input.
     from .project import Project
     from .project_context import is_project
@@ -103,6 +115,10 @@ def revise_candidate(engine, name, binding, feedback):
         raise Closed("Revision requires the current local project run.")
     if engine.repo.resolve("refs/heads/" + engine.policy["base_branch"]) != task["base"]:
         raise Closed("The run's base branch changed. Revision refused.")
+    if selected:
+        ref = f"refs/heads/agent/{state['run_id']}/{task['id']}/{task['attempt']}"
+        if engine.repo.resolve(ref) != task["head"]:
+            raise Closed("The candidate branch changed. Review the candidate again.")
     ledger = engine.store.token_budget
     if ledger is not None:
         ledger.check_run(state)
@@ -131,10 +147,21 @@ def revise_candidate(engine, name, binding, feedback):
     if not task.get("frozen_tests"):
         task["role_results"].pop("tester", None)
     task["memory"].pop("developer", None)
-    state.update(status="RUNNING", phase="developer")
+    task.pop("revision_hunks", None)
+    if restoring:
+        # The next tick performs the normal durable, path-checked commit. No
+        # model is needed. It still has to pass verification and fresh review.
+        task.update(proposal={"edits": edits, "restored": [h.scope() for h in selected]}, phase="apply_developer")
+    elif selected:
+        task["revision_hunks"] = [h.scope() for h in selected]
+    state.update(status="RUNNING", phase=task["phase"])
 
 
-def revise(root, feedback):
+def revise(root, feedback, ids=None):
+    return _request(root, feedback, ids, restoring=False)
+
+
+def _request(root, feedback, ids, *, restoring):
     """Preview without a lock, then authorize an exact repair, never a merge."""
     from .service import RunService
     from .terminal_review import _escape, _patch, _review, _snapshot
@@ -144,17 +171,25 @@ def revise(root, feedback):
     store, decision = _snapshot(service)
     if (decision["diagnostic"] or {}).get("code") in {"AUTHORITY_CHANGED", "RUNTIME_CHANGED"}:
         raise Closed("Use the original controller and authority. Check agentctl status.")
-    minimum = _require_revision(store.state, service.root)
-    binding = _binding(store.state, feedback)
+    minimum = _require_revision(store.state, service.root, restoring=restoring)
+    repo = GitRepository(service.root / "product.git", store.state["policy"]["base_branch"])
+    binding, selected, _ = _intent(store.state, repo, feedback, ids, restoring)
     _review(store, decision, full=False)
     _patch(service, decision, required=True, full=False)
     print("Owner correction |", _escape(feedback))
+    if selected:
+        print("Selected source changes | untrusted text with control characters escaped")
+        _display(selected, full=True)
     print("This uses one repair and clears merge approval. Frozen tests remain mandatory.")
-    print(f"Resume will share this feedback with the model. At least {minimum} calls will be needed.")
+    if restoring:
+        print("Resume --one will apply only these reversals, without a model call.")
+        print(f"Later testing and review will require at least {minimum} model calls.")
+    else:
+        print(f"Resume will share this feedback with the model. At least {minimum} calls will be needed.")
     if "tokens" in store.state["policy"]["limits"]:
         budget = service.usage()["token_budget"]
         print("Remaining tokens", budget["remaining"], "| no increase included")
-    name = "revise"
+    name = "restore" if restoring else "revise"
     if decision["pending_effect"]:
         name = "revise-effect"
         print("Abandon the displayed uncertain call. It may already have been charged.")
@@ -166,7 +201,8 @@ def revise(root, feedback):
     if answer.strip() != name:
         print("No action taken.")
         return 0
-    service.act(name, decision["decision_hash"], binding=binding, reason=feedback)
+    service.act(name, decision["decision_hash"], binding=binding, reason=feedback,
+                hunks=[h.id for h in selected])
     print("Correction recorded. No model call was made.")
-    print("Next: agentctl resume")
+    print("Next: agentctl resume --one" if restoring else "Next: agentctl resume")
     return 0

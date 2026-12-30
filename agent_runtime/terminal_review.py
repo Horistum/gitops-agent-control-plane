@@ -58,6 +58,11 @@ def _review(store, decision, *, full=True):
         for key in ("working_files", "critical_paths", "steps", "scenarios"):
             for entry in plan[key]:
                 print("  ", key, _text(entry))
+    planned = (state.get("task") or {}).get("edit_regions")
+    if planned:
+        print("Planned source regions at", sha(planned["head"]), "| first line,count")
+        for row in planned["spans"]:
+            print("  ", _escape(row["path"]), f'{row["start"] + 1},{row["end"] - row["start"]}')
     for row in decision["feedback"]:
         if row.get("phase") == "owner" and row.get("kind") == "revision":
             print("Requested correction for", _text(row["head"]), "|", _text(row["detail"]))
@@ -130,6 +135,16 @@ def show_diff(root: Path) -> int:
     store, decision = _snapshot(service)
     _review(store, decision)
     _patch(service, decision, required=False)
+    task = store.state.get("task")
+    from .project_context import is_project
+    if (task and is_project(store.state) and task.get("working_set")
+            and task["base"] != task["head"] and not task.get("merge_sha")):
+        from .git import GitRepository
+        from .project_restore import show_hunks
+        try:
+            show_hunks(GitRepository(service.root / "product.git", store.state["policy"]["base_branch"]), task)
+        except Closed as exc:
+            print("Hunk selection unavailable.", _text(exc))
     return 0
 
 

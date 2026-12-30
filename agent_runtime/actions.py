@@ -111,8 +111,10 @@ def retire_attempt(engine):
     state.pop("owner_intent")
 
 
-def action(root, name, binding=None, *, decision_hash=None, reason=""):
+def action(root, name, binding=None, *, decision_hash=None, reason="", hunks=()):
     root = root.resolve()
+    if hunks and name not in {"revise", "revise-effect", "restore"}:
+        raise Closed("Hunk selection only applies to candidate corrections.")
     with locked(root):
         # Pause is a stop-only owner action. Do not instantiate a controller
         # whose changed executable identity prevents reaching the upgrade gate.
@@ -154,11 +156,11 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             task["work_approval" if work else "approval"] = binding
             task["phase"] = task["resume_phase"]
             state["status"] = "RUNNING"
-        elif name in {"revise", "revise-effect"}:
+        elif name in {"revise", "revise-effect", "restore"}:
             if decision_hash is None:
                 raise Closed("Request changes against the exact displayed decision.")
             from .project_revision import revise_candidate
-            revise_candidate(engine, name, binding, reason)
+            revise_candidate(engine, name, binding, reason, hunks)
         elif name == "retry":
             raise Closed("This hold is not retryable: generic retry is retired. Use an offered bound reverify or explicit technical continue.")
         elif name == "reverify":
@@ -200,10 +202,11 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
         else:
             raise Closed("Unknown owner action")
         if name in {"approve", "approve-work", "reverify", "reconcile", "reconcile-effect", "retry-effect",
-                    "revise", "revise-effect"}:
+                    "revise", "revise-effect", "restore"}:
             state.pop("reason", None)
             state.pop("diagnostic", None)
         state.setdefault("human_actions", []).append({"action": name, "binding": binding,
+            **({"hunks": list(hunks)} if hunks else {}),
             "decision_hash": document["decision_hash"], "authority": "local-owner",
             "action_id": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(),
             "reason": reason, "before": {key: before[key] for key in ("status", "phase", "head")},

@@ -16,9 +16,17 @@ on PATH for the current shell.
 
 ```bash
 export PATH="$HOME/gitops-agent-control-plane/scripts:$PATH"
+hash -r
+command -v agentctl
 podman pull docker.io/library/python:3.12-slim
 codex login status
 ```
+
+Keep the controller version fixed until the run ends. In a shell with several
+checkouts, put the intended controller's `scripts` directory first on PATH
+and check the printed path. Some examples use a Bash variable named `ctl`
+to hold that absolute executable path. Invoking `"$ctl"` then starts the
+same program as that specific copy of `agentctl`.
 
 If you log in under a dedicated Codex home, set `CODEX_HOME` before checking
 login or pass `--codex-home` at initialization. The project saves the path.
@@ -65,7 +73,7 @@ and the token budget tests together.
 ```bash
 agentctl init --allow agent_runtime/project_status.py \
   --test-pattern 'test_usage_*.py' \
-  --test-pattern test_token_budget.py
+  --test-pattern test_token_budget.py --no-related-tests
 agentctl doctor
 ```
 
@@ -73,6 +81,16 @@ Use `--tests path` to change the discovery directory. Patterns match filenames
 case-sensitively. Quote wildcards to prevent shell expansion. Each pattern
 must match a tracked test module. The supplied patterns replace the default
 and run in a single discovery pass, so overlapping matches run once.
+
+New focused configurations also include related Python tests by default.
+The controller scans the exact base revision for conventional
+`test_<module>.py` files and direct absolute imports of writable modules.
+It lists additions before generation and freezes them for the run. Dynamic
+imports, subprocess callers and indirect dependencies can escape this check.
+Keep explicit patterns and use the complete suite in CI. The example opts
+out with `--no-related-tests` because other integration tests need Git in the
+image. Prefer a suitable test image when those checks matter. Existing settings
+retain their original selection until you explicitly configure them again.
 
 The runner also includes the exact new test file for the current run, even
 when its name falls outside the patterns. You can omit `--test-file`. To
@@ -96,6 +114,34 @@ records its baseline on the private revision for comparison. Supply
 Use `--one` to advance a single controller step. Each step makes at most one
 model request. Roles receive a bounded repository inventory or planned files
 and can request exact files, excerpts and searches.
+
+During `run` and `resume`, a terminal shows the current step and elapsed
+time on stderr after five seconds, then every fifteen seconds. Press Ctrl+C
+once to finish the current step, save its result and stop before the next
+step. Check `agentctl status` and use `agentctl resume` when ready. A second
+Ctrl+C forces an interruption and can leave an unknown provider outcome.
+There is no automatic retry. At confirmation prompts Ctrl+C cancels the prompt.
+
+### Planned edits
+
+The preview shows the active source edit mode. Direct Codex and command/v2
+project runs use `regions/v1`. The architect copies small, unique blocks
+of original lines from the observed revision. Each block contains at most
+40 lines. Insertions use a neighboring line. An empty anchor designates
+a new or empty file. Missing, ambiguous and overlapping anchors are refused.
+Test design and development start with nearby excerpts. More reads remain
+available within budget. The developer returns replacement text only for
+controller-issued IDs. The controller checks the revision, selected spans,
+original hashes and file permissions before committing. A single invalid ID
+rejects the entire change. Review the intended behavior even within a valid
+region. A syntactically valid replacement can still be wrong. The final
+edit budget still covers the reconstructed files, including unchanged bytes.
+An owner-selected scope follows the changed lines through subsequent repairs
+until another owner correction or a new attempt supersedes it.
+
+Legacy command/v1 adapters and the brokered worker keep their whole-file
+contract. Explicit `revise --hunk` boundaries also apply to their changes.
+The independent tester still writes only new test files.
 
 For a change across modules, describe what must still work. Each distinct
 `--keep` creates a separate compatibility criterion. For example, use the
@@ -121,6 +167,31 @@ agentctl diff
 ```
 
 ### Request a correction
+
+`agentctl diff` includes stable IDs for the current source changes.
+`agentctl restore` lists them without changing anything. Use the exact
+IDs from the current candidate. For example, to undo two unrelated changes,
+replace the sample IDs below, check the selected lines and type `restore`.
+
+```bash
+agentctl restore --hunk 0123456789abcdef --hunk fedcba9876543210
+agentctl resume --one
+agentctl diff
+agentctl resume --one
+agentctl status
+```
+
+Confirmation stages a deterministic reversal. The first step normally
+commits it in the private repository and the next checks the original tests.
+Neither requires a model. Check the reported phase before continuing.
+Restoration consumes one repair, invalidates the previous approval and
+preserves frozen independent tests. Further testing and review can incur
+charges. Stale IDs, pending operations, selecting all changes or attempting
+to edit a test are refused. No local branch is published by this command.
+
+For a correction that needs the developer, append `--hunk ID` to `revise`
+for each editable change. The new proposal must leave all other lines intact.
+Omitting the selection allows the developer to work within the existing plan.
 
 When status offers `revise`, give a specific correction inside the original
 goal and file permissions. For example, if the patch removes validation, use
@@ -355,6 +426,13 @@ the cost warning before confirming. Only an owner-cancelled candidate with
 matching retained refs and permitted paths can supply a draft to a new run.
 Repeat the preview and compare the candidate and draft fingerprints. Then
 replace `--dry-run` with `--review-code` and confirm `run` if desired.
+
+To leave unwanted changes out of a reused draft, first list their IDs
+with `agentctl restore` while the source run is active. Add one
+`--omit-hunk ID` per change to both the preview and the new run.
+The preview prints the filtered patch. Verify the source revision, retained
+edits and digest before sending it. This works across controller versions
+without rebinding or modifying the old run.
 
 The new run starts from the original base with a fresh budget. Only the
 developer receives the old production patch as an untrusted suggestion.

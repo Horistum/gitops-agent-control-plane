@@ -14,6 +14,7 @@ from .onboarding import _Checkout, _validate_scope, behavior_goal, local_policy
 from .paths import SEGMENTS, edit_scope, may_write
 from .planning import delivery_plan
 from .profiles import read_provider_profile
+from .project_regressions import related_tests
 from .recovery import TERMINAL
 from .store import Store, validate_authority
 from .verification import validate_selectors
@@ -61,6 +62,8 @@ def _settings(args, checkout, head):
     if bool(args.command) != bool(args.junit):
         raise Closed("Supply both --command and --junit, or omit both for Python unittest.")
     builtin = not args.command
+    if args.no_related_tests and not args.test_pattern:
+        raise Closed("--no-related-tests requires a focused --test-pattern selection.")
     if not builtin and not args.test_file:
         raise Closed("Supply --test-file for the independent test discovered by your command.")
     names = checkout.tree(head)
@@ -85,7 +88,8 @@ def _settings(args, checkout, head):
         policy["limits"]["tokens"] = {"total": args.tokens, "limits": {}, "overhead": 10000,
                                       "output_reserve": 2000}
     return {"schema": 1, "policy": policy, "unittest": args.tests if builtin else None,
-            "test_patterns": list(dict.fromkeys(args.test_pattern))}
+            "test_patterns": list(dict.fromkeys(args.test_pattern)),
+            "related_tests": bool(args.test_pattern and not args.no_related_tests)}
 
 
 def _local(policy, product):
@@ -110,6 +114,7 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
         raise Closed("--test-pattern requires built-in unittest discovery.")
     tree = checkout.tree(head)
     selected = set()
+    related = None
     goal = behavior_goal(objective, acceptance or objective, policy["risk_ceiling"], [])
     for number, requirement in enumerate(dict.fromkeys(keep), start=2):
         if not requirement.strip():
@@ -126,9 +131,12 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
         if patterns:
             selected = unittest_runner.selected_files(directory, patterns, tree)
-            # Freeze the exact exception for this run, without widening the
-            # owner's filters to previous or similarly named independent tests.
-            command = unittest_runner.command(directory, REPORT, patterns, independent=test)
+            # Preserve the exact selectors of projects initialized before this
+            # feature. The owner can reinitialize to opt into automatic additions.
+            if settings.get("related_tests"):
+                related = related_tests(checkout, tree, policy, directory, selected)
+                selected.update(related)
+            command = unittest_runner.command(directory, REPORT, patterns, independent=test, related=related or ())
             policy["execution"] = dict(policy["execution"], commands=[command])
         goal["items"][0]["description"] += (
             f"\nIndependent tests use Python unittest discovery under {directory}. "
@@ -136,6 +144,7 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
             "with the actual class and method names. Each subTest shares its method identity.")
     plan = delivery_plan(policy, goal)
     plan["test_patterns"] = patterns
+    plan["related_tests"] = related
     tokens = policy["limits"].get("tokens")
     if tokens and tokens["total"] <= tokens["overhead"] + tokens["output_reserve"]:
         raise Closed("Token budget cannot admit even one call with the configured overhead and output reserve.")

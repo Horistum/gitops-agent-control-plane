@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -56,7 +57,10 @@ def check_project_commands(root, product, image):
     """Exercise the everyday CLI using real snapshots and a test-only protocol peer."""
     from test_project_cli import prepare_focused_suite, profile
     profile_path = root / "project-profile.json"
-    profile_path.write_text(json.dumps(profile(product, image)))
+    configuration = profile(product, image)
+    peer = [*configuration["reasoning"]["argv"], "--v2"]
+    configuration["reasoning"].update(protocol=2, model="offline-regions", argv=peer, check_argv=peer)
+    profile_path.write_text(json.dumps(configuration))
     env = dict(os.environ, XDG_STATE_HOME=str(root / "state-home"))
 
     def invoke(*args, answer="", expected=0):
@@ -86,7 +90,10 @@ def check_project_commands(root, product, image):
     if "return 2" not in diff or "new behavior 1 | preserved behavior 1" not in diff:
         raise SystemExit("Missing candidate diff or independent behavior checks")
     reviewed = json.loads(invoke("status", "--json"))
-    invoke("revise", "Recheck the value change and keep the interface.", answer="revise\n")
+    hunks = re.findall(r"^([0-9a-f]{16}) app\.py base 2,1 candidate 2,1$", diff, re.MULTILINE)
+    if len(hunks) != 1:
+        raise SystemExit("Expected one selectable return-line change")
+    invoke("revise", "Recheck the value change and keep the interface.", "--hunk", hunks[0], answer="revise\n")
     invoke("resume", expected=2)
     revised = json.loads(invoke("status", "--json"))
     if revised["status"] != "NEEDS_DECISION" or revised["head"] == reviewed["head"]:
@@ -104,7 +111,11 @@ def check_project_commands(root, product, image):
             or original != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=product)):
         raise SystemExit("Verified branch export changed the checkout or lost the result")
-    print("Verified project CLI, focused unittest, regression binding, budget increase, revision, "
+    if subprocess.check_output(["git", "show", "review/result:app.py"], cwd=product) != (
+            b"def value():\n    return 2  # Rechecked after feedback\n"):
+        raise SystemExit("Unexpected source after planned region and selected-hunk revision")
+    print("Verified project CLI, regions/v1 over command/v2, focused unittest, regression binding, "
+          "budget increase, selected-hunk revision, "
           "fresh approval, history and local export.")
 
 

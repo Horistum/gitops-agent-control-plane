@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,39 @@ def prepare_focused_suite(product):
     return ["--test-pattern", "test_base.py", "--test-pattern", "test_usage_*.py", "--min-tests", "2"]
 
 
+class ProjectRoutingTests(unittest.TestCase):
+    """CLI contracts that also run in a minimal image without Git or a provider."""
+
+    def test_diff_receives_only_the_selected_run(self):
+        root = Path("state")
+        key = "a" * 32
+        with patch.object(Project, "root", return_value=root) as resolve, \
+                patch("agent_runtime.project_cli.show_diff", autospec=True, return_value=0) as diff:
+            self.assertEqual(main(["diff", "--run-id", key]), 0)
+        resolve.assert_called_once_with(key)
+        diff.assert_called_once_with(root)
+
+    def test_json_limits_are_namespaced_and_requested_explicitly(self):
+        state = {"policy": {"reasoning": {"kind": "codex", "codex_home": "/outside-product"}}}
+        observation = {"status": "available", "windows": []}
+        status = {"status": "RUNNING"}
+        with patch.object(Project, "root", return_value=Path("state")), \
+                patch("agent_runtime.project_cli.Store") as store, \
+                patch("agent_runtime.project_cli.validate_authority"), \
+                patch("agent_runtime.project_cli.read_limits", return_value=observation) as limits, \
+                patch.object(RunService, "status", side_effect=status.copy):
+            store.return_value.state = state
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["status", "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), status)
+            limits.assert_not_called()
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(main(["status", "--json", "--limits"]), 0)
+            self.assertEqual(json.loads(out.getvalue()), dict(status, codex_limits=observation))
+            limits.assert_called_once_with(state["policy"]["reasoning"])
+
+
+@unittest.skipUnless(shutil.which("git"), "Git-backed workflow tests require git in the test image")
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="owner space ")

@@ -12,8 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_runtime.codex_limits import read_limits
-from agent_runtime.contracts import ROLE_SCHEMAS
-from agent_runtime.io import Unavailable, isolated_environment, run
+from agent_runtime.contracts import ROLE_SCHEMAS, SCOPED_SCHEMAS
+from agent_runtime.io import Unavailable, canonical, isolated_environment, run
 from agent_runtime.reasoning import Reasoning
 from agent_worker.capabilities import inspect_cli
 
@@ -22,21 +22,46 @@ SCHEMAS = {
     "0.153.4": "2af3f81b7de53f1b1bc7ce6e7349288b200ecf6f6c59405d632cf6ca1d5be1d0",
     "0.180.0": "774e9f02543e5a153e5d31843476cd290151e089d35e7568ad2669913696637d",
 }
-PROPOSAL = {"verdict": "ready", "summary": "Local response", "risk": "low", "edits": [],
-            "requested_files": [], "requested_searches": [], "requested_facts": [], "findings": [],
-            "acceptance_evidence": []}
+READY = {"verdict": "ready", "summary": "Local response", "risk": "low",
+         "requested_files": [], "requested_searches": [], "requested_facts": [], "findings": [],
+         "acceptance_evidence": []}
+LEGACY = {"phase": "developer", "goal": "local-test-input"}
+REGION = {"id": "0123456789abcdef", "path": "app.py", "content": "value = 1\n",
+          "first_line": 1, "line_count": 1, "new_file": False, "whole_file": False}
+# Exercise both contracts through the actual CLI. The final request must fail
+# once, without a retry or the provider's raw error entering the diagnosis.
+CASES = (
+    (LEGACY, ROLE_SCHEMAS["developer"], {**READY, "edits": []}),
+    ({"phase": "architect", "goal": "local-test-input", "retrieval": {"edit_protocol": "regions/v1"},
+      "sources": {"app.py": {"content": REGION["content"] + "print(value)\n"}}},
+     SCOPED_SCHEMAS["architect"],
+     {**READY, "working_set": ["app.py"], "steps": ["Change the value."],
+      "anchors": [{"path": "app.py", "original": REGION["content"]}]}),
+    ({"phase": "developer", "goal": "local-test-input",
+      "retrieval": {"edit_protocol": "regions/v1", "editable_regions": [REGION]}},
+     SCOPED_SCHEMAS["developer"],
+     {**READY, "replacements": [{"id": REGION["id"], "content": "value = 2\n", "delete_file": False}]}),
+    (LEGACY, ROLE_SCHEMAS["developer"], None),
+)
 
 
 class ResponsesFixture(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if (self.path != "/v1/responses" or "Authorization" in self.headers
-                or body["text"]["format"]["schema"] != ROLE_SCHEMAS["developer"]
-                or "local-test-input" not in json.dumps(body["input"])):
+        index = self.server.requests
+        self.server.requests += 1
+        if index >= len(CASES):
             self.send_error(400)
             return
-        self.server.requests += 1
-        if self.server.requests > 1:
+        payload, schema, proposal = CASES[index]
+        prompt = [part.get("text", "") for item in body["input"] if item.get("role") == "user"
+                  for part in item.get("content", [])]
+        if (self.path != "/v1/responses" or "Authorization" in self.headers
+                or body["text"]["format"]["schema"] != schema
+                or not any(canonical(payload).decode() in text for text in prompt)):
+            self.send_error(400)
+            return
+        if proposal is None:
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
@@ -48,7 +73,7 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         usage = {"input_tokens": 13, "input_tokens_details": {"cached_tokens": 3},
                  "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 18}
         message = {"type": "message", "id": "msg-test", "role": "assistant",
-                   "content": [{"type": "output_text", "text": json.dumps(PROPOSAL)}]}
+                   "content": [{"type": "output_text", "text": json.dumps(proposal)}]}
         for event in ({"type": "response.created", "response": {"id": "resp-test"}},
                       {"type": "response.output_item.done", "item": message},
                       {"type": "response.completed", "response": {"id": "resp-test", "usage": usage}}):
@@ -69,15 +94,15 @@ def check_exec(adapter, server):
         args[-1:-1] = [part for setting in settings for part in ("-c", setting)]
         return run(args, **kwargs)
 
-    payload = {"phase": "developer", "goal": "local-test-input"}
     with patch("agent_runtime.reasoning.run", local_run):
-        value = adapter.execute(payload)
-        if (value.get("result") != PROPOSAL
-                or value.get("usage") != {"input_tokens": 13, "output_tokens": 5, "cached_input_tokens": 3}
-                or value["provider"]["codex_usage_details"]["reasoning_output_tokens"] != 2):
-            raise SystemExit("Structured turn or token accounting mismatch")
+        for payload, _, proposal in CASES[:-1]:
+            value = adapter.execute(payload)
+            if (value.get("result") != proposal
+                    or value.get("usage") != {"input_tokens": 13, "output_tokens": 5, "cached_input_tokens": 3}
+                    or value["provider"]["codex_usage_details"]["reasoning_output_tokens"] != 2):
+                raise SystemExit(f"Structured {payload['phase']} turn or token accounting mismatch")
         try:
-            adapter.execute(payload)
+            adapter.execute(CASES[-1][0])
         except Unavailable as exc:
             expected = {"category": "RATE_LIMIT", "http_status": 429, "limit_kind": "unspecified"}
             if (any(exc.details.get(k) != v for k, v in expected.items())
@@ -85,8 +110,8 @@ def check_exec(adapter, server):
                 raise SystemExit("Unexpected diagnosis of HTTP 429")
         else:
             raise SystemExit("HTTP 429 did not stop the model call")
-    if server.requests != 2:
-        raise SystemExit("Expected exactly two local requests with no retries")
+    if server.requests != len(CASES):
+        raise SystemExit(f"Expected exactly {len(CASES)} local requests with no retries")
 
 
 def main():
@@ -112,7 +137,8 @@ def main():
                 server.shutdown()
                 worker.join()
         print(f"Codex {version} passed. App-server schema, permissions, login required, "
-              "loopback structured exec, usage and HTTP 429. No hosted model or account used.")
+              "loopback legacy and scoped architect/developer exec, usage and HTTP 429. "
+              "No hosted model or account used.")
 
 
 if __name__ == "__main__":

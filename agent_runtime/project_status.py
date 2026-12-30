@@ -90,12 +90,13 @@ def _next(state, decision, actions, root):
     if state["paused"] and "continue" in enabled:
         return "agentctl retry (confirm continue to unpause)"
     revision = 'agentctl revise "correction"' if can_revise(state, root) else None
+    restore = "agentctl restore" if can_revise(state, root, restoring=True) else None
     if decision["approvable"]:
         alternate = "cancel" if decision["approval_purpose"] == "work-plan" else "reject"
-        options = ["agentctl diff", "agentctl approve", revision, "agentctl " + alternate]
+        options = ["agentctl diff", "agentctl approve", restore, revision, "agentctl " + alternate]
         return "  |  ".join(filter(None, options))
     if state["status"] in {"RUNNING", "WAITING_EXTERNAL"} and not state["paused"]:
-        options = ["agentctl resume", revision, "agentctl cancel" if "cancel" in enabled else None]
+        options = ["agentctl resume", restore, revision, "agentctl cancel" if "cancel" in enabled else None]
         return "  |  ".join(filter(None, options))
     commands = []
     if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
@@ -104,6 +105,8 @@ def _next(state, decision, actions, root):
         commands.append("agentctl retry")
     elif any(a["id"] == "retry-effect" and "cooldown" in a["condition"] for a in actions):
         commands.append("agentctl retry --wait (explicit consent, possible additional charge)")
+    if restore:
+        commands.append(restore)
     if revision:
         commands.append(revision)
     if "replan" in enabled and code != "TOKEN_BUDGET_EXHAUSTED":

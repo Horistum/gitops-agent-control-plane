@@ -30,8 +30,8 @@ def project_seeds(policy, task, phase, previous, retained):
     """Use literal owner choices first. Never expand a broad write grant into a source dump."""
     maximum = policy["limits"]["context_bytes"]
     if phase == "developer":
-        # Every invocation is stateless and edits replace complete files. Keep
-        # originals after an extra lookup, below the explicit request in priority.
+        # Legacy adapters need originals after a lookup. The scoped protocol
+        # substitutes nearby excerpts before resolving this list.
         return task.get("working_set", []), maximum
     if (previous or task.get("context") or task.get("requested_files")
             or phase not in {"architect", "test_design", "chief_plan"}):
@@ -86,8 +86,14 @@ def downstream_roles(state, phase):
 
 def reserve_tokens(ledger, state, phase):
     """Admission floor only. Future sources, responses, escalation and repairs can cost more."""
-    return sum(ledger.estimate(provider_request({"phase": role, "goal": state["goal"]}))
-               for role in downstream_roles(state, phase))
+    from .project_edits import scoped_provider
+    scoped = is_project(state) and scoped_provider(state["policy"])
+    def request(role):
+        payload = {"phase": role, "goal": state["goal"]}
+        if scoped and role in {"architect", "developer"}:
+            payload["retrieval"] = {"edit_protocol": "regions/v1"}
+        return provider_request(payload)
+    return sum(ledger.estimate(request(role)) for role in downstream_roles(state, phase))
 
 
 def protect_delivery(engine, payload):
