@@ -7,6 +7,8 @@ import shutil
 import tempfile
 from control_plane_core.schema import SchemaValidationError, validate_instance
 from .contracts import PROVIDER_RESPONSE_SCHEMA, normalize_role_output, response_schema
+# Session adapters register temporary roles through this public registry.
+from .contracts import ROLE_SCHEMAS as ROLE_SCHEMAS
 from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
