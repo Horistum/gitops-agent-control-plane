@@ -40,6 +40,14 @@ The shorter [greeting tour](docs/media/agentctl-tour.gif) runs with
 `./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep the
 reference fixture results in `.demo/runs/`.
 
+### Measure investigation and delivery costs
+
+Run `python3 scripts/codex-live-v8.py self-test` from a committed Linux checkout
+to exercise the [V8 workflow](docs/EXPERIMENT-V8.md) without a provider.
+The live comparison requires a specific local V5 merge. Other projects can
+use [indexed context and token limits](docs/OPERATIONS.md#optional-token-limits)
+independently.
+
 ### Preview a real policy offline
 
 ```bash

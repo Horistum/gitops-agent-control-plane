@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from control_plane_core.schema import SchemaValidationError, validate_instance
 from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output
+from .cooldown import codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
 from .usage import codex_usage, validate_usage
@@ -66,9 +67,17 @@ ROLE_INSTRUCTIONS = {
 }
 
 
+def provider_request(payload):
+    """The actual role envelope, shared by token admission and execution."""
+    phase = payload["phase"]
+    return {"instructions": SHARED_INSTRUCTIONS + "\n" + ROLE_INSTRUCTIONS[phase],
+            "input": payload, "output_schema": ROLE_SCHEMAS[phase]}
+
+
 class Reasoning:
     def __init__(self, configuration, *, credentials=None):
         self.config = configuration
+        self.cooldown = None
         self.credentials = credentials or CredentialResolver()
         self._prepared_environment = None
         self.worker = None
@@ -95,6 +104,8 @@ class Reasoning:
     def prepare(self):
         """Local/broker preparation only; no model dispatch or persisted secrets."""
         self._prepared_environment = None
+        if self.cooldown is not None:
+            self.cooldown.check()
         if not shutil.which(self.config["argv"][0]):
             raise Unavailable("Reasoning executable is unavailable before dispatch", code="REASONING_EXECUTABLE_UNAVAILABLE",
                               details={"executable": self.config["argv"][0]})
@@ -178,8 +189,8 @@ class Reasoning:
 
     def _execute(self, payload):
         phase = payload["phase"]
-        schema = ROLE_SCHEMAS[phase]
-        instructions = SHARED_INSTRUCTIONS + "\n" + ROLE_INSTRUCTIONS[phase]
+        request = provider_request(payload)
+        schema = request["output_schema"]
         if self.config.get("worker") is not None:
             if self.worker is None:
                 raise Closed("Worker reasoning is not bound to a controller")
@@ -194,7 +205,6 @@ class Reasoning:
         with tempfile.TemporaryDirectory(prefix="agent-reasoning-") as directory:
             root = Path(directory)
             environment = isolated_environment(root)
-            request = {"instructions": instructions, "input": payload, "output_schema": schema}
             provider = {}
             if self.config["kind"] == "command":
                 environment.update(self._prepared_environment if self._prepared_environment is not None
@@ -233,7 +243,7 @@ class Reasoning:
                 result = run(argv + ["-"], cwd=root, env=environment, data=codex_request(request),
                              timeout=self.config["timeout"], check=False)
                 if result.returncode:
-                    raise command_failure(result, executable=self.config["argv"][0])
+                    raise self._codex_failure(result)
                 complete, usage = False, {}
                 for line in result.stdout.splitlines():
                     event = loads(line)
@@ -241,7 +251,7 @@ class Reasoning:
                     if kind in {"command_execution", "file_change", "mcp_tool_call", "web_search", "collab_tool_call"}:
                         raise Closed("Unexpected effect/tool in data-only Codex session")
                     if event.get("type") in {"error", "turn.failed"}:
-                        raise Unavailable("Codex turn did not succeed")
+                        raise self._codex_failure(result)
                     if event.get("type") == "turn.completed":
                         complete, usage = True, event.get("usage", {})
                 if not complete or not output_path.is_file():
@@ -259,4 +269,15 @@ class Reasoning:
         except SchemaValidationError as exc:
             return {"protocol_error": "Provider result violates the role contract",
                     "protocol_detail": safe_text(exc), "usage": usage, "provider": provider}
+        if self.cooldown is not None:
+            self.cooldown.success()
         return {"result": value, "usage": usage, "provider": provider}
+
+    def _codex_failure(self, result):
+        # Error events often carry the only useful hint. Neither raw stream
+        # belongs in durable diagnostics, even for an unknown failure.
+        hint = codex_failure(result.stdout, result.stderr)
+        delay = self.cooldown.failed(hint) if self.cooldown is not None else hint.get("retry_after", 0)
+        return Unavailable(f"Codex failed (exit {result.returncode}, {hint['category']})",
+                           code="PROVIDER_COMMAND_FAILED", retry_after=delay,
+                           details=dict(hint, exit_code=result.returncode))

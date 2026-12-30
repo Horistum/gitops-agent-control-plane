@@ -118,6 +118,47 @@ stays intact. GitHub publication and CI-specific criteria are unavailable in thi
 mode. Inspect/fetch the resulting commits from the run-owned repository. Local
 execution is not a sandbox for untrusted generated code.
 
+## Optional token limits
+
+Set the optional top-level policy property `"context_mode": "indexed"`
+to search literal content, paths and Python symbols on the selected Git
+revision. It reports bounded call and import hints and excerpts. Dynamic
+dispatch may not be visible. The runtime keeps required source files,
+explicit requests, summaries and hashes. Request an older optional file
+again to see its content. Without this setting the original search and
+context retention rules apply. This option is independent of token limits.
+
+For a new run, add a `tokens` object inside the policy's existing `limits`.
+This example sets a lifetime allowance of 320,000 input and output tokens
+combined, with separate allowances for the developer and tester.
+
+```json
+{
+  "total": 320000,
+  "limits": {"developer": 64000, "tester": 70000},
+  "overhead": 10000,
+  "output_reserve": 2000
+}
+```
+
+All four fields are required. Use integer counts. A zero allowance disables
+dispatch in that scope. Roles omitted from the inner `limits` share the total.
+The existing `model_calls` limit also applies.
+
+Before dispatch the controller reserves one token per three UTF-8 bytes of
+the serialized role request, rounded up, plus `overhead` and `output_reserve`.
+It increases the overhead estimate when observed input exceeds the estimate.
+This controls admission only. A response can exceed its reservation. An
+overrun stops further calls in the affected scope. Missing counters retain
+their estimates, explicit zero counts release them, and cached input is
+counted once. An uncertain dispatch stays charged even after an explicit retry.
+
+`agent-control usage --state RUN` includes `token_budget` for these runs.
+Check `charged`, `estimated_tokens`, `remaining`, `overrun` and `by_role`.
+The private `token-budget.json` is part of the backup and must accompany a
+restored run. Embeddings that start with `external_budget=True` supply their
+own shared ledger instead and must resume through the owning controller.
+
 ## Owner decisions and recovery
 
 | Status or action | Behavior |

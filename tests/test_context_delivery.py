@@ -43,6 +43,23 @@ class ContextDeliveryTests(unittest.TestCase):
         self.model = InProcessProvider(request)
         self.peer.remote_base.return_value = engine.repo.resolve("main")
 
+    def test_indexed_lookup_carries_symbols_without_duplicate_source(self):
+        self.policy["context_mode"] = "indexed"
+        engine = Controller.start(self.root / "indexed", self.policy, goal(), trusted_local=True)
+
+        def ask(payload, result, index):
+            if index == 1:
+                result.update(verdict="need_context", requested_searches=["value"], requested_files=["app.py"])
+        provider = InProcessProvider(ask)
+        engine.reasoning = provider
+        engine.tick()
+        engine.tick()
+        current = provider.calls[-1]
+        hit = current["task"]["search_results"]["value"]["matches"][0]
+        self.assertEqual(hit["symbol"], "value")
+        self.assertEqual(list(current["sources"]), ["app.py"])
+        self.assertIn("return 1", current["sources"]["app.py"]["content"])
+
     def test_partial_lookup_resumes_only_failed_read_after_restart(self):
         self.prepare("architect", ["pr:123", "pr:9"])
         self.peer.pull.side_effect = [{"number": 123}, Unavailable("limited", retry_after=90),

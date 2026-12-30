@@ -77,7 +77,12 @@ def resolve_context(engine, task, phase):
     # A transport failure leaves this cursor in the durable tick checkpoint.
     # An authorization failure is a real stop, never feedback for a paid retry.
     if "search_results" not in cursor:
-        cursor["search_results"] = engine.repo.search(task["head"], output["requested_searches"])
+        terms = output["requested_searches"]
+        if terms and engine.policy.get("context_mode") == "indexed":
+            from .source_index import SourceIndex
+            cursor["search_results"] = SourceIndex(engine.repo, task["head"]).search(terms)
+        else:
+            cursor["search_results"] = engine.repo.search(task["head"], terms)
     observations = cursor["facts"]
     for fact in output["requested_facts"]:
         if fact in observations:
@@ -89,7 +94,7 @@ def resolve_context(engine, task, phase):
         observations[fact].update(head=pull.get("head", {}).get("sha"), base=pull.get("base", {}).get("sha"),
                                   repository=engine.policy["publication"]["repository"])
     found = cursor["search_results"]
-    excerpts = [found[term]["matches"][0]["excerpt"] for term in output["requested_searches"] if found[term]["matches"]]
+    excerpts = [row["matches"][0]["excerpt"] for row in found.values() if row["matches"]]
     task.update(search_results=found, external_facts=observations,
                 requested_files=list(dict.fromkeys(output["requested_files"] + excerpts)))
     task.pop("context_retrieval")

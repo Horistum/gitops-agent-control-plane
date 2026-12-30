@@ -198,8 +198,9 @@ def record(root, state, **kwargs):
 
 def current_diagnostic(state):
     """Read-only observation, including drift before Controller can be built."""
-    from .store import runtime_fingerprint
-    if state.get("policy_hash") != fingerprint({"policy": state.get("policy"), "goal": state.get("goal")}):
+    from .store import authority_hash, runtime_fingerprint
+    if state.get("policy_hash") != authority_hash(state.get("policy"), state.get("goal"),
+                                                  state.get("external_budget", False)):
         exc = Closed("Saved authority snapshot changed", code="AUTHORITY_CHANGED")
     elif state.get("runtime_hash") != runtime_fingerprint():
         exc = Closed("Runtime changed; pause, then use the explicit quiescent upgrade command", code="RUNTIME_CHANGED",

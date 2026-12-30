@@ -17,7 +17,8 @@ from .git import GitRepository, RejectedEdit
 from .github import GitHub
 from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_json
 from .reasoning import Reasoning
-from .store import Store, runtime_fingerprint, validate_authority
+from .store import Store, authority_hash, runtime_fingerprint, validate_authority
+from .token_budget import TokenBudget
 from .diagnostics import record, safe_text
 from .verification import ObservationRejected, Verification
 
@@ -45,6 +46,8 @@ class Controller:
         if self.store.state["runtime_hash"] != runtime_fingerprint():
             raise Closed("Runtime changed; use the explicit quiescent upgrade command", code="RUNTIME_CHANGED",
                          details={"saved_runtime_hash": self.state["runtime_hash"], "current_runtime_hash": runtime_fingerprint()})
+        self.external_budget = self.state.get("external_budget", False)
+        self.store.token_budget = TokenBudget.for_run(self.root, self.state)
         self.repo = GitRepository(self.root / "product.git", self.policy["base_branch"])
         self.reasoning = reasoning or Reasoning(self.policy["reasoning"])
         self.verification = verification or Verification(self.policy["execution"])
@@ -55,9 +58,11 @@ class Controller:
             bind(self)
 
     @classmethod
-    def start(cls, root, policy, goal, *, trusted_local=False):
+    def start(cls, root, policy, goal, *, trusted_local=False, external_budget=False):
         root, product = Path(root).resolve(), Path(policy["product"]).resolve()
         validate_configuration(policy, goal)
+        if type(external_budget) is not bool or (external_budget and "tokens" in policy["limits"]):
+            raise Closed("Choose either an external token budget or limits.tokens")
         if root.is_relative_to(product) or product.is_relative_to(root):
             raise Closed("Run state and product checkout must be separate directories")
         if policy["execution"]["kind"] == "trusted-local" and not trusted_local:
@@ -70,13 +75,19 @@ class Controller:
             if policy["publication"]["kind"] == "github":
                 GitHub(policy["publication"], policy["base_branch"]).preflight()
             from .initialization import initialize
-            repo, run_id = initialize(root, policy, goal)
-            Store(root, {"schema": 1, "run_id": run_id, "policy": copy.deepcopy(policy),
-                "goal": copy.deepcopy(goal), "policy_hash": fingerprint({"policy": policy, "goal": goal}),
+            repo, run_id = initialize(root, policy, goal, external_budget=external_budget)
+            state = {"schema": 1, "run_id": run_id, "policy": copy.deepcopy(policy),
+                "goal": copy.deepcopy(goal), "policy_hash": authority_hash(policy, goal, external_budget),
                 "runtime_hash": runtime_fingerprint(), "status": "RUNNING", "phase": "reconcile",
                 "base": repo.resolve(policy["base_branch"]), "task": None, "discovery": None,
                 "completed": [], "criteria": {}, "cli_cases": {}, "history": [], "archive": [],
-                "attempts": {}, "model_calls": 0, "pending": None, "effect_epoch": 1, "paused": False}).save()
+                "attempts": {}, "model_calls": 0, "pending": None, "effect_epoch": 1, "paused": False}
+            if external_budget:
+                state["external_budget"] = True
+            # Publish the first state only after its ledger exists. A resumed
+            # run must never silently replenish a missing budget.
+            TokenBudget.for_run(root, state, create=True)
+            Store(root, state).save()
         return cls(root)
 
     @classmethod
@@ -85,7 +96,8 @@ class Controller:
         if not (root / "state.json").exists():
             intent = read_json(root / "initialization.json")
             return cls.start(root, intent["policy"], intent["goal"],
-                             trusted_local=intent["policy"]["execution"]["kind"] == "trusted-local")
+                             trusted_local=intent["policy"]["execution"]["kind"] == "trusted-local",
+                             external_budget=intent.get("external_budget", False))
         return cls(root)
 
     @property
@@ -185,9 +197,18 @@ class Controller:
             # replace seeds when the union is larger than the context window.
             retained = required + retained
             required = []
+        indexed = self.policy.get("context_mode") == "indexed"
+        if indexed and previous:
+            # The role checkpoint retains summaries and hashes. Reopen older
+            # optional sources only on demand. Required evidence is immutable.
+            retained = []
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
         sources = self.repo.context(task["head"], paths, limits["context_bytes"])
+        if indexed:
+            # Excerpts may still be useful when the whole file was omitted.
+            sources = {k: v for k, v in sources.items() if not v.get("excerpt")
+                       or "content" not in sources.get(k.rsplit("#L", 1)[0], {})}
         payload = {"phase": phase, "goal": self.goal, "task": role_view(task, phase),
                    "sources": sources, "omitted_paths": omitted, "memory": previous,
                    "retrieval": {"context_followups_remaining": rounds_left - 1,
@@ -292,13 +313,17 @@ class Controller:
         from .recovery import technical_failure, technical_status
         with locked(self.root):
             self.store.state = Store(self.root).state
-            if (self.state["policy_hash"] != fingerprint({"policy": self.policy, "goal": self.goal})
-                    or self.state["policy_hash"] != fingerprint({"policy": self.state["policy"], "goal": self.state["goal"]})):
+            if (self.state.get("external_budget", False) is not self.external_budget
+                    or self.state["policy_hash"] != authority_hash(self.policy, self.goal, self.external_budget)
+                    or self.state["policy_hash"] != authority_hash(self.state["policy"], self.state["goal"], self.external_budget)):
                 raise Closed("Authority changed during this run", code="AUTHORITY_CHANGED")
             if self.state["runtime_hash"] != runtime_fingerprint():
                 raise Closed("Runtime changed during this run", code="RUNTIME_CHANGED")
             if self.state["paused"] or (not self.state.get("owner_intent") and self.state["status"] in {"COMPLETED", "CANCELLED", "NEEDS_DECISION", "FAILED", "BLOCKED_POLICY"}):
                 return self.summary()
+            self.store.require_token_budget()
+            if "tokens" in self.policy["limits"]:
+                self.store.token_budget.check_run(self.state)
             recovery = technical_status(self.state, int(self.clock()))
             if recovery["action"] in {"wait", "exhausted"}:
                 return self.summary()

@@ -97,6 +97,15 @@ POLICY_SCHEMA = obj({
 })
 POLICY_SCHEMA["properties"]["adaptive_agent_graph"] = {"type": "boolean"}
 POLICY_SCHEMA["properties"]["path_syntax"] = enum(LEGACY, SEGMENTS)
+TOKEN_SCHEMA = obj({
+    "total": integer(0, 10**12),
+    "limits": {"type": "object", "properties": {role: integer(0, 10**12) for role in ROLE_SCHEMAS},
+               "additionalProperties": False},
+    "overhead": integer(0, 10**12),
+    "output_reserve": integer(1, 10**12),
+})
+POLICY_SCHEMA["properties"]["limits"]["properties"]["tokens"] = TOKEN_SCHEMA
+POLICY_SCHEMA["properties"]["context_mode"] = enum("indexed")
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
     "reference": text(1000, 1), "timeout": integer(1, 60)},
@@ -126,6 +135,13 @@ GOAL_SCHEMA = obj({"schema": {"type": "integer", "const": 1}, "id": text(128, 1)
 def validate_configuration(policy, goal):
     validate_instance(policy, POLICY_SCHEMA)
     validate_instance(goal, GOAL_SCHEMA)
+    if "tokens" in policy["limits"]:
+        # JSON Schema also admits integral floats. Durable ledger counters
+        # require the same exact integer representation as provider usage.
+        tokens = policy["limits"]["tokens"]
+        counts = (tokens["total"], tokens["overhead"], tokens["output_reserve"], *tokens["limits"].values())
+        if any(type(n) is not int for n in counts):
+            raise Closed("Token limits must use integer counters")
     validate_patterns(policy)
     from .credentials import validate_provider_credentials, validate_reference
     validate_provider_credentials(policy["reasoning"])

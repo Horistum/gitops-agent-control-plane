@@ -9,11 +9,21 @@ from zipfile import ZipFile, ZIP_STORED
 
 from .io import Closed, canonical, digest, loads, locked
 from .store import Store
+from .token_budget import TOKEN_FILE, TokenBudget
 from .usage import usage_report
 
 MAX_BYTES = 4_000_000_000
 MAX_MANIFEST_BYTES = 8_000_000
 ROOTS = {"state.json", "archive", "receipts", "product.git", "initialization.json", "initialization-ready.json"}
+
+
+def _validated_roots(store):
+    usage_report(store)
+    budget = TokenBudget.for_run(store.root, store.state)
+    if budget is None:
+        return ROOTS
+    budget.check_run(store.state)
+    return ROOTS | {TOKEN_FILE}
 
 
 def backup(root, output):
@@ -24,8 +34,8 @@ def backup(root, output):
         store = Store(root)
         if not store.state["paused"] or store.state.get("pending") or store.state.get("owner_intent"):
             raise Closed("Backup requires a paused run without pending effects or owner intent")
-        usage_report(store)
-        files = [p for p in root.rglob("*") if p.relative_to(root).parts[0] in ROOTS]
+        roots = _validated_roots(store)
+        files = [p for p in root.rglob("*") if p.relative_to(root).parts[0] in roots]
         if any(p.is_symlink() or not (p.is_dir() or stat.S_ISREG(p.lstat().st_mode)) for p in files):
             raise Closed("Backup refuses symlinks and special files")
         files = sorted(p for p in files if p.is_file())
@@ -77,7 +87,7 @@ def restore(archive_path, root):
             for name, expected in manifest["files"].items():
                 path = PurePosixPath(name)
                 if (path.is_absolute() or path.as_posix() != name or ".." in path.parts or not path.parts
-                        or path.parts[0] not in ROOTS or "\\" in name or "\0" in name):
+                        or (path.parts[0] not in ROOTS and name != TOKEN_FILE) or "\\" in name or "\0" in name):
                     raise Closed("Unsafe backup path")
                 target = stage / name; target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 hasher = hashlib.sha256(); size = 0
@@ -92,7 +102,8 @@ def restore(archive_path, root):
         if (store.state["run_id"] != manifest["run_id"] or not store.state["paused"]
                 or store.state.get("pending") or store.state.get("owner_intent")):
             raise Closed("Backup is not a quiescent paused run")
-        usage_report(store)
+        if TOKEN_FILE not in _validated_roots(store) and (stage / TOKEN_FILE).exists():
+            raise Closed("Backup contains an unexpected token budget")
         from .git import GitRepository
         for name in ("refs/heads", "refs/tags", "objects/info", "objects/pack"):
             (stage / "product.git" / name).mkdir(parents=True, exist_ok=True, mode=0o700)

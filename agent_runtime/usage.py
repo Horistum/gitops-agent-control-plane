@@ -88,6 +88,11 @@ def usage_report(store):
     reserved = state["model_calls"]
     if len(calls) + len(uncertain) + len(unstarted) != reserved:
         raise Closed("Model reservations and durable receipt/intent accounting differ")
+    extra = {}
+    if "tokens" in state.get("policy", {}).get("limits", {}):
+        from .token_budget import TokenBudget
+        ledger = TokenBudget.for_run(store.root, state)
+        extra["token_budget"] = ledger.observed(state, calls, uncertain)
     return {"schema": 1, "run_id": state["run_id"], "revision": state.get("revision", 0), "reserved_calls": reserved,
         "completed_items": len(state.get("completed", [])),
         "owner_actions": dict(Counter(entry["action"] for entry in state.get("human_actions", []))),
@@ -100,4 +105,4 @@ def usage_report(store):
         "reported_tokens": totals, "token_observations": observations,
         "calls_without_usage": sum(not row["usage"] for row in calls),
         "provider_reported": True, "billing_ready": False,
-        "calls": calls, "uncertain_calls": uncertain}
+        "calls": calls, "uncertain_calls": uncertain, **extra}

@@ -113,6 +113,89 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 2000000
+        },
+        "tokens": {
+          "type": "object",
+          "properties": {
+            "total": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000000
+            },
+            "limits": {
+              "type": "object",
+              "properties": {
+                "discovery": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "architect": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "test_design": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "developer": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "tester": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "chief_plan": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "reviewer": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "challenge_review": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "architect_accept": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                },
+                "chief_accept": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 1000000000000
+                }
+              },
+              "additionalProperties": false
+            },
+            "overhead": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1000000000000
+            },
+            "output_reserve": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000000
+            }
+          },
+          "required": [
+            "total",
+            "limits",
+            "overhead",
+            "output_reserve"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -511,6 +594,12 @@
       "enum": [
         "legacy-v1",
         "segments-v2"
+      ]
+    },
+    "context_mode": {
+      "type": "string",
+      "enum": [
+        "indexed"
       ]
     }
   },

@@ -32,7 +32,7 @@ PILOT_DATA = {"agent_pilot/goal.json", "agent_pilot/proposals.json",
               "agent_pilot/product/deploy/default.json", "agent_pilot/product/deploy/preview.json",
               "agent_pilot/product/deploy/production.json"}
 PORTABLE_LOCK = "CONTROL-CORE.lock.json"
-SOURCE_DIRS = PACKAGES + ("docs", "config", "schemas", "examples", "scripts", "tests", ".github", "validation")
+SOURCE_DIRS = PACKAGES + ("experiments", "docs", "config", "schemas", "examples", "scripts", "tests", ".github", "validation")
 LEGAL_FILES = ("LICENSE", "NOTICE", "TRADEMARKS.md")
 IGNORED_DIRS = {".git", ".demo", ".state", ".runtime", ".publication", ".audit", ".venv", "__pycache__", "build", "dist"}
 MAX_BYTES = 50_000_000

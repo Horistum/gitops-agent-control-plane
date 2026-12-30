@@ -5,6 +5,7 @@ include CONTROL-CORE.lock.json PORTABLE-ORIGINS.json
 recursive-include control_plane_core *.py *.md *.json
 recursive-include agent_worker *.py *.md *.json
 recursive-include agent_runtime *.py
+recursive-include experiments *.py
 recursive-include reference_runtime *.py
 recursive-include docs *.md
 include docs/media/agentctl-tour.gif docs/media/scale-to-zero.gif docs/media/social-preview.png
