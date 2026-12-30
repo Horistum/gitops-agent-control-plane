@@ -122,7 +122,9 @@ def explain_text(value):
               + " | ID " + _text(row.get("id")) for row in value["diagnostics"]["events"]]
     lines += ["", table([("Reserved calls", value["usage"]["reserved_calls"]),
                          ("Recorded calls", value["usage"]["recorded_calls"]),
-                         ("Unknown outcomes", value["usage"]["unknown_outcomes"])])]
+                         ("Unknown outcomes", value["usage"]["unknown_outcomes"]),
+                         ("Not dispatched", value["usage"].get("not_dispatched")),
+                         ("Calls without usage", value["usage"].get("calls_without_usage"))])]
     for warning in value["warnings"]:
         lines.append("Observation unavailable: " + warning)
     lines += ["", value["observation_note"]]

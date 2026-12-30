@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from control_plane_core.schema import SchemaValidationError, validate_instance
 from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output
-from .cooldown import codex_failure
+from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
 from .usage import codex_usage, validate_usage
@@ -86,6 +86,8 @@ class Reasoning:
         if self.config.get("worker") is not None:
             from .worker import ReferenceWorker
             self.worker = ReferenceWorker(self, engine)
+        elif self.config["kind"] == "codex" and not engine.external_budget:
+            self.cooldown = Cooldown(engine.root / COOLDOWN_FILE, clock=lambda: engine.clock())
 
     def recover_completed(self, payload):
         if self.worker is None:
@@ -278,6 +280,8 @@ class Reasoning:
         # belongs in durable diagnostics, even for an unknown failure.
         hint = codex_failure(result.stdout, result.stderr)
         delay = self.cooldown.failed(hint) if self.cooldown is not None else hint.get("retry_after", 0)
+        if self.cooldown is not None and delay:
+            hint.update(self.cooldown.active() or {})
         return Unavailable(f"Codex failed (exit {result.returncode}, {hint['category']})",
                            code="PROVIDER_COMMAND_FAILED", retry_after=delay,
                            details=dict(hint, exit_code=result.returncode))

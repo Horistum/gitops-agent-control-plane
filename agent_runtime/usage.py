@@ -56,6 +56,11 @@ def usage_report(store):
         path = store.root / "receipts" / (identity + ".json")
         receipt = store.read_receipt(path.stem)
         request = receipt["request"]
+        if identity in state.get("receipts", {}):
+            consumed = state["receipts"][identity]
+            if (not isinstance(consumed, dict) or consumed.get("kind") != request.get("kind")
+                    or consumed.get("output_hash") != receipt["output_hash"]):
+                raise Closed("Consumed receipt differs from the recorded state")
         if request.get("kind") != "model":
             continue
         result = receipt["output"]

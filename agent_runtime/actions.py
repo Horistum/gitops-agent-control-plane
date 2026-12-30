@@ -11,7 +11,40 @@ from .discovery import remember_discovery
 from .io import Closed, locked
 from .store import Store, runtime_fingerprint, validate_authority
 from .observations import status_document
-from .recovery import TERMINAL, require_model_budget, require_replan, reset_technical_recovery
+from .recovery import (TERMINAL, can_cancel_pending_model, pending_model_frame, require_model_budget,
+                       require_replan, reset_technical_recovery)
+
+
+def _abandon_model(engine, binding, *, retry):
+    """Keep unknown calls charged. An exact durable result always wins over abandonment."""
+    state = engine.state
+    pending = state.get("pending")
+    if (not pending or pending["kind"] != "model" or pending["id"] != binding
+            or (retry and pending.get("dispatch_state") == "not_started")):
+        raise Closed("Only an explicitly named indeterminate model call may be retired")
+    holder, restored = pending_model_frame(state, binding)
+    ledger = engine.store.token_budget
+    if "tokens" in engine.policy["limits"]:
+        ledger.check_run(state)
+    path = engine.root / "receipts" / (binding + ".json")
+    if not path.exists():
+        engine.store.recover_model_receipt(binding, getattr(engine.reasoning, "recover_completed", None))
+    if path.exists() or path.is_symlink():
+        raise Closed("A recorded model result must be reconciled, not repeated or abandoned")
+    if retry:
+        require_model_budget(state)
+        cooldown = getattr(engine.reasoning, "cooldown", None)
+        if cooldown is not None:
+            cooldown.check()
+        holder.clear()
+        holder.update(restored)
+        state["effect_epoch"] += 1
+        state["status"] = "RUNNING"
+    elif pending["dispatch_state"] == "not_started" and ledger is not None and ledger.pending(binding):
+        # A crash can land after token reservation but before dispatch.
+        ledger.release(binding)
+    state.setdefault("abandoned_effects", []).append(pending)
+    state["pending"] = None
 
 
 def close_unmerged(engine):
@@ -136,23 +169,17 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
         elif name == "reconcile-effect":
             engine.reconcile_model(binding)
         elif name == "retry-effect":
-            pending = state.get("pending")
-            if (not pending or pending["kind"] != "model" or pending["id"] != binding
-                    or pending.get("dispatch_state") == "not_started"):
-                raise Closed("Only an explicitly named indeterminate model call may be retried")
-            engine.store.recover_model_receipt(binding, getattr(engine.reasoning, "recover_completed", None))
-            if (root / "receipts" / (binding + ".json")).exists():
-                raise Closed("A recorded model result must be reconciled, not repeated")
-            require_model_budget(state)
-            state.setdefault("abandoned_effects", []).append(pending)
-            state["pending"] = None
-            state["effect_epoch"] += 1
-            state["status"] = "RUNNING"
-            if task and task["phase"] == "await_human":
-                task["phase"] = task["resume_phase"]
+            _abandon_model(engine, binding, retry=True)
         elif name in {"replan", "cancel"}:
             if state.get("owner_intent") not in {None, name}:
                 raise Closed("Reconcile the existing owner intent first")
+            local_stop = name == "cancel" and can_cancel_pending_model(state)
+            if local_stop:
+                if decision_hash is None:
+                    raise Closed("Cancelling with a pending model call requires the exact decision hash")
+                if binding is None:
+                    binding = document["pending_effect"]
+                _abandon_model(engine, binding, retry=False)
             if state.get("pending") and not (state.get("owner_intent") == name
                     and state["pending"]["kind"] == "close-pr"):
                 raise Closed("Reconcile pending effects before retiring an attempt")
@@ -160,7 +187,10 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             if name == "replan" and not state.get("owner_intent"):
                 require_replan(state)
             state["owner_intent"] = name
-            engine.store.save()
+            # A local terminal stop has no external effect. Commit it with
+            # the abandoned reservation and owner record in a single save.
+            if not local_stop:
+                engine.store.save()
             retire_attempt(engine)
         else:
             raise Closed("Unknown owner action")

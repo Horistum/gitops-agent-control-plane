@@ -9,6 +9,7 @@ import time
 from .io import Closed, atomic_json, loads, read_json
 
 
+COOLDOWN_FILE = "codex-cooldown.json"
 _MAX_WAIT = 3600
 # Match error diagnostics only. A model can write arbitrary text in its reply.
 _SIGNALS = (
@@ -65,6 +66,10 @@ def codex_failure(stdout: bytes, stderr: bytes) -> dict:
     return {"category": category, **({"retry_after": delay} if delay else {})}
 
 
+class CooldownActive(Closed):
+    """Preparation can resume later. No provider request has been sent."""
+
+
 class Cooldown:
     """Use one private JSON file under the caller's run lock, across restarts.
 
@@ -89,13 +94,19 @@ class Cooldown:
             pass
         raise Closed("Invalid or unreadable Codex cooldown", code="CODEX_COOLDOWN_INVALID")
 
-    def check(self):
+    def active(self):
+        """Observe a timer without changing the saved deadline or dispatch state."""
         _, deadline = self._read()
         remaining = math.ceil(deadline - self.clock())
         if remaining > 0:
-            raise Closed(f"Codex rate limit cooldown active for {remaining} more seconds",
-                         code="CODEX_COOLDOWN", details={"category": "RATE_LIMIT",
-                         "retry_after": remaining, "retry_at": math.ceil(deadline)})
+            return {"category": "RATE_LIMIT", "retry_after": remaining, "retry_at": math.ceil(deadline)}
+        return None
+
+    def check(self):
+        timer = self.active()
+        if timer:
+            raise CooldownActive(f"Codex rate limit cooldown active for {timer['retry_after']} more seconds",
+                                 code="CODEX_COOLDOWN", details=timer)
 
     def failed(self, diagnostic: dict) -> int:
         """Extend a rate-limit hold and return seconds until the next eligible attempt."""

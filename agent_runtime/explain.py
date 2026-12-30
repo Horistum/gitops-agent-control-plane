@@ -11,6 +11,7 @@ import shlex
 
 from control_plane_core import CoreError, fingerprint, graph_level, upgrade_boundary
 from .decisions import decision_document
+from .cooldown import COOLDOWN_FILE, Cooldown
 from .diagnostics import recent_events, recovery_steps, safe_text
 from .io import Closed
 from .observations import attempt_history, status_document
@@ -150,6 +151,12 @@ def action_guidance(store, decision):
                     condition = "A receipt is present; reconcile it instead of repeating the call."
                 elif not enabled:
                     condition = "No model-call budget remains. Retrying cannot reset it."
+                elif state["policy"]["reasoning"]["kind"] == "codex" and not state.get("external_budget"):
+                    try:
+                        Cooldown(root / COOLDOWN_FILE).check()
+                    except Closed as exc:
+                        enabled = False
+                        condition = str(exc) + ". A replacement may incur a second charge."
         elif name in {"approve", "approve-work"}:
             args = ["--binding", decision["binding"], "--decision-hash", decision["decision_hash"]]
             condition = ("Review the plan, test scenarios and working files before authorizing work."
@@ -161,6 +168,12 @@ def action_guidance(store, decision):
             args = ["--decision-hash", decision["decision_hash"]]
             condition = ("Inspect the failure and correct its cause first. The model budget is not reset."
                          if name == "replan" else "Retire only the work shown in this decision.")
+            if name == "cancel" and unstarted:
+                condition = "Permanently stop this local run. The reserved call was not dispatched."
+            elif name == "cancel" and receipt:
+                enabled = not receipt["present"]
+                condition = ("Permanently stop this local run. The unknown call remains charged."
+                             if enabled else "A receipt is present. Reconcile it before cancelling.")
             if name == "replan" and remaining < minimum:
                 condition = (f"Insufficient budget to finish after replan. Remaining model calls: {remaining}. "
                              f"Minimum needed: {minimum}. Replanning preserves the lifetime limit.")

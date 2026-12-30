@@ -2,6 +2,7 @@
 """Mandatory CI container integration; reasoning peer is explicitly a test fixture."""
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +52,41 @@ def check_project_setup(root, product, configuration):
     print("Verified project setup, readiness, mandatory approval and merge using the offline test peer.")
 
 
+def check_project_commands(root, product, image):
+    """Exercise the everyday CLI using real snapshots and a test-only protocol peer."""
+    from test_project_cli import profile
+    profile_path = root / "project-profile.json"
+    profile_path.write_text(json.dumps(profile(product, image)))
+    env = dict(os.environ, XDG_STATE_HOME=str(root / "state-home"))
+
+    def invoke(*args, answer="", expected=0):
+        result = subprocess.run([ROOT / "scripts" / "agentctl", *args], input=answer, cwd=product,
+                                text=True, env=env, stdout=subprocess.PIPE)
+        if result.returncode != expected:
+            raise SystemExit(f"Unexpected {args[0]} result ({result.returncode}): {result.stdout[-3000:]}")
+        return result.stdout
+
+    original = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
+    invoke("init", "--allow", "app.py", "--provider-policy", profile_path)
+    invoke("doctor")
+    invoke("run", "Return two from value()", answer="run\n", expected=2)
+    if json.loads(invoke("status", "--json"))["status"] != "NEEDS_DECISION":
+        raise SystemExit("Project did not stop for review")
+    if "return 2" not in invoke("diff"):
+        raise SystemExit("Missing candidate diff")
+    invoke("approve", answer="approve\n")
+    invoke("resume")
+    result = json.loads(invoke("status", "--json"))
+    invoke("export", "review/result")
+    if (result["status"] != "COMPLETED" or not result["merge_sha"]
+            or result["merge_sha"] != subprocess.check_output(
+                ["git", "rev-parse", "review/result"], cwd=product, text=True).strip()
+            or original != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
+            or subprocess.check_output(["git", "status", "--porcelain"], cwd=product)):
+        raise SystemExit("Verified branch export changed the checkout or lost the result")
+    print("Verified project CLI, indexed discovery, built-in unittest, approval, resume and local export.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -80,6 +116,7 @@ def main():
         assert evidence["postmerge_evidence"]["passed"]
         print("Verified actual rootless Podman baseline, negative control, candidate and merge execution. Model transport: test protocol peer.")
         check_project_setup(root, product, configuration)
+        check_project_commands(root, product, args.image)
     subprocess.run([str(ROOT / "scripts" / "agentctl"), "pilot", "--image", args.image],
                    cwd=ROOT, check=True)
     reviewed = subprocess.run([ROOT / "scripts" / "agentctl", "pilot", "--review", "--image", args.image],

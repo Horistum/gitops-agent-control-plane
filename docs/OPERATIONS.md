@@ -1,5 +1,9 @@
 # Run the operational controller
 
+For one local goal with CLI approval and export, start with the
+[project guide](LOCAL-PROJECT.md). This page describes explicit policies
+and the advanced local and GitHub workflows.
+
 Use Linux or WSL, Python 3.11+, Git, a trusted JSON command provider and rootless Podman.
 Codex CLI is an optional alternative provider.
 Podman needs local cgroup v2 with systemd and delegated CPU, memory and PID

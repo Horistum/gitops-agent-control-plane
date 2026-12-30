@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import copy
 from control_plane_core import fingerprint
-from .recovery import TERMINAL, can_replan, reset_technical_recovery
+from .recovery import TERMINAL, can_cancel_pending_model, can_replan, reset_technical_recovery
 from .io import Closed
 from .discovery import discovery_document
 from .diagnostics import current_diagnostic
@@ -36,7 +36,7 @@ def owner_actions(state, diagnostic=None):
         return allowed  # Maintenance for backup or upgrade only.
     if technical_continue_allowed(state) and "continue" not in allowed:
         allowed.append("continue")
-    if not pending and state.get("owner_intent") in {None, "cancel"}:
+    if (not pending and state.get("owner_intent") in {None, "cancel"}) or can_cancel_pending_model(state):
         allowed.append("cancel")
     if (state.get("technical_recovery") or {}).get("exhausted"):
         return allowed

@@ -1,0 +1,246 @@
+"""Private per-checkout settings and immutable, independently resumable local runs."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import tempfile
+import uuid
+
+from . import unittest_runner
+from .controller import Controller
+from .io import Closed, atomic_json, digest, locked, read_json, run
+from .onboarding import _Checkout, _validate_scope, behavior_goal, local_policy
+from .paths import SEGMENTS, edit_scope, may_write
+from .planning import delivery_plan
+from .profiles import read_provider_profile
+from .recovery import TERMINAL
+from .store import Store, validate_authority
+from .verification import validate_selectors
+
+DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
+REPORT = ".agent-control-junit.xml"
+
+
+def _private(path, *, create=False):
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if path.is_symlink() or not path.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise Closed(f"Use a private directory owned by this user (0700): {path}")
+    return path
+
+
+def _provider(args):
+    if args.provider_policy:
+        if args.image or args.model or args.codex_home:
+            raise Closed("Use either --provider-policy or Codex and image settings.")
+        return read_provider_profile(args.provider_policy.expanduser().resolve(strict=True))
+    home = args.codex_home or Path(os.environ.get("CODEX_HOME") or "~/.codex")
+    image = args.image or DEFAULT_IMAGE
+    if image.startswith("-") or not image.strip() or any(ch.isspace() for ch in image):
+        raise Closed("Choose a local Podman image name or repository digest.")
+    if "@sha256:" not in image:
+        result = run(["podman", "image", "inspect", image, "--format", "{{index .RepoDigests 0}}"],
+                     check=False, limit=4096)
+        if result.returncode or b"@sha256:" not in result.stdout:
+            raise Closed(f"Prepare {image} with podman pull or supply a local --image pinned by digest.")
+        image = result.stdout.decode().strip()
+    if image.endswith("@sha256:" + "0" * 64):
+        raise Closed("Replace the placeholder image with a real repository digest.")
+    return {"kind": "codex", "argv": ["codex"], "model": args.model or "",
+            "codex_home": str(home.expanduser().resolve()), "timeout": 1200}, image
+
+
+def _settings(args, checkout, head):
+    if not args.allow:
+        print("Authorize a source directory, file or segment pattern (e.g. src/**).")
+        args.allow = [input("Editable scope > ").strip()]
+    if bool(args.command) != bool(args.junit):
+        raise Closed("Supply both --command and --junit, or omit both for Python unittest.")
+    builtin = not args.command
+    if not builtin and not args.test_file:
+        raise Closed("Supply --test-file for the independent test discovered by your command.")
+    names = checkout.tree(head)
+    def expand(pattern):
+        folder = pattern.rstrip("/")
+        if any(path.startswith(folder + "/") for path in names):
+            return folder + "/**"
+        return pattern
+    sources = list(dict.fromkeys(map(expand, args.allow)))
+    args.protect = list(map(expand, args.protect))
+    if builtin:
+        args.junit = [REPORT]
+    filename = args.test_file or str(Path(args.tests) / "test_agentctl_{id}.py")
+    reasoning, image = _provider(args)
+    policy = local_policy(checkout, reasoning, image, sources, filename, args)
+    policy["context_mode"] = "indexed"
+    if builtin:
+        policy["execution"]["commands"] = [unittest_runner.command(args.tests, REPORT)]
+    policy["limits"]["context_rounds"] = 6
+    policy["execution"]["timeout"] = args.timeout
+    if args.tokens is not None:
+        policy["limits"]["tokens"] = {"total": args.tokens, "limits": {}, "overhead": 10000,
+                                      "output_reserve": 2000}
+    return {"schema": 1, "policy": policy, "unittest": args.tests if builtin else None}
+
+
+def _local(policy, product):
+    if (policy["product"] != str(product) or policy["publication"]["kind"] != "local"
+            or policy["execution"]["kind"] != "podman" or policy["auto_merge_ceiling"] != "none"
+            or policy.get("path_syntax") != SEGMENTS):
+        raise Closed("Project settings require this checkout, isolated tests and owner-approved local Git.")
+
+
+def _inputs(settings, checkout, head, objective, acceptance=None):
+    """Expand a fresh test name and bind only explicit authority to the selected branch."""
+    policy = dict(settings["policy"], base_branch=checkout.branch)
+    _local(policy, checkout.directory)
+    if not objective.strip() or (acceptance is not None and not acceptance.strip()):
+        raise Closed("Describe a concrete behavior and its expected outcome.")
+    template, = policy["test_paths"]
+    test = template.replace("{id}", uuid.uuid4().hex[:12])
+    policy["test_paths"] = [test]
+    directory = settings["unittest"]
+    goal = behavior_goal(objective, acceptance or objective, policy["risk_ceiling"], [])
+    if directory is not None:
+        path = Path(test)
+        if (path.parent != Path(directory) or not path.name.startswith("test_")
+                or path.suffix != ".py" or not path.stem.isidentifier()):
+            raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
+        goal["items"][0]["description"] += (
+            f"\nIndependent tests use Python unittest discovery under {directory}. "
+            f"Write {test}. Bind each method as {path.stem}.ClassName:test_method, "
+            "with the actual class and method names. Each subTest shares its method identity.")
+    plan = delivery_plan(policy, goal)
+    tokens = policy["limits"].get("tokens")
+    if tokens and tokens["total"] <= tokens["overhead"] + tokens["output_reserve"]:
+        raise Closed("Token budget cannot admit even one call with the configured overhead and output reserve.")
+    if not plan["fits_budget"]:
+        raise Closed(f"This route needs at least {plan['minimum_calls']} model calls. Review --model-calls.")
+    validate_selectors(policy["execution"]["junit"])
+    _validate_scope(checkout, head, policy, [], patterns=True)
+    # A broad edit grant must not silently include the existing verification suite.
+    scope = edit_scope(policy, tester=False)
+    for name in checkout.tree(head):
+        p = Path(name)
+        is_suite = (directory not in (None, ".") and p.is_relative_to(directory)
+                    or "tests" in p.parts[:-1] or "test" in p.parts[:-1]
+                    or p.match("test_*.py") or p.match("*_test.py"))
+        if is_suite and may_write(name, **scope):
+            raise Closed("Developer scope includes existing tests. Narrow --allow or --protect " + name)
+    return policy, goal, plan
+
+
+class Project:
+    """Resolve state outside the repository. Never execute configuration from a clone."""
+
+    def __init__(self, product):
+        self.product = Path(product).expanduser().resolve(strict=True)
+        base = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser()
+        if not base.is_absolute():
+            raise Closed("Set XDG_STATE_HOME to an absolute private location.")
+        self.home = base.resolve() / "agentctl" / digest(os.fsencode(self.product))
+        if self.home.resolve().is_relative_to(self.product) or self.product.is_relative_to(self.home.resolve()):
+            raise Closed("Choose an XDG_STATE_HOME outside the checkout.")
+        self.settings = self.home / "project.json"
+        self.current = self.home / "current.json"
+
+    def checkout(self):
+        repo = _Checkout(self.product, "")
+        return repo, repo.inspect()
+
+    def configure(self, args):
+        checkout, head = self.checkout()
+        settings = _settings(args, checkout, head)
+        _inputs(settings, checkout, head, "Check project setup")
+        _private(self.home.parent, create=True)
+        _private(self.home, create=True)
+        with locked(self.home):
+            if self.settings.exists() and not args.replace:
+                raise Closed("Project already initialized. Use init --replace to change future runs.")
+            atomic_json(self.settings, settings)
+        return settings["policy"]
+
+    def ready(self):
+        if not self.settings.exists():
+            raise Closed("No project here. Run agentctl init from the checkout root or use --product PATH.")
+        _private(self.home.parent)
+        _private(self.home)
+
+    def inputs(self, objective, acceptance=None):
+        self.ready()
+        checkout, head = self.checkout()
+        settings = read_json(self.settings)
+        if settings["schema"] != 1:
+            raise Closed("Unsupported project file. Run agentctl init --replace.")
+        return checkout, head, *_inputs(settings, checkout, head, objective, acceptance)
+
+    def root(self, key=None):
+        self.ready()
+        if key is None:
+            if not self.current.exists():
+                raise Closed("No run yet. Start with agentctl run 'Describe the desired behavior'.")
+            key = read_json(self.current)["run"]
+        if not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32}", key):
+            raise Closed("Use the full local run key shown by agentctl history.")
+        root = _private(_private(self.home / "runs") / key)
+        state = Store(root).state
+        _local(state["policy"], self.product)
+        if state["run_id"] != key:
+            raise Closed("Run identity differs from its private directory.")
+        return root
+
+    def available(self):
+        if self.current.exists() and Store(self.root()).state["status"] not in TERMINAL:
+            raise Closed("The current run is unfinished. Use agentctl status, resume or cancel first.")
+
+    def start(self, policy, goal, head):
+        """Publish the pointer only after initialization and before the first model call."""
+        with locked(self.home):
+            self.available()
+            checkout, observed = self.checkout()
+            if head != observed or policy["base_branch"] != checkout.branch:
+                raise Closed("Checkout changed after review. Start again from the intended revision.")
+            runs = _private(self.home / "runs", create=True)
+            with tempfile.TemporaryDirectory(dir=self.home) as stage:
+                engine = Controller.start(Path(stage) / "run", policy, goal)
+                if engine.state["base"] != head:
+                    raise Closed("Product moved during setup. No request was sent.")
+                root = runs / engine.state["run_id"]
+                engine.root.rename(root)
+            atomic_json(self.current, {"run": root.name})
+            return Controller.resume(root)
+
+
+def export_result(project, root, name):
+    """Copy the exact verified object, then create a new branch by compare-and-swap."""
+    from .git import GitRepository, sha
+    state = Store(root).state
+    validate_authority(state)
+    _local(state["policy"], project.product)
+    if state["status"] != "COMPLETED" or not state.get("goal_evidence", {}).get("passed"):
+        raise Closed("Export requires a completed and verified local run.")
+    merge = sha(state["base"])
+    from .observations import latest_completed
+    task = latest_completed(state)
+    proof = (task or {}).get("postmerge_evidence") or {}
+    repo = GitRepository(root / "product.git", state["policy"]["base_branch"])
+    if (not task or task["merge_sha"] != merge or proof.get("head") != merge or not proof.get("passed")
+            or repo.parents(merge) != [task["base"], task["head"]]
+            or repo.resolve("refs/heads/" + repo.branch) != merge):
+        raise Closed("Final ref, merge parents or verification evidence changed. Export refused.")
+    checkout = _Checkout(project.product, "")
+    if checkout.text("rev-parse", "--show-toplevel") != str(project.product):
+        raise Closed("Export requires the original product checkout.")
+    ref = "refs/heads/" + name
+    if (name.startswith("-") or checkout.command("check-ref-format", ref, check=False).returncode
+            or checkout.command("show-ref", "--verify", "--quiet", ref, check=False).returncode == 0):
+        raise Closed("Choose a new, valid local branch name. Existing refs are never overwritten.")
+    if checkout.command("cat-file", "-e", task["base"] + "^{commit}", check=False).returncode:
+        raise Closed("The original base is absent from the destination checkout.")
+    checkout.command("-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-write-fetch-head",
+                     "--no-recurse-submodules", "--no-auto-gc", "--", str(repo.directory), merge,
+                     file_transport=True)
+    checkout.command("update-ref", "--no-deref", ref, merge, "0" * 40)
+    return merge

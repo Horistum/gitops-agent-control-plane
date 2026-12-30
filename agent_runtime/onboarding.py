@@ -19,9 +19,9 @@ from .profiles import read_provider_profile
 class _Checkout(GitRepository):
     """Observe the selected checkout independently of the caller's Git environment."""
 
-    def command(self, *args, check=True, limit=8_000_000):
+    def command(self, *args, check=True, limit=8_000_000, file_transport=False):
         env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL") if k in os.environ}
-        env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file" if file_transport else "",
                    GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
         return run(["git", "-C", str(self.directory), "-c", "core.hooksPath=/dev/null",
                     "-c", "core.fsmonitor=false", *args], env=env, check=check, limit=limit)
@@ -49,10 +49,20 @@ def _configure(args, checkout, head):
     sources = list(dict.fromkeys(args.source))
     context = list(dict.fromkeys(sources + args.context))
     test = args.test_file
+    policy = local_policy(checkout, reasoning, image, sources, test, args)
+    goal = behavior_goal(args.objective, args.acceptance, args.risk, context)
+    plan = delivery_plan(policy, goal)
+    if not plan["fits_budget"]:
+        raise Closed(f"The selected route needs at least {plan['minimum_calls']} model calls.")
+    _validate_scope(checkout, head, policy, context)
+    return policy, goal, plan
+
+
+def local_policy(checkout, reasoning, image, sources, test, args):
     commands = [shlex.split(line) for line in args.command]
     if any(not command or any("\0" in token for token in command) for command in commands):
         raise Closed("Supply a nonempty test command with valid arguments.")
-    policy = {
+    return {
         "schema": 1, "profile": PROFILE, "product": str(checkout.directory), "base_branch": checkout.branch,
         "path_syntax": SEGMENTS, "allowed_paths": sources, "test_paths": [test],
         "protected_paths": list(dict.fromkeys(args.protect)), "critical_paths": [],
@@ -65,23 +75,21 @@ def _configure(args, checkout, head):
                       "memory_mb": 1024, "cpus": 1, "cases": []},
         "publication": {"kind": "local", "repository": "", "token_env": "", "required_checks": []},
     }
-    goal = {
-        "schema": 1, "id": "GOAL-1", "objective": args.objective,
-        "risk_ceiling": args.risk, "auto_merge_ceiling": "none",
-        "items": [{"id": "TASK-1", "dependencies": [], "ready": True, "risk": args.risk,
-                   "description": args.objective, "context": context,
-                   "acceptance": [{"id": "AC-1", "text": args.acceptance, "kind": "behavior",
+
+
+def behavior_goal(objective, acceptance, risk, context):
+    return {
+        "schema": 1, "id": "GOAL-1", "objective": objective,
+        "risk_ceiling": risk, "auto_merge_ceiling": "none",
+        "items": [{"id": "TASK-1", "dependencies": [], "ready": True, "risk": risk,
+                   "description": objective, "context": context,
+                   "acceptance": [{"id": "AC-1", "text": acceptance, "kind": "behavior",
                                    "paths": [], "targets": []}]}],
         "machine_conditions": [{"id": "behavior", "kind": "criterion", "item": "TASK-1", "criterion": "AC-1"}],
     }
-    plan = delivery_plan(policy, goal)
-    if not plan["fits_budget"]:
-        raise Closed(f"The selected route needs at least {plan['minimum_calls']} model calls.")
-    _validate_scope(checkout, head, policy, context)
-    return policy, goal, plan
 
 
-def _validate_scope(checkout, head, policy, context):
+def _validate_scope(checkout, head, policy, context, *, patterns=False):
     test, = policy["test_paths"]
     if len(context) + 1 > policy["limits"]["context_files"]:
         raise Closed("Select at most 23 initial files to leave room for the independent test.")
@@ -89,7 +97,13 @@ def _validate_scope(checkout, head, policy, context):
     for path in [*context, test]:
         if not valid_path(path) or any(c in path for c in "*?["):
             raise Closed("Source, context and test paths must be literal repository-relative file names.")
-    for tester, paths in ((False, policy["allowed_paths"]), (True, policy["test_paths"])):
+    sources = policy["allowed_paths"]
+    if patterns:
+        scope = edit_scope(policy, tester=False)
+        for pattern in sources:
+            if not any(_matches(path, [pattern], SEGMENTS) and may_write(path, **scope) for path in tree):
+                raise Closed("No writable tracked file matches " + pattern)
+    for tester, paths in ((False, [] if patterns else sources), (True, policy["test_paths"])):
         for path in paths:
             if not may_write(path, **edit_scope(policy, tester=tester)):
                 raise Closed("A requested file is reserved or protected by the selected scope: " + path)

@@ -7,6 +7,26 @@ test to fail on the original code, pass on the fix and pass again on the merge.
 
 [**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
+## Work on your own repository
+
+On Linux or WSL, use the [project CLI](docs/LOCAL-PROJECT.md) with a clean
+product checkout, Codex CLI and rootless Podman. This example assumes Python
+sources in `src`, unittest discovery in `tests` and a prepared Python image.
+Substitute your editable paths and goal. No experiment scripts are required.
+
+```bash
+export PATH="$HOME/gitops-agent-control-plane/scripts:$PATH"
+cd "$HOME/projects/my-product"
+agentctl init --allow src
+agentctl doctor
+agentctl run "Keep an explicit zero replica count when reading a manifest."
+```
+
+At the owner decision, run `agentctl diff` and `agentctl approve` or
+`agentctl reject`. After approval, `agentctl resume` verifies the private merge.
+Use `agentctl export review/result` to create a new local branch without
+changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).
+
 ## Try it locally
 
 A preview environment asks for zero replicas. A bug in a manifest reader returns
@@ -28,7 +48,7 @@ verify the local merge or `reject` to leave the branch unchanged.
 | Review and decide in the terminal | `./scripts/agentctl pilot --review` | `agent-control pilot --review` |
 | [Review in a browser](examples/scale-to-zero/README.md#review-in-a-browser) with a private token | `./scripts/agentctl pilot --web` | `agent-control pilot --web` |
 | Replay both cases unattended | `./scripts/agentctl pilot` | `agent-control pilot` |
-| [Set up a product](docs/PROJECT-SETUP.md) | `./scripts/agentctl init` | `agent-control init` |
+| [Prepare explicit policy files](docs/PROJECT-SETUP.md) | `./scripts/agentctl run init` | `agent-control init` |
 
 [Inspect the history or try your own model](examples/scale-to-zero/README.md).
 Use `--keep NEW_DIR` to save private evidence. The animation shows the unattended
@@ -39,14 +59,6 @@ variant. Its two runs use independent local repositories.
 The shorter [greeting tour](docs/media/agentctl-tour.gif) runs with
 `./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep the
 reference fixture results in `.demo/runs/`.
-
-### Measure investigation and delivery costs
-
-Run `python3 scripts/codex-live-v8.py self-test` from a committed Linux checkout
-to exercise the [V8.1 workflow](docs/EXPERIMENT-V8.md) without a provider.
-The live comparison requires a specific local V5 merge. Other projects can
-use [indexed context and token limits](docs/OPERATIONS.md#optional-token-limits)
-independently.
 
 ### Preview a real policy offline
 
@@ -104,6 +116,8 @@ integration separately on your own workload. See the [pilot checklist](docs/FIRS
 and [deployment scope](docs/HOSTING.md).
 
 ## Run on your product
+
+For a single local goal, use the [project CLI](docs/LOCAL-PROJECT.md). The following commands cover advanced policies and remote publication.
 
 Python 3.11+, Git, your trusted reasoning adapter and a prepared rootless Podman
 image are required for the command/GitHub profile. Supply a clean product checkout, exact path

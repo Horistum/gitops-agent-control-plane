@@ -32,6 +32,7 @@ Changelog = "https://github.com/Horistum/gitops-agent-control-plane/blob/main/do
 Security = "https://github.com/Horistum/gitops-agent-control-plane/security/policy"
 
 [project.scripts]
+agentctl = "agent_runtime.project_cli:main"
 agent-control = "agent_runtime.cli:main"
 agent-reasoning-openai = "agent_runtime.openai_adapter:main"
 agent-reasoning-local = "agent_runtime.local_adapter:main"

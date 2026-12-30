@@ -1,6 +1,9 @@
 # Prepare one change in your own repository
 
-Use `agent-control init` from an installation or `./scripts/agentctl init` from
+For the everyday local workflow see [Deliver a change](LOCAL-PROJECT.md).
+This guide prepares explicit files for the advanced controller.
+
+Use `agent-control init` from an installation or `./scripts/agentctl run init` from
 the controller checkout. For subsequent commands, the source equivalent of
 `agent-control` is `./scripts/agentctl run`. The two launchers use the same
 controller and policy format.

@@ -1,11 +1,66 @@
 """Normalize operational recovery inputs once for projections and owner actions."""
-from control_plane_core import CoreError, recovery_actions
+import copy
+
+from control_plane_core import CoreError, fingerprint, recovery_actions
 from control_plane_core.execution import technical_recovery
+from .context import role_view
+from .contracts import ROLE_SCHEMAS
 from .io import Closed, NotDispatched
 from .authorization import risk_exceeded
 
 TERMINAL = frozenset({"COMPLETED", "CANCELLED"})
 MAX_OWNER_REPLANS = 2
+
+
+def pending_model_frame(state, binding):
+    """Check the exact request and reconstruct the pre-hold frame without mutating state."""
+    pending = state.get("pending")
+    if not pending or pending.get("kind") != "model" or pending.get("id") != binding:
+        raise Closed("Model reconciliation must name the exact pending effect")
+    request = pending["request"]
+    task = state["task"] or {}
+    expected = {"kind": "model", "policy_hash": state["policy_hash"],
+                "runtime_hash": state["runtime_hash"], "run_id": state["run_id"],
+                "epoch": state["effect_epoch"], "item": task.get("id"),
+                "attempt": task.get("attempt"), "turn": task.get("turn", 0)}
+    if (fingerprint(request) != binding
+            or any(request.get(key) != value for key, value in expected.items())):
+        raise Closed("Pending model receipt authority or attempt differs")
+    payload = request["payload"]
+    phase = payload.get("phase")
+    if phase not in ROLE_SCHEMAS or payload.get("goal") != state["goal"]:
+        raise Closed("Pending model request phase or goal differs")
+    holder = state["task"] if state["task"] is not None else state.get("discovery")
+    if not isinstance(holder, dict) or not isinstance(payload.get("task"), dict):
+        raise Closed("Pending model execution frame is missing")
+    restored = copy.deepcopy(holder)
+    # hold() changes only these fields. Never roll back source, memory,
+    # acceptance, policy or other business data to make a receipt fit.
+    if state["task"] and holder.get("phase") == "await_human":
+        if holder.get("resume_phase") != phase:
+            raise Closed("Held model phase differs from original request")
+        for key in ("phase", "resume_phase", "hold_kind", "approvable", "retryable"):
+            if key in payload["task"]:
+                restored[key] = copy.deepcopy(payload["task"][key])
+            else:
+                restored.pop(key, None)
+    if role_view(restored, phase) != payload["task"]:
+        raise Closed("Model execution frame changed; cannot reuse old evidence")
+    return holder, restored
+
+
+def can_cancel_pending_model(state):
+    """Local terminal stop only. Never retire an unresolved publication or worker."""
+    task, pending = state.get("task") or {}, state.get("pending") or {}
+    dispatch = pending.get("dispatch_state")
+    cancellable = ((dispatch == "dispatched" and state["status"] == "BLOCKED_POLICY")
+                   or (dispatch == "not_started" and state["status"] in
+                       {"RUNNING", "WAITING_EXTERNAL", "FAILED", "BLOCKED_POLICY"}))
+    return (cancellable and not state.get("owner_intent") and pending.get("kind") == "model"
+            and state["policy"]["publication"]["kind"] == "local"
+            and not task.get("pr") and not task.get("merge_sha")
+            and state["policy"]["reasoning"].get("worker") is None
+            and not state.get("external_budget"))
 
 
 def require_model_budget(state):
@@ -82,8 +137,14 @@ def reset_technical_recovery(state):
     if task:
         if task.get("phase") != "await_human" or task.get("hold_kind") != "FAILED":
             raise Closed("Technical recovery task changed before owner continuation")
-        task["phase"] = task["resume_phase"]
-        task["retryable"] = False
+        pending = state.get("pending") or {}
+        if pending.get("kind") == "model":
+            # A technical hold adds fields to the role payload. Reusing the
+            # same reservation requires the exact original pre-hold frame.
+            _, state["task"] = pending_model_frame(state, pending["id"])
+        else:
+            task["phase"] = task["resume_phase"]
+            task["retryable"] = False
     state.setdefault("technical_recovery_history", []).append(dict(checkpoint))
     state.pop("technical_recovery")
     state.update(status="RUNNING")

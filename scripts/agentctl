@@ -3,17 +3,26 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# Never import product code while launching the controller from a product checkout.
+export PYTHONPATH="$ROOT"
+export PYTHONSAFEPATH=1
+export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
   cat <<'EOF'
 Usage: scripts/agentctl <command> [args...]
 
-  run <start|resume|status|doctor|...>  Run the operational controller
+  init --allow PATH      Configure a local product once (also accepts directories)
+  doctor                 Check the provider and run original tests without generation
+  run "goal"             Deliver a bounded change in a private local repository
+  status | usage | history    Inspect runs, costs and next steps
+  diff | approve | reject     Review and decide in the terminal
+  resume | retry | replan | cancel    Continue or recover a run
+  export NEW_BRANCH      Bring a verified result into the product without switching
+  run <start|resume|status|doctor|...>  Advanced controller with explicit inputs
   tour                   See one verified merge and one blocked edit offline
   pilot [--review|--web] Try a blocked edit, correction and owner decision offline
   local-adapter          Connect a command/v2 request to a loopback model server
-  init                   Prepare a bounded goal for your own Git product
   demo [scenario|all]    Run showcase scenarios
   loop [scenario]        Run fixture control loop (default autonomous-two-item)
   conformance            Run all conformance scenarios
@@ -62,15 +71,35 @@ main() {
       usage
       ;;
     run)
-      export AGENT_CONTROL_LAUNCHER=checkout
-      exec "$PYTHON" -S -m agent_runtime "$@"
+      # Preserve the explicit-state API. Use run -- "status" for a one-word
+      # goal that happens to be an existing controller command.
+      case "${1:-}" in
+        start|doctor|plan|resume|serve|backup|restore|registry|status|tick|decision|explain|usage|diagnostics|review|pause|continue|approve|approve-work|retry-effect|reconcile-effect|retry|reverify|reconcile|replan|cancel|upgrade|schema|init|pilot)
+          export AGENT_CONTROL_LAUNCHER=checkout
+          exec "$PYTHON" -S -m agent_runtime "$@" ;;
+        *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
+      esac
+      ;;
+    status|usage|history|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
+      exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)
       exec "$PYTHON" -B -P -S -m agent_runtime.local_adapter "$@"
       ;;
     init)
-      export AGENT_CONTROL_LAUNCHER=checkout
-      exec "$PYTHON" -S -m agent_runtime init "$@"
+      # Keep the original setup interface for existing scripts and piped answers.
+      for flag in "$@"; do
+        case "$flag" in
+          --output|--output=*|--source|--source=*|--objective|--objective=*|--non-interactive)
+            export AGENT_CONTROL_LAUNCHER=checkout
+            exec "$PYTHON" -S -m agent_runtime init "$@" ;;
+        esac
+      done
+      if [[ $# -eq 0 && ! -t 0 ]]; then
+        export AGENT_CONTROL_LAUNCHER=checkout
+        exec "$PYTHON" -S -m agent_runtime init
+      fi
+      exec "$PYTHON" -S -m agent_runtime.project_cli init "$@"
       ;;
     tour)
       exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
