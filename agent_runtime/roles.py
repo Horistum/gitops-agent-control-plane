@@ -1,13 +1,14 @@
 """Role proposals, scope gates and bounded repair; no fixture source templates."""
 from __future__ import annotations
 
-from control_plane_core import (evidence_status_valid, fingerprint,
+from control_plane_core import (CoreError, evidence_status_valid, fingerprint,
                                 repair_target, test_criteria, validate_bindings)
 from .contracts import criteria
 from .io import Closed
 from .paths import edit_scope, is_critical, may_write
 from .workflow import transition
 from .authorization import risk_exceeded, work_gate
+from .project_context import is_project
 
 
 def repair(engine, target, feedback):
@@ -21,6 +22,30 @@ def repair(engine, target, feedback):
     transition(engine, {"kind": "repair", "target": target})
 
 
+def _check_tests(engine, output):
+    executable = test_criteria(criteria(engine.item()))
+    bindings = output["bindings"]
+    if not executable:
+        if bindings or output["edits"]:
+            raise Closed("Non-executable criteria must not invent acceptance test bindings")
+        return
+    validate_bindings([row["id"] for row in executable], bindings)
+    for criterion in executable:
+        modes = {row["mode"] for row in bindings if row["criterion_id"] == criterion["id"]}
+        if ((criterion["kind"] == "behavior" and "new_behavior" not in modes)
+                or (criterion["kind"] == "compatibility" and modes != {"regression"})):
+            raise Closed("Test binding mode contradicts owner-authored criterion type")
+    if is_project(engine.state):
+        from .change_review import needs_regression
+        prior = engine.task["baseline"]["junit"]
+        existing = set(prior["executed_identities"]) | set(prior.get("skipped_identities", []))
+        if not output["edits"] or any(row["test_id"] in existing for row in bindings):
+            raise Closed("Supply new independent test methods. Existing baseline tests cannot be rebound.")
+        if needs_regression(engine) and not any(row["mode"] == "regression" for row in bindings):
+            raise Closed("Multi-file work needs a separate regression binding for preserved behavior, "
+                         "passing on both the original and candidate.")
+
+
 def role_step(engine):
     task, policy = engine.task, engine.policy
     phase = task["phase"]
@@ -30,6 +55,13 @@ def role_step(engine):
     if not planning and not work_gate(engine):
         return
     if phase == "tester" and task["frozen_tests"]:
+        # A replan can expand the working set after a single-file attempt.
+        # Neither weaken the new requirement nor let the tester replace proof.
+        if is_project(engine.state):
+            try:
+                _check_tests(engine, task["frozen_tests"])
+            except (Closed, CoreError) as exc:
+                raise Closed(f"Retained tests cannot cover this plan. Start a new run. {exc}") from exc
         edits = task["frozen_tests"]["edits"]
         if all(engine.repo.read(task["head"], row["path"]) == row["content"].encode() for row in edits):
             engine.advance()
@@ -92,16 +124,13 @@ def role_step(engine):
         task["test_design"] = output["scenarios"]
     elif phase in {"developer", "tester"}:
         if phase == "tester":
-            executable = test_criteria(criteria(engine.item()))
-            if executable:
-                validate_bindings([row["id"] for row in executable], output["bindings"])
-            elif output["bindings"] or output["edits"]:
-                raise Closed("Non-executable criteria must not invent acceptance test bindings")
-            for criterion in test_criteria(criteria(engine.item())):
-                modes = {row["mode"] for row in output["bindings"] if row["criterion_id"] == criterion["id"]}
-                if ((criterion["kind"] == "behavior" and "new_behavior" not in modes)
-                        or (criterion["kind"] == "compatibility" and modes != {"regression"})):
-                    raise Closed("Test binding mode contradicts owner-authored criterion type")
+            try:
+                _check_tests(engine, output)
+            except (Closed, CoreError) as exc:
+                if not is_project(engine.state):
+                    raise
+                repair(engine, "tester", {"phase": "tester", "kind": "test_binding", "detail": str(exc)})
+                return
         task["proposal"] = output
         task["phase"] = "apply_" + phase
         return

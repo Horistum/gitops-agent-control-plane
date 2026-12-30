@@ -11,10 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 import re
 
+from control_plane_core import fingerprint
+
 from .io import Closed, atomic_json, canonical, digest, read_json
 from .usage import TOKEN_FIELDS, validate_usage
 
 TOKEN_FILE = "token-budget.json"
+INCREASE_ACTION = "increase-budget"
 
 
 class BudgetExceeded(Closed):
@@ -25,6 +28,34 @@ def _count(value, *, minimum=0):
     if type(value) is not int or not minimum <= value <= 10**12:
         raise Closed("Expected a bounded integer token budget")
     return value
+
+
+def _run_limit(state, policy):
+    """Replay only explicit owner grants. The original ledger policy never changes.
+
+    Keeping the grant in the same commit as the owner's decision and any hold
+    release avoids a window in which only one of two files has been updated.
+    """
+    limit, revision = policy["total"], 0
+    actions = state.get("human_actions", [])
+    if not isinstance(actions, list) or not all(isinstance(row, dict) for row in actions):
+        raise Closed("Invalid owner action history", code="TOKEN_LEDGER_MISMATCH")
+    for action in actions:
+        if action.get("action") != INCREASE_ACTION and "token_budget" not in action:
+            continue
+        grant = action.get("token_budget")
+        if (action.get("action") != INCREASE_ACTION or action.get("authority") != "local-owner"
+                or not isinstance(grant, dict) or grant.get("run_id") != policy["scope"]
+                or grant.get("policy_hash") != state["policy_hash"]
+                or state["policy"]["publication"]["kind"] != "local" or state.get("external_budget")
+                or type(grant.get("revision")) is not int or not revision < grant["revision"] < state["revision"]
+                or type(grant.get("previous")) is not int or grant["previous"] != limit
+                or type(grant.get("charged")) is not int or grant["charged"] < 0
+                or action.get("binding") != fingerprint({k: v for k, v in action.items() if k != "binding"})):
+            raise Closed("Invalid owner token budget increase", code="TOKEN_LEDGER_MISMATCH")
+        revision = grant["revision"]
+        limit = _count(grant.get("total"), minimum=max(limit, grant["charged"]) + 1)
+    return limit
 
 
 def _name(value):
@@ -92,6 +123,7 @@ class TokenBudget:
         settings = limits["tokens"]
         validate_instance(settings, TOKEN_SCHEMA)
         ledger = cls(Path(root) / TOKEN_FILE, scope=state["run_id"], require_existing=not create, **settings)
+        ledger._limit = _run_limit(state, ledger._policy)
         if create:
             ledger.check_run(state)
         return ledger
@@ -104,6 +136,7 @@ class TokenBudget:
         self._policy = dict(total=_count(total), limits={_name(k): _count(v) for k, v in limits.items()},
                             output_reserve=_count(output_reserve, minimum=1),
                             overhead=_count(overhead), scope=_name(scope))
+        self._limit = total
         if self.path.is_symlink():
             raise Closed("Expected a regular token ledger")
         if require_existing or self.path.exists():
@@ -164,7 +197,7 @@ class TokenBudget:
 
     def _report(self, entries):
         overhead = self._overhead(entries)
-        total = _empty(self._policy["total"])
+        total = _empty(self._limit)
         roles = {role: _empty(limit) for role, limit in self._policy["limits"].items()}
         for entry in entries.values():
             role = entry["role"]
@@ -197,6 +230,8 @@ class TokenBudget:
         if (len(expected) != state["model_calls"] or entries.keys() - expected.keys()
                 or any(entries.get(k, {}).get("status") not in allowed for k, allowed in expected.items())):
             raise Closed("Token ledger and model reservations differ", code="TOKEN_LEDGER_MISMATCH")
+        # A long-lived controller may predate an owner decision between ticks.
+        self._limit = _run_limit(state, self._policy)
 
     def observed(self, state, calls, uncertain):
         """Project the receipt snapshot without including concurrent later calls."""

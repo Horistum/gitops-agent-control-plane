@@ -154,6 +154,11 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             task["work_approval" if work else "approval"] = binding
             task["phase"] = task["resume_phase"]
             state["status"] = "RUNNING"
+        elif name in {"revise", "revise-effect"}:
+            if decision_hash is None:
+                raise Closed("Request changes against the exact displayed decision.")
+            from .project_revision import revise_candidate
+            revise_candidate(engine, name, binding, reason)
         elif name == "retry":
             raise Closed("This hold is not retryable: generic retry is retired. Use an offered bound reverify or explicit technical continue.")
         elif name == "reverify":
@@ -194,7 +199,8 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
             retire_attempt(engine)
         else:
             raise Closed("Unknown owner action")
-        if name in {"approve", "approve-work", "reverify", "reconcile", "reconcile-effect", "retry-effect"}:
+        if name in {"approve", "approve-work", "reverify", "reconcile", "reconcile-effect", "retry-effect",
+                    "revise", "revise-effect"}:
             state.pop("reason", None)
             state.pop("diagnostic", None)
         state.setdefault("human_actions", []).append({"action": name, "binding": binding,

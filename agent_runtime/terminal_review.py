@@ -58,6 +58,9 @@ def _review(store, decision, *, full=True):
         for key in ("working_files", "critical_paths", "steps", "scenarios"):
             for entry in plan[key]:
                 print("  ", key, _text(entry))
+    for row in decision["feedback"]:
+        if row.get("phase") == "owner" and row.get("kind") == "revision":
+            print("Requested correction for", _text(row["head"]), "|", _text(row["detail"]))
     if decision["reviews"]:
         print("\nModel reviews and findings | untrusted text")
         for role, review in decision["reviews"].items():
@@ -74,6 +77,10 @@ def _review(store, decision, *, full=True):
         print("\nController evidence")
         for name, proof in decision["evidence"].items():
             print("  ", _text(name), _text(evidence_summary(name, proof)))
+        checks = decision["evidence"].get("acceptance", {}).get("rows", [])
+        if checks:
+            changed = sum(row["mode"] == "new_behavior" for row in checks)
+            print("  Test bindings | new behavior", changed, "| preserved behavior", len(checks) - changed)
 
 
 def _patch(service, decision, *, required, full=True):
@@ -103,7 +110,12 @@ def _patch(service, decision, *, required, full=True):
         print("Changed files", len(paths))
         for path in paths:
             print("  ", _escape(path))
-        print("Review the full patch with agentctl diff or repeat this command with --full.")
+        # Keep source content private in the compact view. Never parse textual
+        # diff headers to decide the path set or any permission.
+        removed = sum(1 for line in patch.split("\n") if line.startswith("-") and not line.startswith("--- "))
+        if removed:
+            print("Review removed lines for unintended behavior changes (about", removed, "lines).")
+        print("Review the full patch with agentctl diff. Approval also supports --full.")
         return
     # Preserve the complete patch (including long lines) outside diagnostic
     # masking. Prefix every line so file contents cannot mimic owner prompts.

@@ -30,7 +30,7 @@ def charge_round(task, kind, **counts):
     task.setdefault("context_activity", []).append({"kind": kind, **counts})
 
 
-def requested_context(engine, task, phase, output):
+def requested_context(engine, task, phase, output, *, repeat_limit=2):
     """Charge one context round. Only the read-only retrieval can be retried."""
     files, searches, facts = (output[key] for key in ("requested_files", "requested_searches", "requested_facts"))
     reason = None
@@ -45,7 +45,7 @@ def requested_context(engine, task, phase, output):
     charge_round(task, "context_protocol" if reason else "need_context",
                  files=len(files), searches=len(searches), facts=len(facts),
                  unsubmitted_edits=len(output.get("edits", [])))
-    if task["memory"][phase]["repeats"] >= 2:
+    if task["memory"][phase]["repeats"] >= repeat_limit:
         raise context_limit(task, engine.policy["limits"], "Context request makes no progress")
     if reason:
         task.setdefault("feedback", []).append({"phase": phase, "kind": "context_protocol", "detail": reason})
@@ -184,5 +184,11 @@ def role_view(task, phase):
         feedback = [row for row in feedback if row.get("phase") in visible]
     if feedback:
         value.update(feedback_hash=fingerprint(feedback), earlier_feedback_count=max(0, len(feedback) - 3))
-    value["feedback"] = [_feedback(row, phase) for row in feedback[-3:]]
+    recent = feedback[-3:]
+    if phase == "developer" and len(feedback) > 3:
+        # Further protocol or retrieval rounds must not evict the correction.
+        owner = next((row for row in reversed(feedback) if row.get("phase") == "owner"), None)
+        if owner and owner not in recent:
+            recent = [owner, *recent[-2:]]
+    value["feedback"] = [_feedback(row, phase) for row in recent]
     return copy.deepcopy(value)

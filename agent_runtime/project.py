@@ -95,9 +95,9 @@ def _local(policy, product):
         raise Closed("Project settings require this checkout, isolated tests and owner-approved local Git.")
 
 
-def _inputs(settings, checkout, head, objective, acceptance=None):
+def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
     """Expand a fresh test name and bind only explicit authority to the selected branch."""
-    policy = dict(settings["policy"], base_branch=checkout.branch)
+    policy = dict(settings["policy"], base_branch=checkout.branch, project_workflow={"review_code": False})
     _local(policy, checkout.directory)
     if not objective.strip() or (acceptance is not None and not acceptance.strip()):
         raise Closed("Describe a concrete behavior and its expected outcome.")
@@ -111,6 +111,14 @@ def _inputs(settings, checkout, head, objective, acceptance=None):
     tree = checkout.tree(head)
     selected = set()
     goal = behavior_goal(objective, acceptance or objective, policy["risk_ceiling"], [])
+    for number, requirement in enumerate(dict.fromkeys(keep), start=2):
+        if not requirement.strip():
+            raise Closed("Describe existing behavior to preserve with --keep.")
+        key = f"AC-{number}"
+        goal["items"][0]["acceptance"].append({
+            "id": key, "text": requirement, "kind": "compatibility", "paths": [], "targets": []})
+        goal["machine_conditions"].append({
+            "id": f"preserve-{number}", "kind": "criterion", "item": "TASK-1", "criterion": key})
     if directory is not None:
         path = Path(test)
         if (path.parent != Path(directory) or not path.name.startswith("test_")
@@ -183,15 +191,15 @@ class Project:
         _private(self.home.parent)
         _private(self.home)
 
-    def inputs(self, objective, acceptance=None):
+    def inputs(self, objective, acceptance=None, *, keep=()):
         self.ready()
         checkout, head = self.checkout()
         settings = read_json(self.settings)
         if settings["schema"] != 1:
             raise Closed("Unsupported project file. Run agentctl init --replace.")
-        return checkout, head, *_inputs(settings, checkout, head, objective, acceptance)
+        return checkout, head, *_inputs(settings, checkout, head, objective, acceptance, keep=keep)
 
-    def root(self, key=None):
+    def _run(self, key=None):
         self.ready()
         if key is None:
             if not self.current.exists():
@@ -204,13 +212,36 @@ class Project:
         _local(state["policy"], self.product)
         if state["run_id"] != key:
             raise Closed("Run identity differs from its private directory.")
-        return root
+        return root, state
+
+    def root(self, key=None):
+        return self._run(key)[0]
+
+    def history(self, *, status=None, limit=None):
+        """Select from the same private snapshots that passed identity checks."""
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise Closed("History limit must be a positive integer.")
+        self.ready()
+        runs = self.home / "runs"
+        if not runs.exists() and not runs.is_symlink():
+            return []
+        records = []
+        # Stable time sort retains ascending run IDs for equal UTC timestamps.
+        for path in sorted(_private(runs).iterdir()):
+            if not (path / "state.json").exists():
+                continue
+            _, state = self._run(path.name)
+            if status is None or status == state["status"]:
+                records.append({"run_id": path.name, "updated_at": state["updated_at"],
+                                "status": state["status"], "objective": state["goal"]["objective"]})
+        records.sort(key=lambda row: row["updated_at"], reverse=True)
+        return records[:limit]
 
     def available(self):
-        if self.current.exists() and Store(self.root()).state["status"] not in TERMINAL:
+        if self.current.exists() and self._run()[1]["status"] not in TERMINAL:
             raise Closed("The current run is unfinished. Use agentctl status, resume or cancel first.")
 
-    def start(self, policy, goal, head):
+    def start(self, policy, goal, head, *, draft=None):
         """Publish the pointer only after initialization and before the first model call."""
         with locked(self.home):
             self.available()
@@ -222,6 +253,9 @@ class Project:
                 engine = Controller.start(Path(stage) / "run", policy, goal)
                 if engine.state["base"] != head:
                     raise Closed("Product moved during setup. No request was sent.")
+                if draft is not None:
+                    engine.state["project_draft"] = draft
+                    engine.store.save()
                 root = runs / engine.state["run_id"]
                 engine.root.rename(root)
             atomic_json(self.current, {"run": root.name})

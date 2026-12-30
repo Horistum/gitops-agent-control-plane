@@ -19,16 +19,23 @@ export PATH="$HOME/gitops-agent-control-plane/scripts:$PATH"
 cd "$HOME/projects/my-product"
 agentctl init --allow src
 agentctl doctor
-agentctl run "Keep an explicit zero replica count when reading a manifest."
+agentctl run "Keep an explicit zero replica count when reading a manifest." \
+  --keep "An absent replica count still defaults to one."
 ```
 
-At the owner decision, run `agentctl diff` and `agentctl approve` or
-`agentctl reject`. After approval, `agentctl resume` verifies the private merge.
+At the owner decision, inspect `agentctl diff`. If something is wrong, use
+`agentctl revise "Describe the correction"` and `agentctl resume`. The same
+independent tests must pass again. To inspect code before spending a tester
+call, add `--review-code` to the initial run. To accept the reviewed candidate,
+run `agentctl approve`, then `agentctl resume` to verify the private merge.
 Use `agentctl export review/result` to create a new local branch without
 changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).
 
 For a larger Python suite, repeat [`--test-pattern`](docs/LOCAL-PROJECT.md#select-unittest-files)
 on `agentctl init` to select test files. The new independent test is included automatically.
+Find recent results with `agentctl history --limit 5`. For an interrupted run,
+check `agentctl status` and [recovery options](docs/LOCAL-PROJECT.md#recover-and-continue)
+before spending more.
 
 ## Try it locally
 

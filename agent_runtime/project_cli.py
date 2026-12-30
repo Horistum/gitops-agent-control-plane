@@ -15,11 +15,21 @@ from .formatting import table
 from .io import Closed
 from .planning import plan_table
 from .project import Project, export_result
-from .project_status import limit_rows, print_status, usage_table
+from .project_status import limit_rows, print_history, print_status, usage_table
 from .service import RunService
 from .store import Store, validate_authority
 from .terminal_review import decide, show_diff
 from .verification import Verification
+
+
+def _positive_integer(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be a positive integer") from None
+    if number <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number
 
 
 def parser():
@@ -58,10 +68,16 @@ def parser():
     start = add("run", "Describe one observable behavior change. Show scope and ask before sending context.")
     start.add_argument("objective", help="Goal in plain language")
     start.add_argument("--accept", help="Behavior to assert independently (default same as goal)")
+    start.add_argument("--keep", action="append", default=[], metavar="BEHAVIOR",
+                       help="Require a regression test that passes before and after the change. Repeatable.")
+    start.add_argument("--from-run", metavar="ID",
+                       help="Offer a cancelled run's production diff to the developer as an untrusted draft")
     start.add_argument("--dry-run", action="store_true", help="Preview scope and budget offline")
     resume = add("resume", "Advance the current run with the original permissions and remaining budget.")
     for sub in (start, resume):
         sub.add_argument("--one", action="store_true", help="Advance one controller step at most")
+        sub.add_argument("--review-code", action="store_true",
+                         help="Stop after the developer's changes pass the original tests, before the tester")
     for name in ("status", "usage"):
         sub = add(name, "Show state and next actions." if name == "status" else "Inspect model consumption.",
                   historical=True)
@@ -71,7 +87,15 @@ def parser():
                              help="Also query current Codex account windows. May use the network, no generation.")
     limits = add("limits", "Query the current run's Codex account windows without resuming or generating.")
     limits.add_argument("--json", action="store_true", help="Print the bounded account observation as JSON")
-    add("history", "List local runs for this checkout.")
+    history = add("history", "List local runs for this checkout, newest update first.")
+    history.add_argument("--status", metavar="STATUS", help="Require this exact run status")
+    history.add_argument("--limit", type=_positive_integer, metavar="N", help="Show at most N runs")
+    history.add_argument("--json", action="store_true", help="Print JSON with unabridged objectives")
+    budget = add("budget", "Inspect token admission or explicitly increase this run's total.")
+    budget.add_argument("--tokens", type=_positive_integer, metavar="TOTAL",
+                        help="New total for this run, including charges already reserved")
+    add("revise", "Return the current candidate to the developer without merging.").add_argument(
+        "feedback", help="Describe the requested correction within the original goal and scope")
     add("diff", "Show plan, findings, verification and candidate patch.", historical=True)
     for name, description in (
         ("approve", "Review and authorize the displayed plan or merge in the private run repository."),
@@ -128,13 +152,29 @@ def _doctor(checkout, head, policy, goal):
     print("Ready. No generation. Provider quota is untested.")
 
 
-def _drive(engine, one):
+def _drive(engine, one, review_code=False):
     for _ in range(1 if one else 256):
         before = (engine.task or {}).get("phase", engine.state["phase"])
+        calls = engine.state["model_calls"]
         summary = engine.tick()
+        detail = ""
+        frame = engine.task or engine.state.get("discovery") or {}
+        activity = frame.get("context_activity")
+        if summary["model_calls"] > calls and activity and before == summary["phase"]:
+            round_info = activity[-1]
+            detail = f" | {round_info['kind']} round {frame['context_rounds']}"
+            if round_info["kind"] == "need_context":
+                detail += f" | files {round_info['files']}, searches {round_info['searches']}"
+        if summary["model_calls"] > calls and engine.store.token_budget is not None:
+            detail += f" | tokens left {engine.store.token_budget.report()['remaining']}"
         print(f"{summary['status']:<18} {before} -> {summary['phase']} | "
-              f"calls {summary['model_calls']}/{engine.policy['limits']['model_calls']}", flush=True)
+              f"calls {summary['model_calls']}/{engine.policy['limits']['model_calls']}{detail}", flush=True)
         if summary["status"] != "RUNNING" or summary["paused"]:
+            break
+        checkpoint = engine.policy.get("project_workflow", {}).get("review_code")
+        if (before == "verify" and summary["phase"] == "tester"
+                and (review_code or (checkpoint and not frame.get("frozen_tests")))):
+            print("Original tests passed. Inspect with agentctl diff before resuming independent checks.")
             break
     print_status(engine.root)
     return 0 if summary["status"] == "COMPLETED" else 2
@@ -143,14 +183,29 @@ def _drive(engine, one):
 def _start(project, args):
     doctor = args.command_name == "doctor"
     checkout, head, policy, goal, plan = project.inputs(
-        "Check project readiness" if doctor else args.objective, None if doctor else args.accept)
+        "Check project readiness" if doctor else args.objective, None if doctor else args.accept,
+        keep=() if doctor else args.keep)
     _describe(policy, plan.get("test_patterns"))
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0
+    draft = None
+    policy["project_workflow"]["review_code"] = args.review_code
+    if args.review_code:
+        print("Review    Stop after original tests, before requesting independent tests.")
+    if args.from_run is not None:
+        from .change_review import read_draft
+        draft = read_draft(project, args.from_run, policy, head, preview=args.dry_run)
+        policy["project_workflow"]["draft_digest"] = draft["digest"]
+        print("Draft    ", draft["run"], "| candidate", draft["head"])
+        print("Draft SHA-256", draft["digest"], "| patch bytes", len(draft["patch"].encode()))
+        print("Source changes for developer only", repr(draft["paths"]))
+        print("New run and budget. No prior approvals, evidence, tests or pending calls transfer.")
     print("Revision ", head)
     print("Objective", repr(goal["objective"]))
     print("Accept   ", repr(goal["items"][0]["acceptance"][0]["text"]))
+    for criterion in goal["items"][0]["acceptance"][1:]:
+        print("Preserve ", repr(criterion["text"]))
     print(plan_table(plan))
     if args.dry_run:
         return 0
@@ -161,7 +216,7 @@ def _start(project, args):
         print("No action taken.")
         return 0
     _doctor(checkout, head, policy, goal)
-    return _drive(project.start(policy, goal, head), args.one)
+    return _drive(project.start(policy, goal, head, draft=draft), args.one, args.review_code)
 
 
 def _execute(project, args):
@@ -173,15 +228,15 @@ def _execute(project, args):
     if op in ("doctor", "run"):
         return _start(project, args)
     if op == "history":
-        project.ready()
-        runs = project.home / "runs"
-        for path in sorted(runs.iterdir()) if runs.exists() else []:
-            if not (path / "state.json").exists():
-                continue
-            state = Store(project.root(path.name)).state
-            print(path.name, state["updated_at"], state["status"], repr(state["goal"]["objective"][:160]))
+        print_history(project.history(status=args.status, limit=args.limit), json_output=args.json)
         return 0
     root = project.root(getattr(args, "run_id", None))
+    if op == "budget":
+        from .project_budget import budget_command
+        return budget_command(root, args.tokens)
+    if op == "revise":
+        from .project_revision import revise
+        return revise(root, args.feedback)
     limits = None
     if op == "limits" or (op == "status" and args.limits):
         state = Store(root).state
@@ -205,7 +260,7 @@ def _execute(project, args):
         value = RunService(root).usage()
         print(json.dumps(value) if args.json else usage_table(value))
     elif op == "resume":
-        return _drive(Controller.resume(root), args.one)
+        return _drive(Controller.resume(root), args.one, args.review_code)
     elif op == "diff":
         return show_diff(root)
     elif op == "export":

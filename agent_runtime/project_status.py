@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import shlex
 
@@ -13,6 +14,14 @@ from .io import Closed
 from .observations import latest_completed
 from .store import Store
 from .usage import TOKEN_FIELDS, usage_report
+
+
+def print_history(records, *, json_output=False):
+    if json_output:
+        print(json.dumps(records))
+        return
+    for row in records:
+        print(row["run_id"], row["updated_at"], row["status"], repr(row["objective"][:160]))
 
 
 def _accounting(report):
@@ -66,6 +75,8 @@ def usage_table(report):
 
 
 def _next(state, decision, actions, root):
+    from .project_revision import can_revise
+
     enabled = {row["id"] for row in actions if row["enabled"]}
     if state["status"] == "COMPLETED":
         return "agentctl export <new-branch>  |  agentctl diff"
@@ -78,16 +89,23 @@ def _next(state, decision, actions, root):
         return "agent-control explain --state " + shlex.quote(str(root))
     if state["paused"] and "continue" in enabled:
         return "agentctl retry (confirm continue to unpause)"
+    revision = 'agentctl revise "correction"' if can_revise(state, root) else None
     if decision["approvable"]:
         alternate = "cancel" if decision["approval_purpose"] == "work-plan" else "reject"
-        return f"agentctl diff  |  agentctl approve  |  agentctl {alternate}"
+        options = ["agentctl diff", "agentctl approve", revision, "agentctl " + alternate]
+        return "  |  ".join(filter(None, options))
     if state["status"] in {"RUNNING", "WAITING_EXTERNAL"} and not state["paused"]:
-        return "agentctl resume" + ("  |  agentctl cancel" if "cancel" in enabled else "")
+        options = ["agentctl resume", revision, "agentctl cancel" if "cancel" in enabled else None]
+        return "  |  ".join(filter(None, options))
     commands = []
+    if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
+        commands.append("agentctl budget")
     if enabled.intersection({"reconcile-effect", "retry-effect", "reverify", "reconcile", "continue"}):
         commands.append("agentctl retry")
     elif any(a["id"] == "retry-effect" and "cooldown" in a["condition"] for a in actions):
         commands.append("agentctl retry --wait (explicit consent, possible additional charge)")
+    if revision:
+        commands.append(revision)
     if "replan" in enabled and code != "TOKEN_BUDGET_EXHAUSTED":
         from .planning import replan_minimum
         if state["model_calls"] + replan_minimum(state) <= state["policy"]["limits"]["model_calls"]:
@@ -153,6 +171,14 @@ def print_status(root, *, historical=False, limits=None):
             ("Phase", decision["phase"]), ("Model call limit", state["policy"]["limits"]["model_calls"])]
     if decision["head"]:
         rows.append(("Candidate", decision["head"]))
+    task = state.get("task")
+    if task:
+        rows.append(("Repairs", f"{task['repairs']} / {state['policy']['limits']['repairs']}"))
+        if task.get("phase") == "await_human":
+            rows.append(("Stopped at", task.get("resume_phase")))
+        for key, label in (("baseline", "Original tests"), ("candidate_evidence", "Candidate tests")):
+            if task.get(key):
+                rows.append((label, len(task[key]["junit"]["executed_identities"])))
     if state["status"] == "COMPLETED":
         task = latest_completed(state)
         rows.extend([("Verified local merge", task["merge_sha"]),
@@ -180,6 +206,7 @@ def print_status(root, *, historical=False, limits=None):
         budget = report.get("token_budget")
         if budget:
             rows.append(("Token admission", f"{budget['charged']} / {budget['limit']}"))
+            rows.append(("Remaining tokens", budget["remaining"]))
     except (Closed, ValueError, OSError) as exc:
         rows.append(("Usage unavailable", exc))
     if limits is not None:

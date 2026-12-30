@@ -97,11 +97,59 @@ Use `--one` to advance a single controller step. Each step makes at most one
 model request. Roles receive a bounded repository inventory or planned files
 and can request exact files, excerpts and searches.
 
+For a change across modules, describe what must still work. Each distinct
+`--keep` creates a separate compatibility criterion. For example, use the
+following instead of the simple run above.
+
+```bash
+agentctl run "Preserve explicit zero in the manifest reader and its CLI." \
+  --keep "Omitting replicas still returns one." \
+  --keep "Negative counts still produce a validation error." \
+  --review-code
+```
+
+The original suite runs before independent testing. With `--review-code`,
+the CLI stops in `RUNNING` at `tester` with exit code 2 before requesting
+independent tests. The setting survives interruption and `--one`. You can
+also use `resume --review-code` for just that invocation. Inspect the patch,
+then use `agentctl resume` to continue or request a correction first.
+
 ```bash
 agentctl status
 agentctl usage
 agentctl diff
 ```
+
+### Request a correction
+
+When status offers `revise`, give a specific correction inside the original
+goal and file permissions. For example, if the patch removes validation, use
+
+```bash
+agentctl revise "Restore the negative-count check. Keep the explicit zero fix."
+agentctl resume
+```
+
+Review the candidate and type `revise` to record the feedback. Enter defers.
+Run `resume` only after confirming the correction. A revision consumes a repair,
+retains the plan, existing charges and frozen independent tests, clears prior
+merge approval and sends feedback to the developer on resume. The corrected
+candidate must pass verification and review again. If a tester or reviewer
+request has an unknown outcome, the separate `revise-effect` confirmation
+retires it with its charge intact. A saved response needs reconciliation first.
+The controller checks for sufficient remaining model calls. Token estimates
+and provider availability may still limit progress.
+
+### Check the evidence and decide
+
+The tester and reviewers receive the changes to existing files. Large diffs
+are explicitly marked as samples of removed lines. Inspect the complete patch
+with `agentctl diff`. A planning scope with multiple files including existing
+code requires a new regression test even without `--keep`. Each new behavior
+needs an assertion failure on the original. Each preservation test must pass
+on the original. Both kinds must pass on the candidate and after merging.
+The controller checks test identities and outcomes. Review whether the
+assertions actually cover the intended behavior.
 
 A normal approval stop returns exit code 2 with `NEEDS_DECISION`. Read the
 status before deciding. Inspect the base, candidate, independent assertion
@@ -233,7 +281,9 @@ considering any upgrade. Never rewrite a runtime hash or edit a receipt.
 | Unknown model outcome | Use `agentctl retry` to inspect the available recovery. A present receipt requires reconciliation. A replacement needs explicit `retry-effect` consent and may incur another charge. |
 | Provider rate limit | Wait until the displayed local retry time. This does not guarantee quota renewal. Check provider availability before authorizing a replacement. |
 | Failed verification or exhausted technical retries | Resolve the cause and use `agentctl retry` if offered. It shows the exact action before asking for confirmation. Then resume. |
-| No calls or tokens left | The run limit is immutable. Cancel eligible unmerged work, review scope and start a new goal explicitly. A cancellation never refunds an unknown call. |
+| Unrelated edit or incomplete fix | Inspect `agentctl diff`. Use `agentctl revise "correction"` when offered and resume after confirming. |
+| Run token limit reached | Inspect `agentctl budget`. You can explicitly raise the total for this run. |
+| No calls or repairs left | Review the patch before cancelling eligible work. A new run can use a retained draft. Cancellation never refunds an unknown call. |
 | Changed controller | Keep the original installation for the active run or follow the [upgrade procedure](OPERATIONS.md). |
 
 The default is 24 model calls per goal, two repairs and medium risk.
@@ -241,6 +291,27 @@ The default is 24 model calls per goal, two repairs and medium risk.
 for unobserved work. Actual usage can exceed an estimate. Cached input is
 part of input. The table shows partial counter coverage and separates unknown
 outcomes from unsent requests, including runs without recorded calls.
+
+### Manage the cost of the current goal
+
+Planners receive a bounded selection of explicitly authorized filenames.
+Directory permissions do not preload entire trees. Developers can look up
+dependencies while keeping planned files when they fit. Repeated lookups
+without progress stop early. Extra context requests leave calls for the
+remaining route and, when configured, an estimated token allowance for those
+roles. Larger contexts, risk escalation and repairs may need more.
+
+```bash
+agentctl budget
+agentctl budget --tokens 500000
+```
+
+The second command asks for `increase 500000` to set the **new total** on an
+active local run that already has a token limit. Enter leaves it unchanged.
+This keeps every previous charge, the model call cap, role limits, remaining
+repairs, account quota and future project defaults intact. It can release a
+local token admission hold. It never retries an unknown request, approves a
+merge or contacts the model. Check `agentctl status` for the next action.
 
 In `agentctl usage`, **Reported tokens** adds observed input and output once.
 It excludes estimates. A missing input or output observation on a recorded
@@ -251,13 +322,45 @@ An observed zero stays visible. For example, 300 input tokens (including
 **Token admission** may be higher because it also reserves estimates.
 Use `agentctl usage --json` for the original structured counters. Treat it as private.
 
-`agentctl history` lists run IDs. Add `--run-id ID` to `status`, `usage`,
+### Find a run or recover a draft
+
+```bash
+agentctl history --limit 5
+agentctl history --status BLOCKED_POLICY --limit 3 --json
+```
+
+History filters by exact status before limiting, newest update first, then
+ascending run ID. Its private JSON array includes only `run_id`, `updated_at`,
+`status` and the full `objective`. Text previews use the first 160 characters.
+Add `--run-id ID` to `status`, `usage`,
 `diff` or `export` to select an earlier run. The state directory defaults to
 `~/.local/state/agentctl/`, keyed by the absolute checkout path. Keep
 `XDG_STATE_HOME` and the checkout path stable. The directory includes source
 snapshots, prompts and private evidence. Reconfigure with `init --replace`
 and all desired settings. Existing runs retain their original policy.
 One unfinished run is allowed per project directory.
+
+If a controller upgrade or an exhausted call limit prevents continuation,
+inspect the old diff before retiring anything. Preview a fresh run against
+the same clean checkout, branch and base using the new controller.
+
+```bash
+agentctl run "Describe the goal again" --from-run "$old_run_id" --dry-run
+```
+
+Set `old_run_id` to the full ID from history. A preview can read an active
+unmerged candidate without changing either run. If you choose to retire
+the old run, use its **original** controller for `agentctl cancel` and read
+the cost warning before confirming. Only an owner-cancelled candidate with
+matching retained refs and permitted paths can supply a draft to a new run.
+Repeat the preview and compare the candidate and draft fingerprints. Then
+replace `--dry-run` with `--review-code` and confirm `run` if desired.
+
+The new run starts from the original base with a fresh budget. Only the
+developer receives the old production patch as an untrusted suggestion.
+Tests, pending calls, approvals, private prompts and evidence do not transfer.
+Drafts must fit the full patch allowance of 18,000 JSON-encoded bytes.
+An oversized draft can be left out. A draft cannot authorize an edit.
 
 The installed `agent-control` and checkout `./scripts/agentctl run <command>`
 still support the [explicit policy and state interface](OPERATIONS.md) for

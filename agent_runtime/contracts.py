@@ -106,6 +106,11 @@ TOKEN_SCHEMA = obj({
 })
 POLICY_SCHEMA["properties"]["limits"]["properties"]["tokens"] = TOKEN_SCHEMA
 POLICY_SCHEMA["properties"]["context_mode"] = enum("indexed")
+# Project CLI options are bound to the reviewed policy. An indexed advanced
+# run need not adopt project-specific test rules or prompt layout.
+PROJECT_WORKFLOW = obj({"review_code": {"type": "boolean"}})
+PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
+POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
     "reference": text(1000, 1), "timeout": integer(1, 60)},

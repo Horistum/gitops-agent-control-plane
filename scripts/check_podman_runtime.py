@@ -68,17 +68,33 @@ def check_project_commands(root, product, image):
 
     selection = prepare_focused_suite(product)
     original = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
-    invoke("init", "--allow", "app.py", "--provider-policy", profile_path, *selection)
+    invoke("init", "--allow", "app.py", "--provider-policy", profile_path, "--tokens", "320000", *selection)
     if "Original tests 2 | failures 0 | errors 0" not in invoke("doctor"):
         raise SystemExit("Expected both selected test modules in the baseline")
-    invoke("run", "Return two from value()", answer="run\n", expected=2)
+    invoke("run", "Return two from value()", "--review-code", answer="run\n", expected=2)
+    first = json.loads(invoke("status", "--json"))
+    if first["phase"] != "tester":
+        raise SystemExit("Code review did not stop before independent testing")
+    invoke("budget", "--tokens", "350000", answer="increase 350000\n")
+    if json.loads(invoke("usage", "--json"))["token_budget"]["limit"] != 350000:
+        raise SystemExit("Owner budget increase did not survive process restart")
+    invoke("resume", expected=2)
     if json.loads(invoke("status", "--json"))["status"] != "NEEDS_DECISION":
         raise SystemExit("Project did not stop for review")
     if "return 2" not in invoke("diff"):
         raise SystemExit("Missing candidate diff")
+    reviewed = json.loads(invoke("status", "--json"))
+    invoke("revise", "Recheck the value change and keep the interface.", answer="revise\n")
+    invoke("resume", expected=2)
+    revised = json.loads(invoke("status", "--json"))
+    if revised["status"] != "NEEDS_DECISION" or revised["head"] == reviewed["head"]:
+        raise SystemExit("Owner correction did not produce a fresh, reviewable candidate")
     invoke("approve", answer="approve\n")
     invoke("resume")
     result = json.loads(invoke("status", "--json"))
+    history = json.loads(invoke("history", "--status", "COMPLETED", "--limit", "1", "--json"))
+    if [row["run_id"] for row in history] != [first["run_id"]]:
+        raise SystemExit("Completed run missing from local history")
     invoke("export", "review/result")
     if (result["status"] != "COMPLETED" or not result["merge_sha"]
             or result["merge_sha"] != subprocess.check_output(

@@ -15,6 +15,10 @@ from .prompts import SHARED_INSTRUCTIONS, codex_request
 from .diagnostics import command_failure, safe_text
 
 REVIEW_EVIDENCE = (
+    " When retrieval.change_review is present, compare each changed hunk against the requested behavior "
+    "and the original implementation. Identify removed behavior, including diagnostics and recovery paths. "
+    "A writable file is not permission to change unrelated behavior. Report scope drift as a medium or "
+    "higher scope finding with exact location and correction. A truncated diff cannot prove preservation."
     " For ready, include exactly one acceptance_evidence row per criterion_id. Cite the applicable "
     "controller observations and changed source. Use covered for demonstrated candidate criteria and "
     "deferred for integration or postmerge criteria. Report a current gap with a concrete finding and "
@@ -42,9 +46,13 @@ ROLE_INSTRUCTIONS = {
         "authority later in the pipeline, not yours to plan into working_set. Describe needed test "
         "coverage in verification steps or findings instead of adding its file path."
     ),
-    "test_design": "Design independent executable scenarios for every test criterion before implementation.",
+    "test_design": ("Design independent executable scenarios for every test criterion before implementation. "
+                    "If retrieval.require_new_regression is true, include a neighboring behavior to preserve."),
     "chief_plan": "Assess the plan, scope, test design and risks against the owner's goal. Reject gaps.",
-    "developer": "Implement the bounded plan using complete file edits and exact prior content hashes.",
+    "developer": ("Implement the bounded plan using complete file edits and exact prior content hashes. "
+                  "Keep unrelated code byte-for-byte unchanged. Never reconstruct omitted file contents. "
+                  "If a prior draft is supplied, use only parts justified by the current goal. "
+                  "Resolve owner correction feedback within existing authority."),
     "tester": (
         "Propose independent executable tests for the controller to run next. Return ready with complete "
         "new files under authority.test_paths and bindings when the proposal is ready to execute. "
@@ -57,6 +65,11 @@ ROLE_INSTRUCTIONS = {
         "Bind each behavior criterion to at least one new_behavior test. Bind every intended assertion failure "
         "on base as new_behavior. Those tests must pass on candidate. A regression must pass on both. "
         "Use only regression for compatibility and no bindings for other criterion kinds. "
+        "When retrieval.require_new_regression is true, add a separate test of existing behavior most "
+        "at risk from the changed hunks, bound as regression even if the only criterion is behavioral. "
+        "Inspect deleted lines in retrieval.change_review. Never bind an existing baseline test. "
+        "Exercise public entry points. Assert the result before parsing optional output so an unsupported "
+        "feature on the original fails by assertion, not a harness error. "
         "If there are no executable criteria, return empty edits and bindings. "
         "After a rejected independent_baseline, use the test mismatch feedback to submit a complete replacement."
     ),

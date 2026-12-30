@@ -17,6 +17,7 @@ from .authorization import risk_exceeded
 from .git import GitRepository, RejectedEdit
 from .github import GitHub
 from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_json
+from .project_context import compact_memory, is_project, project_seeds, protect_delivery, read_sources
 from .reasoning import Reasoning
 from .store import Store, authority_hash, runtime_fingerprint, validate_authority
 from .token_budget import TokenBudget
@@ -178,9 +179,16 @@ class Controller:
             # Read the architect's exact set from the role's own Git revision.
             # An explicit request on a later turn takes priority over this seed.
             retained = task.get("working_set", [])
+        project = is_project(self.state)
+        maximum = limits["context_bytes"]
+        if project:
+            retained, maximum = project_seeds(self.policy, task, phase, previous, retained)
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
-        sources = self.repo.context(task["head"], paths, limits["context_bytes"])
+        if project:
+            sources, omitted = read_sources(self.repo, task["head"], paths, omitted, maximum)
+        else:
+            sources = self.repo.context(task["head"], paths, maximum)
         if indexed:
             # Excerpts may still be useful when the whole file was omitted.
             sources = {k: v for k, v in sources.items() if not v.get("excerpt")
@@ -199,6 +207,11 @@ class Controller:
         if self.policy["reasoning"].get("worker") is not None:
             from .worker import binding
             payload["worker_binding"] = binding(self, task, phase)
+        if project:
+            from .change_review import add_review_context
+            payload["memory"] = compact_memory(previous, sources)
+            add_review_context(self, payload)
+            protect_delivery(self, payload)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")
         try:
@@ -229,7 +242,7 @@ class Controller:
             facts=task.get("external_facts", {}),
             turn_id=str(task["turn"]))
         if output["verdict"] == "need_context":
-            requested_context(self, task, phase, output)
+            requested_context(self, task, phase, output, repeat_limit=1 if project else 2)
             return None
         task["requested_files"], task["context_rounds"] = [], 0
         task.pop("context_activity", None)

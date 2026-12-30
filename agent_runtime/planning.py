@@ -7,10 +7,11 @@ from .paths import LEGACY
 from .verification import validate_selectors
 
 
-def workflow_path(*, risk="low", adaptive=True, critical=False, challenge=False):
-    """Derive the normal route from the actual reducer, never a second graph."""
-    frame = {"phase": "baseline", "risk": risk, "adaptive": adaptive,
-             "critical": critical, "challenge": challenge}
+def workflow_path(*, risk="low", adaptive=True, critical=False, challenge=False,
+                  start="baseline", return_phase=None):
+    """Derive the normal or remaining route directly from the workflow reducer."""
+    frame = {"phase": start, "risk": risk, "adaptive": adaptive,
+             "critical": critical, "challenge": challenge, "return_phase": return_phase}
     phases = []
     for _ in range(64):
         phase = frame["phase"]

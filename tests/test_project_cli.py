@@ -189,6 +189,38 @@ class ProjectTests(unittest.TestCase):
             self.assertTrue(Store(root).state["paused"])
             dispatch.assert_not_called()
 
+    def test_revise_requires_confirmation_and_fresh_approval_for_the_corrected_commit(self):
+        self.isolated_test_peer()
+        self.invoke(*self.setup, "--risk", "low")
+        original = self.invoke("run", "Return two", answer="run", expected=2)
+        self.assertIn("NEEDS_DECISION", original)
+        service = RunService(self.project.root())
+        old = service.decision()
+        note = "Add a comment documenting the checked behavior."
+        self.assertIn("No action", self.invoke("revise", note))
+        # Losing the active pointer during confirmation must stop the action.
+        pointer = self.project.current
+        saved = pointer.with_suffix(".saved")
+
+        def move_pointer(_):
+            pointer.rename(saved)
+            return "revise"
+
+        with patch("builtins.input", side_effect=move_pointer), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            self.assertEqual(main(["revise", note, "--product", str(self.product)]), 2)
+        saved.rename(pointer)
+        self.assertEqual(service.decision(), old)
+        self.assertIn("agentctl resume", self.invoke("revise", note, answer="revise"))
+        self.assertEqual(service.decision()["phase"], "developer")
+        self.assertIn("Cannot approve", self.invoke("approve", answer="approve", expected=2))
+        self.assertIn("NEEDS_DECISION", self.invoke("resume", expected=2))
+        self.assertNotEqual(service.decision()["head"], old["head"])
+        diff = self.invoke("diff")
+        self.assertIn(note, diff)
+        self.assertIn("+# Rechecked after feedback", diff)
+        self.invoke("approve", answer="approve")
+        self.assertIn("Verified local merge", self.invoke("resume"))
+
     def test_end_to_end_and_historical_export_with_unchanged_source(self):
         self.isolated_test_peer()
         self.invoke(*self.setup, "--tokens", "600000")

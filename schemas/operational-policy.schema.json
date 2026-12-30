@@ -601,6 +601,23 @@
       "enum": [
         "indexed"
       ]
+    },
+    "project_workflow": {
+      "type": "object",
+      "properties": {
+        "review_code": {
+          "type": "boolean"
+        },
+        "draft_digest": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "review_code"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [

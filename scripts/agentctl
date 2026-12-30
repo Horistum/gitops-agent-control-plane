@@ -16,7 +16,13 @@ Usage: scripts/agentctl <command> [args...]
        --test-pattern GLOB  Select unittest filenames. Repeat to combine patterns.
   doctor                 Check the provider and run original tests without generation
   run "goal"             Deliver a bounded change in a private local repository
+       --keep "behavior"   Require tests preserving existing behavior (repeatable)
+       --review-code       Stop before independent testing to inspect or revise
+       --from-run ID       Reuse a previous source diff as a draft in a fresh run
   status | usage | history    Inspect runs, costs and next steps
+       history --status STATUS --limit N --json    Filter recent runs
+  budget [--tokens TOTAL]   Inspect or increase this run's token budget
+  revise "feedback"      Request corrections before merging
   limits | status --limits    Query current Codex limits without generation
   diff | approve | reject     Review and decide in the terminal
   resume | retry | replan | cancel    Continue or recover a run
@@ -84,7 +90,7 @@ main() {
         *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
       esac
       ;;
-    status|usage|limits|history|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
+    status|usage|limits|history|budget|revise|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
       exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)
