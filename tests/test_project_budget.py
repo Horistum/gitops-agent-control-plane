@@ -122,6 +122,10 @@ class ProjectBudgetTests(unittest.TestCase):
         self.assertEqual(engine.tick()["phase"], "architect")
         hold = engine.tick()
         self.assertEqual(hold["diagnostic"]["code"], "TOKEN_BUDGET_EXHAUSTED")
+        status = self.invoke("status")
+        self.assertIn("agentctl budget", status)
+        self.assertIn("agentctl cancel", status)
+        self.assertNotIn("agentctl replan", status)
         before = engine.state
         charge = engine.store.token_budget.report()["charged"]
         self.assertGreater(charge, 0)

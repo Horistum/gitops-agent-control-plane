@@ -116,7 +116,8 @@ class ProjectTests(unittest.TestCase):
             self.assertNotIn("codex_limits", local)
             text = self.invoke("status")
             for part in ("turn.failed | structured field", "429", "Limit type unknown", "Local retry after",
-                         "Bounded retry hint", "240 seconds", "retry --wait"):
+                         "Bounded retry hint", "240 seconds", "retry --wait", "agentctl cancel",
+                         "Local cooldown expiry does not establish quota renewal"):
                 self.assertIn(part, text)
             self.assertNotIn("PRIVATE_CLI", text)
             self.assertIn("Unknown outcomes", self.invoke("usage"))

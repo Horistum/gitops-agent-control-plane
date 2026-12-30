@@ -21,11 +21,22 @@ def answer(payload):
     if phase == "tester":
         assert "return 2" in payload["sources"]["app.py"]["content"]
     result = proposal(dict(payload, task=dict(task, context=["app.py"])))
+    preserved = [row for row in payload["criteria"] if row["kind"] == "compatibility"]
+    if phase == "test_design":
+        result["scenarios"].extend(dict(criterion_id=row["id"], description=row["text"]) for row in preserved)
     if phase == "tester":
         path, = payload["authority"]["test_paths"]
         result["edits"][0]["path"] = path
         if "Python unittest discovery" in task_description(payload):
             result["bindings"][0]["test_id"] = Path(path).stem + "." + result["bindings"][0]["test_id"]
+        if preserved:
+            criterion, = preserved
+            assert criterion["text"] == "value() still returns an integer."
+            result["edits"][0]["content"] += (
+                "    def test_return_type(self):\n"
+                "        self.assertIs(type(value()), int)\n")
+            identity = result["bindings"][0]["test_id"].rsplit(":", 1)[0] + ":test_return_type"
+            result["bindings"].append(dict(criterion_id=criterion["id"], test_id=identity, mode="regression"))
     return result
 
 

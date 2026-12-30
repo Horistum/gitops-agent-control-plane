@@ -71,7 +71,8 @@ def check_project_commands(root, product, image):
     invoke("init", "--allow", "app.py", "--provider-policy", profile_path, "--tokens", "320000", *selection)
     if "Original tests 2 | failures 0 | errors 0" not in invoke("doctor"):
         raise SystemExit("Expected both selected test modules in the baseline")
-    invoke("run", "Return two from value()", "--review-code", answer="run\n", expected=2)
+    invoke("run", "Return two from value()", "--keep", "value() still returns an integer.",
+           "--review-code", answer="run\n", expected=2)
     first = json.loads(invoke("status", "--json"))
     if first["phase"] != "tester":
         raise SystemExit("Code review did not stop before independent testing")
@@ -81,8 +82,9 @@ def check_project_commands(root, product, image):
     invoke("resume", expected=2)
     if json.loads(invoke("status", "--json"))["status"] != "NEEDS_DECISION":
         raise SystemExit("Project did not stop for review")
-    if "return 2" not in invoke("diff"):
-        raise SystemExit("Missing candidate diff")
+    diff = invoke("diff")
+    if "return 2" not in diff or "new behavior 1 | preserved behavior 1" not in diff:
+        raise SystemExit("Missing candidate diff or independent behavior checks")
     reviewed = json.loads(invoke("status", "--json"))
     invoke("revise", "Recheck the value change and keep the interface.", answer="revise\n")
     invoke("resume", expected=2)
@@ -102,7 +104,8 @@ def check_project_commands(root, product, image):
             or original != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=product)):
         raise SystemExit("Verified branch export changed the checkout or lost the result")
-    print("Verified project CLI, indexed discovery, focused unittest, approval, resume and local export.")
+    print("Verified project CLI, focused unittest, regression binding, budget increase, revision, "
+          "fresh approval, history and local export.")
 
 
 def main():
