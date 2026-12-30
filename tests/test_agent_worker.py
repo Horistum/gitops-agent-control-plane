@@ -11,10 +11,34 @@ from unittest.mock import patch
 from agent_worker import AppServerWorker, SourceBroker, WorkerError, WorkerIndeterminate
 from agent_worker.capabilities import inspect_cli
 from agent_worker.protocol import atomic, exclusive_lock, fingerprint, source_identity
+from agent_worker.transport import validate_config, worker_config
 
 FIXTURE = Path(__file__).parent / "fixtures" / "worker_app_server.py"
 SCHEMA = {"type": "object", "properties": {"verdict": {"type": "string", "enum": ["ready"]},
     "edits": {"type": "array", "items": {"type": "object"}}}, "required": ["verdict", "edits"], "additionalProperties": False}
+
+class WorkerConfigTests(unittest.TestCase):
+    def test_model_hooks_are_empty_and_bound_to_the_reviewed_version(self):
+        old, new = "codex-cli 0.153.4", "codex-cli 0.180.0"
+        legacy = worker_config(old)["hooks"]
+        extended = {**legacy, "PreModelRequest": [], "PostModelRequest": []}
+        self.assertNotIn("PreModelRequest", legacy)
+        self.assertEqual(worker_config(new)["hooks"], extended)
+        config = {}
+        for key, value in worker_config(new).items():
+            parts = key.split(".")
+            section = config
+            for name in parts[:-1]:
+                section = section.setdefault(name, {})
+            section[parts[-1]] = value
+        validate_config({"config": config}, new)
+        validate_config({"config": {**config, "hooks": legacy}}, old)
+        for version, hooks in ((old, extended), (new, legacy), (new, {**extended, "Unknown": []}),
+                               (new, {**extended, "PreModelRequest": [1]}),
+                               (new, {**extended, "PostModelRequest": False})):
+            with self.subTest(version=version, hooks=hooks), self.assertRaisesRegex(WorkerError, "hooks"):
+                validate_config({"config": {**config, "hooks": hooks}}, version)
+
 
 class WorkerTests(unittest.TestCase):
     def setUp(self):

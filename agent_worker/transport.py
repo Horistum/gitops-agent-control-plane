@@ -21,8 +21,16 @@ CONFIG = {"forced_login_method": "chatgpt", "model_provider": "openai", "approva
 FORBIDDEN_ITEMS = {"commandExecution", "fileChange", "mcpToolCall", "webSearch", "collabAgentToolCall",
                    "imageGeneration", "localShellCall", "computerUse", "browserUse"}
 
+
+def worker_config(version):
+    """Disable every reviewed hook, including both model hooks added by 0.180.0."""
+    if version == "codex-cli 0.180.0":
+        return {**CONFIG, "hooks": {**CONFIG["hooks"], "PreModelRequest": [], "PostModelRequest": []}}
+    return CONFIG
+
+
 def informational_notification(message):
-    """Validate only the inert notice shapes in the pinned 0.153.4 schema.
+    """Validate only the inert notice shapes shared by the reviewed schemas.
 
     Startup notices can race config/read responses. They neither authorize a
     tool nor replace the effective configuration and permission checks.
@@ -166,10 +174,10 @@ def _lookup(config, dotted):
         current = current[part]
     return current
 
-def validate_config(result):
+def validate_config(result, version):
     config = result.get("config") if isinstance(result, dict) else None
     if not isinstance(config, dict): raise WorkerError("App-server did not expose effective configuration")
-    for key, expected in CONFIG.items():
+    for key, expected in worker_config(version).items():
         actual = _lookup(config, key)
         if key == "permissions.worker_broker.filesystem" and isinstance(actual, dict):
             actual = {name: value for name, value in actual.items() if not (name == "glob_scan_max_depth" and value is None)}
@@ -185,7 +193,7 @@ def validate_permissions(profiles):
 
 
 def validate_home(home):
-    # app-server 0.153.4 does not implement exec's --ignore-user-config or
+    # Neither reviewed app-server implements exec's --ignore-user-config or
     # --ignore-rules. Require an owner-managed auth/session home with no code,
     # plugin, instruction or configuration ingress. Do not copy/read auth.json.
     home = Path(home)
@@ -288,14 +296,15 @@ class AppServerWorker:
             env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "SSL_CERT_DIR") if key in os.environ}
             env.update(HOME=str(cwd), CODEX_HOME=str(self.home), NO_COLOR="1")
             argv = self.argv + ["app-server", "--strict-config", "--stdio"]
-            for key, value in CONFIG.items(): argv += ["-c", key + "=" + json_value(value)]
+            version = self.profile["codex_version"]
+            for key, value in worker_config(version).items(): argv += ["-c", key + "=" + json_value(value)]
             connection = _Connection(argv, cwd, env, self.profile)
             dispatched = False
             try:
                 connection.request("initialize", {"clientInfo": {"name": "controller_worker", "version": "1"},
                     "capabilities": {"experimentalApi": True}})
                 connection.send({"method": "initialized", "params": {}})
-                validate_config(connection.request("config/read", {"includeLayers": False}))
+                validate_config(connection.request("config/read", {"includeLayers": False}), version)
                 profiles = connection.request("permissionProfile/list", {"cwd": str(cwd)})
                 validate_permissions(profiles)
                 params = {"cwd": str(cwd), "approvalPolicy": "never", "permissions": "worker_broker"}
