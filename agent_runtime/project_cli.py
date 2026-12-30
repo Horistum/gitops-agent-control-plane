@@ -105,9 +105,10 @@ def parser():
     limits = add("limits", "Check Codex limits online after init or on the current run. No generation.")
     limits.add_argument("--json", action="store_true", help="Print the bounded account observation as JSON")
     history = add("history", "List local runs for this checkout, newest update first.")
-    history.add_argument("--status", metavar="STATUS", help="Require this exact run status")
+    history.add_argument("--status", action="append", metavar="STATUS", help="Match any repeated exact status")
+    history.add_argument("--usage", action="store_true", help="Show reported consumption and totals, excluding objectives")
     history.add_argument("--limit", type=_positive_integer, metavar="N", help="Show at most N runs")
-    history.add_argument("--json", action="store_true", help="Print JSON with unabridged objectives")
+    history.add_argument("--json", action="store_true", help="Print JSON with full objectives or usage totals")
     budget = add("budget", "Inspect token admission or explicitly increase this run's total.")
     budget.add_argument("--tokens", type=_positive_integer, metavar="TOTAL",
                         help="New total for this run, including existing reservations. Role caps stay fixed.")
@@ -243,6 +244,8 @@ def _start(project, args):
         print("Related tests", ", ".join(map(repr, plan["related_tests"])) or "(none)")
     from .project_edits import scoped_provider
     print("Source edits", "planned regions" if scoped_provider(policy) else "whole files (legacy adapter)")
+    if policy["project_workflow"].get("architect_consultation"):
+        print("Recovery  Chief architect consultation for blocked roles within existing limits")
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0
@@ -312,7 +315,17 @@ def _execute(project, args):
     if op in ("doctor", "run"):
         return _start(project, args)
     if op == "history":
-        print_history(project.history(status=args.status, limit=args.limit), json_output=args.json)
+        if args.usage:
+            from .project_usage import history_output
+            try:
+                rows = project.history(status=args.status, limit=args.limit, usage=True)
+                output = history_output(rows, json_output=args.json)
+            except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError, OverflowError):
+                # Private state, provider metadata and file names are not diagnostics.
+                raise Closed("Unable to validate selected history usage evidence.") from None
+            print(output)
+        else:
+            print_history(project.history(status=args.status, limit=args.limit), json_output=args.json)
         return 0
     if op == "limits":
         # A broken pointer or invalid run must never silently select a different account.

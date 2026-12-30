@@ -87,7 +87,11 @@ def project_seeds(policy, task, phase, previous, retained, *, repo=None, objecti
         from .project_test_sources import SEED_BYTES, test_sources
         # A Codex turn is ephemeral. Each must see the actual test conventions
         # and public implementation together, even following a narrow search.
-        fixtures = test_sources(repo, policy, task, objective=objective, policy_hash=policy_hash)
+        # The controller already pins the complete first test module on each
+        # supplement turn. Prefer this live fixture to speculative examples.
+        supplemental = phase == "tester" and task.get("supplement")
+        fixtures = [] if supplemental else test_sources(
+            repo, policy, task, objective=objective, policy_hash=policy_hash)
         working = task.get("working_set", [])
         # Scoped designs receive excerpts of the working set. Read-only
         # dependencies and fixture references cannot broaden those regions.
@@ -117,18 +121,9 @@ def project_seeds(policy, task, phase, previous, retained, *, repo=None, objecti
 
 
 def read_sources(repo, head, paths, omitted, maximum, *, observed=None):
-    """Do not spend a second slot or byte allowance on text already supplied in full."""
-    sources = repo.context(head, paths, maximum)
-    if omitted or any(row.get("omitted") for row in sources.values()):
-        # Only repack under pressure. A range is a useful fallback when the
-        # whole file did not fit. Preserve explicit order for remaining paths.
-        duplicates = {q for q, row in sources.items() if row.get("excerpt")
-                      and "content" in sources.get(q.rsplit("#L", 1)[0], {})}
-        if duplicates:
-            ordered = [q for q in paths if q not in duplicates] + omitted
-            size = len(paths)
-            sources = repo.context(head, ordered[:size], maximum)
-            omitted = ordered[size:]
+    """Pack each Git line once while retaining all successfully supplied evidence."""
+    from .project_windows import read_windows
+    sources, omitted = read_windows(repo, head, paths, omitted, maximum)
     if observed:
         # A displaced target is an omission in this input. Do not overwrite
         # the checkpoint used to validate an earlier observation of that blob.
@@ -184,11 +179,9 @@ def lookup_stalled(task, previous, sources):
         return False
     # Give a first miss one chance to select another path or a smaller excerpt.
     # A repeated read of supplied text can go directly to the decision turn.
+    from .project_windows import supplied
     requested = task.get("requested_files", [])
-    return len(activity) > 1 or bool(requested and all(
-        sources.get(q, {}).get("content") or
-        ("#L" in q and sources.get(q.rsplit("#L", 1)[0], {}).get("content"))
-        for q in requested))
+    return len(activity) > 1 or bool(requested and all(supplied(q, sources) for q in requested))
 
 
 def downstream_roles(state, phase):
@@ -196,6 +189,11 @@ def downstream_roles(state, phase):
     policy = state["policy"]
     task = state.get("task") or {}
     item, = state["goal"]["items"]
+    # A consultation borrows chief_plan for one call. It does not replace
+    # the original blocked role, or a later mandatory chief plan review.
+    resume = (task.get("consultation") or {}).get("role") if phase == "chief_plan" else None
+    if resume:
+        phase = resume
     carried = state.get("carried_risks", {}).get(item["id"], "low")
     route = workflow_path(
         start="baseline" if phase == "discovery" else phase,
@@ -204,22 +202,42 @@ def downstream_roles(state, phase):
         critical=task.get("critical", False), return_phase=task.get("risk_gate_return"))
     frozen = task.get("frozen_tests") or state.get("carried_tests", {}).get(item["id"])
     extra = task.get("supplement") or state.get("carried_checks", {}).get(item["id"], {}).get("supplement")
-    return [role for role in route[1:] if role in ROLE_SCHEMAS and (role != "tester" or not frozen or extra)]
+    remaining = route if resume else route[1:]
+    return [role for role in remaining if role in ROLE_SCHEMAS and (role != "tester" or not frozen or extra)]
 
 
-def reserve_request(state, role):
+def reserve_request(state, role, *, consultation=False):
     """Use the same goal, instructions and role schema in planning and follow-up protection."""
+    from .change_review import REVIEW_ROLES
+    from .project_checks import add_contract
+    from .project_consult import can_consult
     from .project_edits import scoped_provider
     from .prompts import project_profile
     payload = {"phase": role, "goal": state["goal"]}
     if is_project(state):
+        task = state.get("task") or {}
+        if not task and state.get("carried_tests"):
+            key = state["goal"]["items"][0]["id"]
+            task = dict(state.get("carried_checks", {}).get(key, {}),
+                        frozen_tests=state["carried_tests"].get(key))
         retrieval = dict(project_profile(state["policy"]))
         if role in {"architect", "developer"} and scoped_provider(state["policy"]):
             retrieval["edit_protocol"] = "regions/v1"
+        if consultation:
+            issue = task["consultation"]
+            retrieval["architect_consultation"] = dict(issue=issue, routes={"ready": issue["role"]})
+        elif can_consult(state["policy"], task, role):
+            retrieval["can_consult"] = True
         if retrieval:
             payload["retrieval"] = retrieval
-        from .project_checks import add_contract
-        add_contract(state, payload)
+        add_contract(dict(state, task=task), payload)
+        frozen = task.get("frozen_tests") or {}
+        if ((role in REVIEW_ROLES and frozen.get("checks"))
+                or (role == "tester" and task.get("supplement"))):
+            # These bytes already exist and must be read in full. Charge
+            # their actual JSON representation in each role's minimum.
+            payload["sources"] = {edit["path"]: {"content": edit["content"]}
+                                  for edit in frozen.get("edits", []) if "content" in edit}
     return provider_request(payload)
 
 
@@ -229,7 +247,7 @@ def reserve_tokens(ledger, state, phase):
 
 
 def protect_delivery(engine, payload, previous):
-    """Keep optional lookups from consuming the final verification and review calls."""
+    """Leave a minimum budget for the remaining route before every fresh dispatch."""
     state = engine.state
     retrieval = payload["retrieval"]
     key = "context_followups_remaining"
@@ -252,7 +270,7 @@ def protect_delivery(engine, payload, previous):
     )
     limits = engine.policy["limits"]
     optional = {}
-    if not previous and phase in {"developer", "test_design"}:
+    if phase == "developer" or (phase == "test_design" and not previous):
         from .project_handoff import shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
         optional = shared_sources(engine, payload)
@@ -270,8 +288,8 @@ def protect_delivery(engine, payload, previous):
         payload["sources"].update((q, row) for q, row in optional.items() if q in original["sources"])
         limit_followups(saved)
         return
-    extra = payload["task"].get("context_rounds", 0) > 0
-    reserved = len(downstream_roles(state, phase))
+    later = downstream_roles(state, phase)
+    reserved = len(later)
     spare = limits["model_calls"] - state["model_calls"] - 1 - reserved
     if spare < 0:
         raise Closed(f"Insufficient model calls for {phase} and the remaining route. "
@@ -285,7 +303,8 @@ def protect_delivery(engine, payload, previous):
     report = ledger.report()
     remaining = report["remaining"]
     current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
-    reserve = reserve_tokens(ledger, state, phase)
+    floors = [(role, ledger.estimate(reserve_request(state, role))) for role in later]
+    reserve = sum(cost for role, cost in floors)
     cap = report["by_role"][phase] if phase in limits["tokens"]["limits"] else None
     available = remaining - reserve
     if cap is not None:
@@ -308,11 +327,20 @@ def protect_delivery(engine, payload, previous):
     if cap is not None and current > cap["remaining"]:
         # The ledger reports the immutable role cap before the run cap.
         return
+    for role, cost in floors:
+        if role in limits["tokens"]["limits"] and cost > report["by_role"][role]["remaining"]:
+            balance = report["by_role"][role]["remaining"]
+            raise BudgetExceeded(
+                f"Cannot start {phase}. Later role {role} needs about {cost} tokens, "
+                f"its role balance is {balance}.",
+                code="TOKEN_BUDGET_EXHAUSTED",
+                details=dict(scope="role", role=role, estimated=cost, remaining=balance,
+                             deferred_by=phase))
     needed = current + reserve
-    if extra and needed > remaining:
+    if needed > remaining:
         raise BudgetExceeded(
-            f"Extra {phase} context would use the delivery reserve. Estimated {needed} including "
-            f"{reserved} later roles, remaining {remaining}.",
+            f"Cannot start {phase}. Estimated {current} for this request plus {reserve} "
+            f"for {reserved} later roles, total {needed}, remaining {remaining}.",
             code="TOKEN_BUDGET_EXHAUSTED",
             details=dict(scope="run", role=phase, estimated=needed, remaining=remaining,
                          delivery_reserve=reserve))

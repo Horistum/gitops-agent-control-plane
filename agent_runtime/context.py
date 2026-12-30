@@ -191,6 +191,14 @@ def _feedback(row, phase):
 
 def role_view(task, phase):
     """Project only role data. Full records remain authoritative in private state."""
+    if phase == "chief_plan" and task.get("consultation"):
+        # No cross-review conclusions or private proposal bodies in the referral.
+        keys = ("id", "attempt", "turn", "phase", "head", "base", "spec_hash", "risk", "repairs",
+                "resume_phase", "hold_kind", "approvable", "retryable")
+        result = {key: task[key] for key in keys if key in task}
+        result["plan"] = _sample(task.get("plan", []), 2500)
+        result["working_set"] = _sample(task.get("working_set", []), 2500)
+        return result
     fields = ("id", "goal_id", "goal_hash", "phase", "base", "head", "spec_hash", "risk", "context",
               "attempt", "repairs", "turn", "context_rounds", "working_set", "critical", "completed_phases",
               "requested_files", "search_results", "external_facts", "production_head", "candidate_critical_paths",

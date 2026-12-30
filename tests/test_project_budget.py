@@ -117,11 +117,22 @@ class ProjectBudgetTests(unittest.TestCase):
         self.assertEqual(engine.store.token_budget.report()["limit"], 500000)
 
     def test_active_task_release_preserves_attempt_receipts_and_prior_charges(self):
-        engine = self.start(20000)
-        self.assertEqual(engine.tick()["phase"], "baseline")
+        # A first pass fits at admission. A larger than expected response
+        # leaves enough for the architect alone, but no longer the full route.
+        engine = self.start(120000)
+        execute = engine.reasoning.execute
+
+        def discovery(payload):
+            return dict(execute(payload), usage=dict(input_tokens=12000, output_tokens=35000))
+
+        with patch.object(engine.reasoning, "execute", side_effect=discovery):
+            self.assertEqual(engine.tick()["phase"], "baseline")
         self.assertEqual(engine.tick()["phase"], "architect")
         hold = engine.tick()
         self.assertEqual(hold["diagnostic"]["code"], "TOKEN_BUDGET_EXHAUSTED")
+        details = hold["diagnostic"]["details"]
+        self.assertGreater(details["estimated"], details["remaining"])
+        self.assertLess(details["estimated"] - details["delivery_reserve"], details["remaining"])
         status = self.invoke("status")
         self.assertIn("agentctl budget", status)
         self.assertIn("agentctl cancel", status)

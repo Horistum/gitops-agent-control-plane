@@ -1,11 +1,13 @@
 """Independent controls over disposable Git products using the public command path."""
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from agent_runtime import project_checks as checks
 from agent_runtime.io import Closed, atomic_json, read_json
+from agent_runtime.roles import role_step
 from agent_runtime.store import Store
 from runtime_fixtures.project_provider import answer
 import test_project_cli as fixtures
@@ -56,13 +58,15 @@ class ProjectChecks(unittest.TestCase):
             "show", "checks/result:" + state["policy"]["test_paths"][0]))
         self.assertEqual(self.case.git("status", "--porcelain"), "")
 
-    def records(self, *, plan="stored", review_gap=False, propose_bad=False):
+    def records(self, *, plan="stored", review_gap=False, propose_bad=False, review_bug=False, wrong_revision=False):
         case = self.case
         (case.product / "app.py").write_text("def value(record=None):\n    return 1\n")
         case.git("commit", "-qam", "Historical record reader")
         self.invoke(*case.setup, "--test-pattern", "test_base.py", "--tokens", "320000")
         self.primary = None
         self.review_gap = review_gap
+        self.review_bug = review_bug
+        self.wrong_revision = wrong_revision
         self.plan = plan
         self.propose_bad = propose_bad
         self.enterContext(patch("agent_runtime.reasoning.Reasoning.execute", side_effect=self.reply))
@@ -93,27 +97,45 @@ class ProjectChecks(unittest.TestCase):
                 self.assertNotEqual(check["frozen"], edit["path"])
                 self.assertIn(edit["path"], payload["goal"]["items"][0]["description"])
                 self.primary = payload["sources"][check["frozen"]]["content"]
+                if self.review_bug:
+                    self.assertEqual(check["unfixed_head"], self.review_head)
+                    self.assertNotEqual(self.review_head, payload["task"]["head"])
                 source = "from app import value\n"
                 result["bindings"] = []
             result["probes"] = []
             for entry in check["required"]:
                 kind = entry["kind"]
-                result["probes"].append(dict(entry, helper="check_" + kind, base_failures=list(checks.VARIANTS[kind])))
+                variants = check["revision_variants"] if kind == "revision" else checks.VARIANTS[kind]
+                result["probes"].append(dict(entry, helper="check_" + kind, base_failures=list(variants)))
                 source += f"\ndef check_{kind}(case, variant):\n"
                 if kind == "boundary":
                     source += "    case.assertEqual(value({'n': 0}), 0)\n"
                 elif kind == "malformed":
                     source += ("    record = {'missing': {}, 'wrong_type': {'n': '1'}, "
                                "'invalid_value': {'n': -2}}[variant]\n    case.assertIsNone(value(record))\n")
+                elif self.wrong_revision:
+                    # The unrelated negative passes both candidate implementations.
+                    # Only the neighbor still fails on the unfixed candidate.
+                    source += "    case.assertIsNone(value({'n': -2 if variant == 'revision' else False}))\n"
                 else:
-                    source += "    case.assertIsNone(value({'n': True}))\n"
+                    source += "    case.assertIsNone(value({'n': variant == 'revision'}))\n"
             if self.propose_bad and self.observed.count("tester") == 1:
                 result["probes"].pop()
             edit["content"] = source
-        if phase == "reviewer" and self.observed.count("reviewer") == 1 and self.review_gap:
+        if phase == "reviewer" and self.observed.count("reviewer") == 1 and (self.review_gap or self.review_bug):
             result["verdict"] = "fix"
             result["findings"] = [dict(kind="testing", severity="medium", description="Check boolean values.")]
+            if self.review_bug:
+                self.review_head = payload["task"]["head"]
+                result["findings"].append(dict(kind="correctness", severity="medium",
+                    description="isinstance accepts True. Reject boolean counts."))
             result["acceptance_evidence"][0]["status"] = "gap"
+        elif self.review_bug and phase in ("reviewer", "architect_accept"):
+            proof = check["reproduced"]
+            self.assertEqual(proof["unfixed_head"], self.review_head)
+            self.assertEqual(proof["omitted"], 0)
+            self.assertCountEqual(proof["failed"], [row["test_id"] for row in check["observed"]
+                                                   if row["kind"] == "revision"])
         return dict(result=result, usage=dict(input_tokens=500, output_tokens=100))
 
     def test_review_gap_generates_new_test_exposes_bug_and_auto_repairs_once(self):
@@ -129,10 +151,10 @@ class ProjectChecks(unittest.TestCase):
         self.assertIn("independent_verify", [row["phase"] for row in task["feedback"]])
         self.assertEqual(task["frozen_tests"]["edits"][0]["content"], self.primary)
         self.assertEqual(len(task["frozen_tests"]["edits"]), 2)
-        self.assertEqual([r["variant"] for r in task["frozen_tests"]["checks"]],
-                         ["boundary", "missing", "wrong_type", "invalid_value", "revision"])
-        self.assertEqual(len(task["independent_baseline"]["junit"]["failed_identities"]), 6)
-        self.assertEqual(len(task["candidate_evidence"]["junit"]["executed_identities"]), 8)
+        variants = ["boundary", "missing", "wrong_type", "invalid_value", "revision", "neighbor"]
+        self.assertEqual([r["variant"] for r in task["frozen_tests"]["checks"]], variants)
+        self.assertEqual(len(task["independent_baseline"]["junit"]["failed_identities"]), len(variants) + 1)
+        self.assertEqual(len(task["candidate_evidence"]["junit"]["executed_identities"]), len(variants) + 3)
         self.assertFalse(task.get("merge_sha"))
         self.invoke("approve", answer="approve")
         self.invoke("resume")
@@ -140,6 +162,74 @@ class ProjectChecks(unittest.TestCase):
         self.invoke("export", "release/record")
         self.assertIn("type(n) is int", self.case.git("show", "release/record:app.py"))
         self.assertEqual(len(self.case.git("ls-tree", "-r", "--name-only", "release/record", "tests").splitlines()), 3)
+
+    def test_revision_and_neighbor_reproduce_on_the_reviewed_candidate_before_approval(self):
+        # A reviewer may classify the data boundary and report a concrete
+        # defect in the same response. Both obligations must survive.
+        self.records(plan="internal", review_bug=True)
+        out = self.invoke(*self.args, answer="run", expected=2)
+        self.assertIn("NEEDS_DECISION", out)
+        state = self.state()
+        task = state["task"]
+        self.assertEqual(task["repairs"], 1)
+        self.assertEqual(self.observed.count("developer"), 2)
+        self.assertEqual(self.observed.count("tester"), 2)
+        self.assertEqual(self.observed.count("reviewer"), 2)
+        self.assertEqual(state["model_calls"], len(self.observed))
+        proof, tests = task["repair_proof"], task["frozen_tests"]
+        self.assertNotEqual(self.review_head, task["base"])
+        self.assertEqual(proof["unfixed_head"], self.review_head)
+        self.assertEqual(proof["test_hash"], tests["hash"])
+        self.assertRegex(proof["receipt"], r"^[0-9a-f]{64}$")
+        revision = [row for row in tests["checks"] if row["kind"] == "revision"]
+        self.assertEqual([row["variant"] for row in revision], ["revision", "neighbor"])
+        self.assertEqual([row["variant"] for row in tests["checks"] if row["kind"] == "malformed"],
+                         ["missing", "wrong_type", "invalid_value"])
+        self.assertCountEqual(proof["failed"], [row["test_id"] for row in revision])
+        self.assertEqual(tests["edits"][0]["content"], self.primary)
+        self.assertEqual(task["candidate_evidence"]["junit"]["failed_identities"], [])
+        self.assertFalse(task.get("merge_sha"))
+        self.invoke("approve", answer="approve")
+        self.invoke("resume")
+        final = self.state()
+        self.assertEqual(final["status"], "COMPLETED")
+        self.assertEqual(final["model_calls"], len(self.observed))
+
+    def test_neighbor_failure_alone_cannot_validate_a_repair(self):
+        self.records(review_bug=True, wrong_revision=True)
+        self.invoke(*self.args, answer="run", expected=2)
+        state = self.state()
+        task = state["task"]
+        self.assertEqual(state["status"], "BLOCKED_POLICY")
+        self.assertEqual(self.observed.count("tester"), 3)
+        self.assertEqual(self.observed.count("reviewer"), 1)
+        self.assertIn("revision_not_reproduced", [row.get("kind") for row in task["feedback"]])
+        self.assertEqual(len(task["frozen_tests"]["edits"]), 1)
+        self.assertEqual(task["frozen_tests"]["edits"][0]["content"], self.primary)
+        self.assertFalse(task.get("repair_proof"))
+        self.assertFalse(task.get("merge_sha"))
+
+    def test_second_defect_cannot_reuse_proof_for_the_first_repair(self):
+        self.records(review_bug=True)
+
+        def another_defect(payload):
+            reply = self.reply(payload)
+            if payload["phase"] == "reviewer" and self.observed.count("reviewer") == 2:
+                reply["result"].update(verdict="fix", findings=[dict(kind="correctness", severity="medium",
+                    description="A list instead of a record raises AttributeError.")])
+                reply["result"]["acceptance_evidence"][0]["status"] = "gap"
+            return reply
+
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=another_defect):
+            self.invoke(*self.args, answer="run", expected=2)
+        state = self.state()
+        task = state["task"]
+        self.assertEqual(len(task["frozen_tests"]["edits"]), 2)
+        self.assertNotEqual(task["head"], self.review_head)
+        self.assertEqual(self.observed.count("reviewer"), 2)
+        self.assertEqual(self.observed.count("developer"), 2)
+        self.assertEqual(state["status"], "BLOCKED_POLICY")
+        self.assertNotIn("approval_required", task)
 
     def test_independent_reviewer_upgrades_data_requirement_without_source_rewrite(self):
         self.records(plan="internal")
@@ -183,6 +273,32 @@ class NegativeControlContract(unittest.TestCase):
 
     def assemble(self):
         return checks.assemble(self.policy, self.task, self.criteria, self.proposal)
+
+    def test_architecture_repair_preserves_the_concrete_review_defect(self):
+        self.policy["project_workflow"]["architect_consultation"] = "v1"
+        self.policy["limits"]["repairs"] = 2
+        self.policy["challenge"] = False
+        for verdict, kinds in (("fix", ["architecture", "correctness"]), ("replan", ["correctness"])):
+            with self.subTest(verdict=verdict):
+                task = dict(self.task, phase="reviewer", head="b" * 40, risk="medium", repairs=0,
+                            frozen_tests=self.assemble(), role_results={}, feedback=[],
+                            completed_phases=["architect", "test_design", "developer", "tester"])
+                response = dict(verdict=verdict, risk="medium", data_boundary="stored", summary="Invalid count",
+                    acceptance_evidence=[dict(criterion_id="AC-1", status="gap")],
+                    findings=[dict(kind=k, severity="medium", description="Boolean accepted.") for k in kinds])
+                state = dict(policy=self.policy, task=task, goal=dict(risk_ceiling="medium"))
+                engine = SimpleNamespace(policy=self.policy, task=task, state=state,
+                    item=lambda: dict(acceptance=self.criteria), model=lambda *_: response)
+                selected = task["revision_hunks"] = [{"path": "app.py", "new_start": 1, "new_end": 2}]
+                with self.assertRaises(Closed):
+                    role_step(engine)
+                self.assertEqual(task.pop("revision_hunks"), selected)
+                self.assertNotIn("supplement", task)
+                role_step(engine)
+                self.assertEqual(task["phase"], "architect")
+                self.assertIn("supplement", task)
+                self.assertEqual(task["supplement"]["unfixed_head"], task["head"])
+                self.assertEqual(task["supplement"]["criteria"], ["AC-1"])
 
     def test_variant_modes_are_checked_independently_on_both_revisions(self):
         tests = self.assemble()

@@ -121,7 +121,22 @@ def provider_request(payload):
              else ROLE_INSTRUCTIONS)
     brief = PROJECT_BRIEF if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE else ""
     from .project_checks import instructions
-    return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + roles[phase] + instructions(payload),
+    check = payload.get("retrieval", {}).get("independent_checks", {})
+    # Primary binding and replacement instructions contradict the frozen suite.
+    role = "" if phase == "tester" and "supplement" in check else roles[phase]
+    if "architect_consultation" in payload.get("retrieval", {}):
+        role = ("You are the chief architect resolving a blocked role, not accepting work. "
+                "Decide only among the listed routes. ready returns to the same role with guidance, "
+                "test requests missing coverage, fix sends a defect to development, replan returns to architecture. "
+                "Choose blocked for unsafe, conflicting or missing owner authority or unresolved ambiguity. "
+                "In summary give the reason and smallest next action supported by evidence. "
+                "Distinguish inherited behavior from a new defect. Never waive a check, prescribe a test "
+                "result, grant scope, raise budget or approve. Optionally select up to three exact tracked "
+                "paths or excerpts for the next role in requested_files. No lookups of your own.")
+    elif payload.get("retrieval", {}).get("can_consult"):
+        role += (" If genuinely blocked, describe the exact obstacle, evidence and decision needed in "
+                 "the blocked summary for the chief architect. Use normal retrieval for simple reads.")
+    return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + role + instructions(payload),
             "input": payload, "output_schema": response_schema(payload)}
 
 

@@ -11,6 +11,7 @@ from unittest.mock import patch
 from weakref import WeakSet
 
 from agent_runtime.project import Project
+from control_plane_core import fingerprint
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -209,3 +210,17 @@ class HistoryContract(unittest.TestCase):
 
     def test_cli_inspection_without_writes_processes_or_network(self):
         self.assertEqual(self.as_json("--limit", "1", audit=True), [self.d])
+
+    def test_usage_receipt_inspection_without_writes_processes_or_network(self):
+        run = self.runs / self.d["run_id"]
+        request = dict(kind="model", run_id=run.name, turn=1, payload=dict(phase="tester", prompt="PRIVATE"))
+        output = dict(usage=dict(input_tokens=6, output_tokens=3, cached_input_tokens=5))
+        key, digest = fingerprint(request), fingerprint(output)
+        (run / "receipts").mkdir(mode=0o700)
+        (run / "receipts" / (key + ".json")).write_text(json.dumps(
+            dict(request=request, output=output, output_hash=digest)), encoding="utf-8")
+        state = json.loads((run / "state.json").read_bytes())
+        state.update(model_calls=1, receipts={key: dict(kind="model", output_hash=digest)})
+        (run / "state.json").write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.as_json("--usage", "--limit", "1", audit=True)["totals"]["reported_tokens"], 9)
+        self.assertIn("Total - - 1 1 0 0 9", self.invoke("--usage", "--limit", "1", audit=True))

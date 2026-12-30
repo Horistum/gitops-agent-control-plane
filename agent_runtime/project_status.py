@@ -12,6 +12,7 @@ from .explain import action_guidance
 from .formatting import table
 from .io import Closed
 from .observations import latest_completed
+from .project_usage import reported
 from .store import Store
 from .usage import TOKEN_FIELDS, usage_report
 
@@ -38,15 +39,9 @@ def _tokens(totals, observations, count):
 
 
 def _reported_tokens(report):
-    fields = ("input_tokens", "output_tokens")
-    observations = report["token_observations"]
-    if not any(observations[name] for name in fields):
+    total, partial = reported(report)
+    if total is None:
         return "-"
-    # Cached input is already included in input. Admission estimates are not usage.
-    total = sum(report["reported_tokens"][name] for name in fields if observations[name])
-    partial = report["unknown_outcomes"] or any(
-        observations[name] < report["recorded_calls"] for name in fields
-    )
     return str(total) + (" (partial)" if partial else "")
 
 
@@ -220,6 +215,12 @@ def print_status(root, *, historical=False, limits=None):
         task = latest_completed(state)
         rows.extend([("Verified local merge", task["merge_sha"]),
                      ("Postmerge tests", len(task["postmerge_evidence"]["junit"]["executed_identities"]))])
+    if task and task.get("consultation"):
+        rows.append(("Chief architect", "consulting for " + task["consultation"]["role"]))
+    if task and task.get("consultations"):
+        last = task["consultations"][-1]
+        rows.append(("Chief decisions", f"{len(task['consultations'])} | last {last['role']} -> "
+                     f"{last['target'] or 'owner'}"))
     if task and task.get("supplement"):
         rows.append(("Coverage", "Additional independent tests required. Frozen tests retained."))
     elif task and (task.get("frozen_tests") or {}).get("checks"):

@@ -11,14 +11,15 @@ still checks the local checkout and any requested draft.
 Both columns assume one successful pass at the displayed risk.
 
 * **Base** uses the actual goal, role instructions and response schema for
-  each role. It uses the same small requests as the controller's allowance
-  for later roles. It omits future evidence and generally understates the
-  cost of completing the route.
+  each role. Once independent tests are frozen, it includes the complete
+  saved tests for each review and for any supplemental tester. It omits
+  future evidence and generally understates the cost of completing the route.
 * **With context** fills each role's source allowance. The first planning
   turns use the smaller seed limits. Discovery starts without source text
   when the goal has no initial source paths. Tester and review turns also
   include the patch allowance, as does development when using a prior draft
-  or repairing a changed candidate.
+  or repairing a changed candidate. Frozen files occupy part of the source
+  allowance and are counted once per request.
   This scenario helps size the budget for a source-heavy pass.
 
 Each estimate rounds serialized request bytes up to one token per three
@@ -40,17 +41,23 @@ Check `agentctl budget` on an active run with a token cap. **Remaining**
 covers the model roles still ahead. **Planning total with context** adds
 the existing charge once. Compare this total with the current run limit.
 
-* A blocked reviewer's admission estimate covers that request. At medium
-  risk the normal route still includes `architect_accept`. For example,
-  if the charge plus the reviewer is 418,409 and the next role is estimated
-  at 52,000, the planning total is 470,409 before any extra turns.
-* A follow-up held to protect later roles already includes their base
-  allowance. The forecast counts that allowance once.
+* Before a fresh request, including the first call, a repair or a test
+  supplement, the controller checks that the request and a base allowance
+  for later required roles fit. A hold creates no reservation. The admission
+  estimate shows the request and the delivery reserve separately. The
+  forecast counts the reserve once.
+* When a role asks for help, the forecast includes one chief architect
+  consultation and the return to that role. A later mandatory plan review
+  remains on the route. Both calls share the `chief_plan` role allowance.
+  A decision to repair or replan can change the route.
 * An unknown dispatch stays charged. The estimate assumes one separately
   authorized replacement, then the remaining roles. A recovered receipt
-  could avoid that replacement.
-* A warning beside a role compares its context estimate to its own
-  remaining allowance. A larger run total cannot raise role or call limits.
+  could avoid that replacement. `agentctl retry --wait` checks the
+  replacement and delivery reserve before waiting.
+* A warning beside a role compares the cumulative context estimate for that
+  role to its remaining allowance. If a later role cannot cover even its base
+  estimate, the controller stops before spending on the current request.
+  A larger run total cannot raise role or call limits.
 
 If you choose to increase the cap, pass the **new total** to
 `agentctl budget --tokens TOTAL` and check the confirmation prompt.

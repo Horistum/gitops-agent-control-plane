@@ -94,8 +94,10 @@ def replacement_budget(store):
     """Read-only retry preview. The unknown reservation stays in the charge."""
     ledger, budget = _checked_budget(store)
     if ledger is None:
-        return None, None
-    return _replacement_cost(store.state, ledger), budget
+        return None, None, 0
+    phase = store.state["pending"]["request"]["payload"]["phase"]
+    reserve = reserve_tokens(ledger, store.state, phase) if is_project(store.state) else 0
+    return _replacement_cost(store.state, ledger), budget, reserve
 
 
 def _snapshot(root):
@@ -173,9 +175,12 @@ def budget_command(root, total=None):
               "| remaining", row["remaining"], "| estimated portion", row["estimated_tokens"])
     if estimate is not None:
         label = "Estimated replacement" if state.get("pending") else "Estimated next admission"
-        if (state.get("diagnostic") or {}).get("details", {}).get("delivery_reserve"):
-            label += " with delivery reserve"
-        print(label, estimate, "| estimated total needed for this step", charged + estimate)
+        reserve = (state.get("diagnostic") or {}).get("details", {}).get("delivery_reserve", 0)
+        if reserve:
+            print(label, estimate, "| request", estimate - reserve, "| delivery reserve", reserve,
+                  "| estimated total needed for this step", charged + estimate)
+        else:
+            print(label, estimate, "| estimated total needed for this step", charged + estimate)
     planning_total = print_remaining_forecast(state, budget, estimate)
     role = _role_hold(state)
     if state.get("pending"):

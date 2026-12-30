@@ -51,7 +51,7 @@ def frozen_intact(engine, head):
 def observations(engine, receipt, stage):
     task = engine.task
     if project_checks.enabled(engine.policy):
-        project_checks.check_observations(task, criteria(engine.item()), receipt)
+        project_checks.check_observations(task, criteria(engine.item()), receipt, policy=engine.policy)
     bindings = task["frozen_tests"]["bindings"]
     executable = test_criteria(criteria(engine.item()))
     test_results = (acceptance_evidence([row["id"] for row in executable],
@@ -75,6 +75,41 @@ def observations(engine, receipt, stage):
     return result, test_results
 
 
+def _reproduce(engine, tests, unfixed):
+    """Run the supplement against the reviewed defect, not just the feature-less base."""
+    task = engine.task
+    prior = task["frozen_tests"]
+    edits = tests["edits"][len(prior["edits"]):]
+    if not frozen_intact(engine, unfixed) or len(edits) != 1:
+        raise Closed("Unfixed revision lacks the original frozen suite.")
+    inputs = {"parent": unfixed, "edits": edits, "role": "tester"}
+    if (engine.state.get("pending") or {}).get("kind") == "verify":
+        result = engine.store.recorded_output("revision-control-commit", inputs)
+    else:
+        result = engine.store.effect("revision-control-commit", inputs, lambda identity: {
+            "head": engine.repo.commit(unfixed, edits, identity, **edit_scope(engine.policy, tester=True),
+                                       additions_only=True, maximum=engine.policy["limits"]["edit_bytes"])})
+    receipt = observe(engine, "revision_control", result["head"])
+    junit = receipt["junit"]
+    failed = set(junit["failed_identities"])
+    executed = set(junit["executed_identities"])
+    bound = {row["test_id"] for row in tests["bindings"]}
+    checks = tests["checks"][len(prior["checks"]):]
+    revision = {r["test_id"] for r in checks if r["variant"] == "revision"}
+    if (not junit["error_identities"] and failed & revision
+            and failed <= {r["test_id"] for r in checks}
+            and bound <= executed and not bound.intersection(junit.get("skipped_identities", []))
+            and preserved(task, receipt) and any(c["exit_code"] != 0 for c in receipt["commands"])):
+        task["repair_proof"] = dict(unfixed_head=unfixed, test_hash=tests["hash"],
+                                    failed=sorted(failed), receipt=fingerprint(receipt))
+        return
+    task["head"] = task["production_head"]
+    task.pop("proposed_tests")
+    repair(engine, "tester", dict(phase="tester", kind="revision_not_reproduced", observation=receipt,
+        detail="The revision assertion must reproduce the reported defect on the unfixed candidate. "
+               "Do not rely on a missing feature in the original product. Preserve all prior tests."))
+
+
 def verification_step(engine):
     task, phase = engine.task, engine.task["phase"]
     if phase == "independent_baseline":
@@ -86,6 +121,13 @@ def verification_step(engine):
                     or fingerprint(old) != task["supplement"]["frozen_hash"]
                     or any(tests[key][:len(old[key])] != old[key] for key in ("edits", "bindings", "checks"))):
                 raise Closed("Supplement changed frozen independent tests or their bindings.")
+            unfixed = task["supplement"].get("unfixed_head")
+            proof = task.get("repair_proof", {})
+            if unfixed and (proof.get("unfixed_head"), proof.get("test_hash")) != (unfixed, tests["hash"]):
+                # Commit and verify on a separate tick. A recovered verification
+                # always belongs to exactly one of the two negative controls.
+                _reproduce(engine, tests, unfixed)
+                return
         inputs = {"base": task["base"], "tests": tests}
         if (engine.state.get("pending") or {}).get("kind") == "verify":
             # The commit completed before this verification was dispatched.
@@ -112,6 +154,7 @@ def verification_step(engine):
             else:
                 task["head"] = task["production_head"]
                 task.pop("proposed_tests", None)
+                task.pop("repair_proof", None)
                 mismatch = summarize_mismatch({
                     "bindings_not_executed": bound - executed,
                     "expected_assertions_missing": expected - failures,
@@ -176,7 +219,7 @@ def candidate_gate(engine):
     if any(not may_write(path, **edit_scope(engine.policy, tester=path in frozen_paths)) for path in changed):
         raise Closed("Final diff exceeds path authority")
     if project_checks.enabled(engine.policy):
-        project_checks.check_observations(task, criteria(engine.item()), receipt)
+        project_checks.check_observations(task, criteria(engine.item()), receipt, policy=engine.policy)
         if task.get("supplement") or any(not project_checks.reviewed(task, row)
                 for role, row in task["role_results"].items() if role in project_checks.REVIEW_ROLES):
             raise Closed("Independent coverage review is incomplete.")

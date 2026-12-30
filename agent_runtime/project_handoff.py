@@ -1,4 +1,4 @@
-"""Reopen a small part of a completed plan's source observations, never its notes."""
+"""Reopen verified dependencies from planning and the developer's own lookups."""
 from __future__ import annotations
 
 from pathlib import PurePosixPath
@@ -20,17 +20,26 @@ def _path(query):
     return match[1] if match else query
 
 
-def _dependencies(policy, task, objective, seen, supplied, design):
+def _dependencies(policy, task, objective, seen, supplied, design, followup):
     """Prefer a module named in the objective, then nearby implementation dependencies."""
     working = {PurePosixPath(p) for p in task["working_set"]}
     suffixes = {p.suffix for p in working}
     siblings = {p.parent for p in working}
-    excluded = set(task["working_set"]) | {_path(q) for q in supplied}
+    active = {_path(q) for q in supplied}
+    excluded = set(task["working_set"])
+    entries = seen["entries"]
+    if followup:
+        # Offer each newly seen dependency for one following request. An
+        # automatic carry must not renew itself on every context turn.
+        excluded.update(_path(q) for entry in entries[:-1] for q in entry["source_paths"])
+        entries = entries[-1:]
+    else:
+        excluded.update(active)
     terms = set(re.findall(r"\w+", objective.casefold())) | set(re.findall(r"[^\W_]+", objective.casefold()))
     protected = policy["protected_paths"] + policy["test_paths"]
     roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
     ranks = {}
-    for entry in reversed(seen["entries"]):
+    for entry in reversed(entries):
         for query in entry["source_paths"]:
             row = seen["sources"].get(query, {})
             path = _path(query)
@@ -39,6 +48,8 @@ def _dependencies(policy, task, objective, seen, supplied, design):
                 continue
             name = PurePosixPath(path)
             named = name.stem.casefold() in terms
+            if followup and not named and path not in active:
+                continue
             # A literal owner seed may be an unselected alternative, not a dependency.
             if not named and (design or name.parent not in siblings or path in policy["allowed_paths"]):
                 continue
@@ -53,7 +64,7 @@ def _dependencies(policy, task, objective, seen, supplied, design):
 
 
 def _verified(repo, head, query, observed):
-    """Check both the entire blob and the precise range the architect actually saw."""
+    """Check both the entire blob and the precise range the role actually saw."""
     row = repo.context(head, [query], observed["observed_bytes"])[query]
     text = row.get("content")
     if (not text or "\0" in text or row["sha256"] != observed.get("sha256")
@@ -111,10 +122,19 @@ def shared_sources(engine, payload):
     """Return optional Git rows only. Scope, independent evidence and role memory stay separate."""
     task, policy = engine.task, engine.policy
     result = task.get("role_results", {}).get("architect", {})
-    seen = task.get("memory", {}).get("architect", {})
     sources = payload["sources"]
+    followup = bool(task.get("context_rounds"))
+    if followup:
+        # Keep dependencies on implementation lookups, not on unrelated reads.
+        # Reopen only this developer's own observed Git rows on this revision.
+        suffixes = {PurePosixPath(p).suffix for p in task.get("working_set", [])}
+        if (payload["phase"] != "developer" or not payload["retrieval"].get("editable_regions")
+                or not any(PurePosixPath(_path(q)).suffix in suffixes
+                           for q in task.get("requested_files", []))):
+            return {}
+    seen = task.get("memory", {}).get("developer" if followup else "architect", {})
     if (payload["phase"] not in {"developer", "test_design"} or result.get("verdict") != "ready"
-            or task.get("context_rounds") or task.get("requested_files") or task.get("repairs")
+            or (not followup and task.get("requested_files")) or task.get("repairs")
             or not task.get("working_set") or task.get("revision_hunks") or payload.get("omitted_paths")
             or any(row.get("omitted") for row in sources.values())
             or any(result.get(key) != task[key] for key in ("base", "head", "spec_hash"))
@@ -133,24 +153,30 @@ def shared_sources(engine, payload):
         remaining = min(remaining, SEED_BYTES - sum(len(row.get("content", "").encode()) for row in fixtures))
     if slots <= 0 or remaining <= 0:
         return {}
-    queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design)
+    queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design, followup)
     chosen = {}
     paths = set()
     for query in queries[:4]:
         if len(chosen) == min(slots, 1 if design else 2):
             break
-        if _path(query) in paths:
+        if _path(query) in paths or _path(query) in sources or query in sources:
             continue
         candidate = _verified(engine.repo, task["head"], query, seen["sources"][query])
         if not candidate:
             continue
         name, row = candidate
+        if followup:
+            from .project_windows import complementary_excerpt
+            addition = complementary_excerpt(name, row, sources)
+            if not addition:
+                continue
+            name, row = addition
         size = len(row["content"].encode())
         if size <= min(remaining, DEPENDENCY_BYTES):
             chosen[name] = row
             paths.add(_path(name))
             remaining -= size
-    if chosen and editable and len(task["working_set"]) > 1 and len(chosen) < slots and remaining:
+    if not followup and chosen and editable and len(task["working_set"]) > 1 and len(chosen) < slots and remaining:
         extra = _continuations(engine.repo, task, sources, seen["sources"], remaining)
         for name, row in extra.items():
             if len(chosen) < slots:

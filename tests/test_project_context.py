@@ -171,7 +171,8 @@ class ProjectContextTests(unittest.TestCase):
         self.assertIsNone(self.engine.state["pending"])
 
     def test_review_floor_blocks_a_followup_before_reservation_or_dispatch(self):
-        self.start(lambda p: True, tokens=48000)
+        # A first pass fits, an extra discovery turn would consume the reserve.
+        self.start(lambda p: True, tokens=101000)
         self.engine.tick()
         self.assertEqual(self.peer.calls[0]["retrieval"]["context_followups_remaining"], 0)
         ledger = self.engine.store.token_budget

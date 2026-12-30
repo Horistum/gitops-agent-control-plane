@@ -81,6 +81,10 @@ def _reuse_frozen(engine):
 def role_step(engine):
     task, policy = engine.task, engine.policy
     phase = task["phase"]
+    from . import project_consult
+    if phase == "chief_plan" and task.get("consultation"):
+        project_consult.decide(engine)
+        return
     if transition(engine, {"kind": "risk"})["phase"] != phase:
         return
     planning = phase in {"architect", "test_design", "chief_plan"}
@@ -88,7 +92,15 @@ def role_step(engine):
         return
     if phase == "tester" and task["frozen_tests"] and _reuse_frozen(engine):
         return
-    output = engine.model(phase, task)
+    try:
+        output = engine.model(phase, task)
+    except Closed as exc:
+        activity = task.get("context_activity", [])
+        if (exc.code == "CONTEXT_LIMIT" and "rounds_used" in (exc.details or {})
+                and activity and activity[-1]["kind"] == "need_context"
+                and project_consult.request(engine, phase, str(exc), kind="stalled")):
+            return
+        raise
     if output is None:
         return
     # A rejected proposal is repairable even when its defects are severe.
@@ -106,18 +118,22 @@ def role_step(engine):
                      f"{engine.goal['risk_ceiling']}. Cancel and review scope before a new run.",
                      code="RISK_CEILING")
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
-    if output["verdict"] == "blocked":
-        blocker = None
-        if phase in {"test_design", "tester"} and is_project(engine.state):
-            blocker = Closed(output["summary"], code="TEST_PROPOSAL_BLOCKED")
-        engine.hold(output["summary"], kind="FAILED", exc=blocker)
-        return
     guarded = project_checks.enabled(policy)
     if guarded and phase in project_checks.CHECK_ROLES:
         boundaries = task.setdefault("check_boundaries", {})
         if boundaries.get(phase) not in {"external", "stored"}:
             boundaries[phase] = output["data_boundary"]
-        if phase in REVIEW_ROLES and routed["phase"] == phase and output["verdict"] != "replan":
+    if output["verdict"] == "blocked":
+        if not severe and project_consult.request(engine, phase, output["summary"]):
+            return
+        blocker = None
+        if phase in {"test_design", "tester"} and is_project(engine.state):
+            blocker = Closed(output["summary"], code="TEST_PROPOSAL_BLOCKED")
+        engine.hold(output["summary"], kind="FAILED", exc=blocker)
+        return
+    if guarded and phase in project_checks.CHECK_ROLES:
+        if (phase in REVIEW_ROLES and (project_consult.enabled(policy)
+                or (routed["phase"] == phase and output["verdict"] != "replan"))):
             target = project_checks.route_gap(engine, output, blocking)
             if target:
                 repair(engine, target, {"phase": phase, "kind": "coverage", "summary": output["summary"],

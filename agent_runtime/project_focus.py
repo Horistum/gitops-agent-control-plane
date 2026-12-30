@@ -5,6 +5,8 @@ import ast
 import re
 import warnings
 
+from control_plane_core import fingerprint
+
 from .git import EXCERPT, EXCERPT_LINES
 from .io import Closed, canonical, digest
 from .project_restore import line_hunks
@@ -101,7 +103,31 @@ def _verified_repair(task, review, sources):
             and all(sources.get(edit["path"], {}).get("content") == edit["content"] for edit in tests["edits"]))
 
 
+def _supplement(task, payload):
+    """Keep the original fixture and review gap together on a targeted test turn."""
+    extra = task.get("supplement")
+    if not extra or payload["phase"] != "tester":
+        return False
+    frozen = task.get("frozen_tests")
+    check = payload["retrieval"].get("independent_checks", {})
+    if not frozen and "independent_checks" not in payload["retrieval"]:
+        return False
+    if (not frozen or fingerprint(frozen) != extra["frozen_hash"]
+            or [e["path"] for e in frozen["edits"]] != [check.get("frozen")]
+            or not check.get("required") or check.get("supplement") != extra["reason"]
+            or any(payload["sources"].get(e["path"], {}).get("content") != e["content"]
+                   for e in frozen["edits"])):
+        raise Closed("Independent supplement needs its exact frozen tests and review gap.",
+                     code="CONTEXT_LIMIT")
+    # The fixture and patch supply current paths. An unrelated repository
+    # inventory is redundant. Explicit source requests still take precedence.
+    payload["retrieval"].pop("inventory", None)
+    return True
+
+
 def _eligible(task, phase, review, sources):
+    if task.get("supplement"):
+        return False  # A supplement has its own evidence checks.
     if not task.get("repairs"):
         return phase in {"tester", "architect_accept"}
     if phase not in {"reviewer", "architect_accept"} or not _verified_repair(task, review, sources):
@@ -125,12 +151,13 @@ def focus_sources(engine, payload):
     review = payload["retrieval"].get("change_review", {})
     phase = payload["phase"]
     sources = payload["sources"]
+    supplement = bool(task and _supplement(task, payload))
     if (phase not in {"tester", "reviewer", "architect_accept"} or not task
             or task.get("risk") not in {"low", "medium"} or task.get("critical")
-            or task.get("candidate_critical_paths") or task.get("supplement")
+            or task.get("candidate_critical_paths")
             or not review.get("modified_patch") or review["truncated"]
             or review["head"] != task["head"] or review["base"] != task["base"]
-            or not _eligible(task, phase, review, sources)):
+            or not (supplement or _eligible(task, phase, review, sources))):
         return
     required = set(engine.policy["test_paths"])
     for query in task.get("context", []) + task.get("requested_files", []):

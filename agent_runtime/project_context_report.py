@@ -5,7 +5,7 @@ import json
 
 from .contracts import COMMON, ROLE_SCHEMAS
 from .diagnostics import safe_text
-from .io import Closed
+from .io import Closed, digest
 from .paths import valid_path
 from .store import Store
 from .usage import model_observations, receipt_usage
@@ -22,14 +22,55 @@ def _sources(payload):
     """Keep omissions separate from files that were absent or undecodable."""
     inputs = {key: [] for key in ("full", "excerpts", "omitted", "missing", "binary")}
     size = 0
+    spans = []
     for name, source in payload["sources"].items():
         kind = next((k for k in ("missing", "binary", "omitted") if source.get(k)), None)
         if not kind and isinstance(source.get("content"), str):
-            kind = "excerpts" if source.get("excerpt") else "full"
-            size += len(source["content"].encode())
+            part = source.get("excerpt")
+            kind = "excerpts" if part else "full"
+            raw = source["content"].encode()
+            size += len(raw)
+            # Retain byte lengths, never the source text, until receipt ordering.
+            # Historical rows without blob provenance can match exact reads only.
+            path = name.rsplit("#L", 1)[0] if part else name
+            blob = source.get("sha256")
+            if blob is not None and not isinstance(blob, str):
+                raise Closed("Invalid context source identity")
+            identity = (path, blob or (name, digest(raw)))
+            if part:
+                start, end = part["start"], part["end"]
+                lengths = [len(line.encode()) for line in source["content"].splitlines(keepends=True)]
+                if type(start) is not int or type(end) is not int or start < 1 or end - start + 1 != len(lengths):
+                    raise Closed("Invalid context line range")
+                spans.append((identity, start, lengths))
+            else:
+                spans.append((identity, None, len(raw)))
         inputs[kind or "omitted"].append(_path(name))
     inputs["omitted"].extend(_path(name) for name in payload.get("omitted_paths", []))
-    return dict(source_bytes=size, **inputs)
+    return dict(source_bytes=size, _spans=spans, **inputs)
+
+
+def _unique_bytes(spans, seen):
+    """Count each blob line once per path, attempt and role, including overlaps."""
+    new = 0
+    for identity, first, size in spans:
+        observed = seen.setdefault(identity, {})
+        if observed is None:  # Whole file already supplied.
+            continue
+        if first is None:
+            prior = sum(observed.values())
+            if prior > size:
+                raise Closed("Inconsistent context source byte counts")
+            new += size - prior
+            seen[identity] = None
+        else:
+            for index, length in enumerate(size, first):
+                if index not in observed:
+                    observed[index] = length
+                    new += length
+                elif observed[index] != length:
+                    raise Closed("Inconsistent context source line lengths")
+    return new
 
 
 def _row(request, output, status, reasoning):
@@ -50,7 +91,10 @@ def _row(request, output, status, reasoning):
             status = "protocol_error"
         else:
             response = output["result"]
-            if response["verdict"] not in COMMON["verdict"]["enum"]:
+            allowed = COMMON["verdict"]["enum"]
+            if role == "chief_plan" and "architect_consultation" in retrieval:
+                allowed = {"blocked", *retrieval["architect_consultation"]["routes"]}
+            if response["verdict"] not in allowed:
                 raise Closed("Invalid context verdict")
     row = dict(usage=counters, role=role, attempt=request["attempt"], epoch=request["epoch"], turn=task.get("turn", 0),
                round=task.get("context_rounds", 0) + 1, status=status, verdict=response.get("verdict"),
@@ -87,9 +131,11 @@ def context_report(store, role=None):
     if len(rows) != state["model_calls"]:
         raise Closed("Model reservations and context evidence differ")
     rows.sort(key=lambda r: (r["epoch"], r["attempt"] or 0, r["turn"]))
-    previous = {}
+    previous, seen = {}, {}
     for row in rows:
         key = row["role"], row["attempt"]
+        row["unique_source_bytes"] = _unique_bytes(row.pop("_spans"), seen.setdefault(key, {}))
+        row["repeated_source_bytes"] = row["source_bytes"] - row["unique_source_bytes"]
         current = set(row["full"] + row["excerpts"])
         before = previous.get(key, set()) if row["round"] > 1 else set()
         row["dropped"] = sorted(before - current)
@@ -102,7 +148,8 @@ def context_report(store, role=None):
 
 def _summary(rows):
     """Aggregate observations within each attempt. Missing counters never become zero."""
-    print("Attempt | Role | Reserved | Lookups | Unknown | Unsent | Source bytes | Input | Output | Cached input")
+    print("Attempt | Role | Reserved | Lookups | Unknown | Unsent | Source bytes | Input | Output | Cached input"
+          " | Unique bytes | Repeated bytes")
     groups = {}
     for row in rows:
         groups.setdefault((row["attempt"], row["role"]), []).append(row)
@@ -118,8 +165,10 @@ def _summary(rows):
         print(attempt or "-", role, len(calls), sum(r["verdict"] == "need_context" for r in calls),
               sum(r["status"] in {"abandoned_unknown", "pending_unknown"} for r in calls),
               len(calls) - len(observed), sum(r["source_bytes"] for r in calls),
-              counter("input_tokens"), counter("output_tokens"), counter("cached_input_tokens"), sep=" | ")
+              counter("input_tokens"), counter("output_tokens"), counter("cached_input_tokens"),
+              sum(r["unique_source_bytes"] for r in calls), sum(r["repeated_source_bytes"] for r in calls), sep=" | ")
     print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
+    print("Repeated bytes count identical source lines by path and blob within each role and attempt.")
 
 
 def print_context(root, *, role=None, json_output=False, summary=False):
@@ -143,6 +192,7 @@ def print_context(root, *, role=None, json_output=False, summary=False):
             flags += " | stalled"
         print(row["role"], "| attempt", row["attempt"] or "-", "| round", row["round"],
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
+              "| new", row["unique_source_bytes"], "| repeated", row["repeated_source_bytes"],
               "| follow-ups left", str(remaining if remaining is not None else "-") + flags)
         if row["split_ranges"] or row["rejected_ranges"]:
             print("   prior ranges split", row["split_ranges"], "| rejected", row["rejected_ranges"])

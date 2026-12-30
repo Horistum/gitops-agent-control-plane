@@ -28,7 +28,11 @@ def pending_model_frame(state, binding):
         raise Closed("Pending model receipt authority or attempt differs")
     payload = request["payload"]
     phase = payload.get("phase")
-    if phase not in ROLE_SCHEMAS or payload.get("goal") != state["goal"]:
+    goal = state["goal"]
+    if phase == "tester" and task.get("supplement"):
+        from .project_checks import supplement_goal
+        goal = supplement_goal(state["policy"], goal)
+    if phase not in ROLE_SCHEMAS or payload.get("goal") != goal:
         raise Closed("Pending model request phase or goal differs")
     holder = state["task"] if state["task"] is not None else state.get("discovery")
     if not isinstance(holder, dict) or not isinstance(payload.get("task"), dict):

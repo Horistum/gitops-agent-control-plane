@@ -618,6 +618,12 @@
           "enum": [
             "unittest/v1"
           ]
+        },
+        "architect_consultation": {
+          "type": "string",
+          "enum": [
+            "v1"
+          ]
         }
       },
       "required": [

@@ -177,6 +177,7 @@ authorize local actions.
 ```bash
 agentctl context --summary
 agentctl context --role architect
+agentctl context --role chief_plan
 agentctl context --role test_design
 agentctl context --role tester
 agentctl context --role tester --run-id "$old_run_id" --json
@@ -197,6 +198,13 @@ counters, including explicit zeros. A star means some potentially dispatched
 calls lack that counter. A dash means no observations. Unknown outcomes
 remain visible and prepared bytes can include unsent calls. The per-turn
 JSON view also includes the portable usage counters, without provider metadata.
+
+The summary separates unique and repeated source bytes. The JSON names are
+`unique_source_bytes` and `repeated_source_bytes`. The comparison uses the
+same path, Git blob and line positions within a role and an attempt. A full
+read after a partial read counts only previously unseen lines as new.
+Prepared bytes are not billed tokens. Repetition can be necessary because
+each request runs in a fresh session.
 
 For a local project, the architect starts with up to six literal source
 targets within 48,000 bytes. With the bundled unittest runner, the first
@@ -234,6 +242,40 @@ design must supply scenarios and the tester must supply new tests with
 bindings, or identify the missing evidence and affected criterion.
 The controller still runs and evaluates the tests before approval.
 
+### How a blocked role gets help
+
+New local projects using the bundled unittest runner with direct Codex or a
+command/v2 peer enable `project_workflow.architect_consultation = "v1"`.
+Normal work needs no extra call. In foreground and background mode a
+blocked planner, developer, tester or reviewer can ask the chief architect
+for a decision. A stalled context lookup can take the same route.
+The separate `chief_plan` request receives the goal, the specific obstacle,
+a bounded summary of the plan and up to 9,000 source bytes from the same
+revision. It has no editing, execution or approval authority.
+
+| Decision | Operational effect |
+| --- | --- |
+| `ready` | Give the original role guidance and optionally reopen up to three tracked paths or excerpts. The role must still finish its work. |
+| `test` | Return a coverage gap to the tester. Preserve the frozen suite and add independent checks. |
+| `fix` | Return to the developer for an in-scope defect and repeat verification and review. A frozen suite requires room for a supplemental check. |
+| `replan` | Invalidate the plan and dependent approvals. The architect must select authorized regions again. |
+| `blocked` | Stop for an owner decision if the available evidence or scope is insufficient. |
+
+A blocking review includes a bounded account of its findings. A concrete
+correctness or security finding removes the option to simply repeat the
+review. Its regression must fail on the affected revision. With no remaining
+test slot the run stops before spending another repair on unverified code.
+
+The controller offers only eligible routes. Each role can consult once per
+attempt. Continuing consumes a repair and counts against the existing
+call and token limits. The consultation cannot approve the plan, replace
+a required review, enlarge the budget, override an owner-selected hunk,
+authorize a high-risk plan or retry a call of unknown outcome.
+Check `agentctl status` for the latest routing decision and `agentctl diff`
+for the untrusted rationale. The `chief_plan` accounting row also includes
+ordinary high-risk planning calls. The supervisor still waits for the owner
+before a local merge.
+
 ### Independent negative tests and automatic repairs
 
 New local projects using the built-in unittest runner with direct Codex or
@@ -268,6 +310,17 @@ These checks use existing role calls during a successful first pass.
    A data-handling correction requested via `agentctl revise` also uses
    the spare module when available. `restore` needs no model for the edit.
 
+For a specific review gap, the tester receives the frozen primary file and
+the outstanding checks. An existing malformed-input probe need not be
+resubmitted. New v1 consultation projects require a `revision` case for
+the reported failure and a `neighbor` case for a related input. When a
+reviewed correctness or security defect goes to the developer first, the
+controller also applies the added tests to a disposable copy of the exact
+unfixed candidate. At least one revision assertion must fail there, with no
+harness errors, missing bindings or regressions in the older suite.
+An unsupported option on the original product alone cannot prove this.
+The normal base, repaired candidate and postmerge checks still apply.
+
 Every additional proposal consumes the existing allowance. Unresolved
 coverage gaps, exhausted budgets, safety holds and ambiguous observations
 stop advancement. The supervisor never grants itself approval or additional
@@ -275,6 +328,14 @@ funds. Start a fresh run to adopt the new test contract. Keep the matching
 controller for a run already in progress.
 
 ### Reducing repeated context
+
+Overlapping line ranges are packed once per request. A follow-up can reopen
+recent dependencies when the required route still fits. For a supplemental
+test the frozen primary suite replaces speculative example files. The
+controller can focus unchanged Python functions out of the source view
+while preserving the patch, explicit reads and frozen test bodies. Each
+fresh dispatch checks an estimated minimum for the remaining roles,
+including known frozen test bytes. Additional work can exceed that estimate.
 
 Direct Codex project turns use a short controller-owned role brief for
 noninteractive work. The CLI receives it through a temporary instructions
@@ -573,9 +634,9 @@ effect of an extra context request before deciding whether to increase it.
 Planners receive a bounded selection of explicitly authorized filenames.
 Directory permissions do not preload entire trees. Developers can look up
 dependencies while keeping planned files when they fit. Repeated lookups
-without progress stop early. Extra context requests leave calls for the
-remaining route and, when configured, an estimated token allowance for those
-roles. Larger contexts, risk escalation and repairs may need more.
+without progress stop early. Each new project request leaves calls for the
+remaining route and, when configured, a minimum token estimate for those
+roles including known frozen test bodies. Larger contexts, risk escalation and repairs may need more.
 
 For a new project you can also cap individual roles within the shared total.
 
@@ -618,10 +679,13 @@ Use `agentctl usage --json` for the original structured counters. Treat it as pr
 ```bash
 agentctl history --limit 5
 agentctl history --status BLOCKED_POLICY --limit 3 --json
+agentctl history --status RUNNING --status BLOCKED_POLICY --usage --limit 5
+agentctl history --usage --json
 ```
 
-History filters by exact status before limiting, newest update first, then
-ascending run ID. Its private JSON array includes only `run_id`, `updated_at`,
+Repeat `--status` for a union of exact values. Duplicate filters never
+duplicate a run. History filters before limiting, newest update first,
+then ascending run ID. Without `--usage`, the private JSON array includes only `run_id`, `updated_at`,
 `status` and the full `objective`. Text previews use the first 160 characters.
 Add `--run-id ID` to `status`, `usage`, `context`,
 `diff` or `export` to select an earlier run. The state directory defaults to
@@ -630,6 +694,17 @@ Add `--run-id ID` to `status`, `usage`, `context`,
 snapshots, prompts and private evidence. Reconfigure with `init --replace`
 and all desired settings. Existing runs retain their original policy.
 One unfinished run is allowed per project directory.
+
+With `--usage`, identity checks still cover every run. Only selected
+snapshots have their receipts read. JSON contains `runs` and `totals`.
+Each run includes `run_id`, `updated_at`, `status` and the six aggregate
+fields `reserved_calls`, `recorded_calls`, `unknown_outcomes`,
+`not_dispatched`, `reported_tokens` and `partial`. Totals cover only those
+selected runs. Observed input and output count once. Missing values are
+`null` (a dash in text) when neither was reported. Explicit zero survives.
+Uncertain calls or incomplete observations mark totals as partial. An
+unsent call alone does not. Invalid selected evidence causes exit 2 with
+empty stdout and a generic message, without disclosing private records.
 
 If a controller upgrade or an exhausted call limit prevents continuation,
 inspect the old diff before retiring anything. Preview a fresh run against

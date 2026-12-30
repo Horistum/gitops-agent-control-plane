@@ -72,15 +72,28 @@ SCOPED_SCHEMAS = {
 def response_schema(payload):
     phase = payload["phase"]
     retrieval = payload.get("retrieval", {})
+    if phase == "chief_plan" and "architect_consultation" in retrieval:
+        routes = retrieval["architect_consultation"]["routes"]
+        return obj(dict(verdict=enum("blocked", *sorted(routes)), summary=text(1200, 1), risk=RISK,
+                        requested_files=array(text(500, 1), 3),
+                        requested_searches=array(text(1), 0), requested_facts=array(text(1), 0)))
     schemas = SCOPED_SCHEMAS if retrieval.get("edit_protocol") == "regions/v1" else ROLE_SCHEMAS
     fields = dict(schemas[phase]["properties"])
     if retrieval.get("independent_checks"):
         fields["data_boundary"] = enum("internal", "external", "stored")
         if phase == "tester":
+            check = retrieval["independent_checks"]
+            kinds = ("boundary", "malformed", "revision")
+            variants = ("boundary", "missing", "wrong_type", "invalid_value", "revision")
+            if "supplement" in check and check["required"]:
+                from .project_checks import VARIANTS
+                available = check["required"] + check.get("additional_if_data", [])
+                kinds = sorted({entry["kind"] for entry in available})
+                choices = dict(VARIANTS, revision=check.get("revision_variants", VARIANTS["revision"]))
+                variants = [v for k in kinds for v in choices[k]]
             fields["probes"] = array(obj({"criterion_id": text(128, 1),
-                "kind": enum("boundary", "malformed", "revision"),
-                "helper": text(100, 1), "base_failures": array(
-                    enum("boundary", "missing", "wrong_type", "invalid_value", "revision"), 3)}), 32)
+                "kind": enum(*kinds),
+                "helper": text(100, 1), "base_failures": array(enum(*variants), 3)}), 32)
         elif phase not in {"architect", "test_design"}:
             fields["checked_probes"] = array(text(500, 1), 128)
     if ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
@@ -143,6 +156,7 @@ POLICY_SCHEMA["properties"]["context_mode"] = enum("indexed")
 PROJECT_WORKFLOW = obj({"review_code": {"type": "boolean"}})
 PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
 PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
+PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -181,7 +195,10 @@ def validate_configuration(policy, goal):
         if any(type(n) is not int for n in counts):
             raise Closed("Token limits must use integer counters")
     validate_patterns(policy)
-    if policy.get("project_workflow", {}).get("independent_checks"):
+    workflow = policy.get("project_workflow", {})
+    if workflow.get("architect_consultation") and not workflow.get("independent_checks"):
+        raise Closed("Chief consultation requires independent project checks.")
+    if workflow.get("independent_checks"):
         from .project_context import is_project
         from .project_edits import scoped_provider
         tests = policy["test_paths"]

@@ -157,7 +157,7 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
                 or path.suffix != ".py" or not path.stem.isidentifier()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
         if scoped_provider(policy):
-            policy["project_workflow"]["independent_checks"] = VERSION
+            policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1")
             # Keep future focused discovery consistent with the owner's name template.
             suffix = uuid.uuid4().hex[:12]
             extra = (template.replace("{id}", suffix) if "{id}" in template else
@@ -266,20 +266,27 @@ class Project:
     def root(self, key=None):
         return self._run(key)[0]
 
-    def _history_rows(self, entries, status):
+    def _history_rows(self, entries, statuses, usage):
         for entry in entries:
             if not (Path(entry.path) / "state.json").exists():
                 continue
-            # Always check the snapshot's identity, including filtered and older runs.
-            _, state = self._run(entry.name)
-            if status is None or status == state["status"]:
-                yield {"run_id": entry.name, "updated_at": state["updated_at"],
-                       "status": state["status"], "objective": state["goal"]["objective"]}
+            # Always check identity, even for filtered and older runs.
+            root, state = self._run(entry.name)
+            if statuses is not None and state["status"] not in statuses:
+                continue
+            row = {key: state[key] for key in ("run_id", "updated_at", "status")}
+            if usage:
+                # The selected snapshot is the one we just authenticated.
+                row["snapshot"] = Store(root, state=state)
+            else:
+                row["objective"] = state["goal"]["objective"]
+            yield row
 
-    def history(self, *, status=None, limit=None):
-        """Select from the same private snapshots that passed identity checks."""
+    def history(self, *, status=None, limit=None, usage=False):
+        """Check all identities, then read receipts only for the selected rows."""
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise Closed("History limit must be a positive integer.")
+        statuses = None if status is None else {status} if isinstance(status, str) else set(status)
         self.ready()
         runs = self.home / "runs"
         if not runs.exists() and not runs.is_symlink():
@@ -290,10 +297,12 @@ class Project:
             return row["updated_at"], -int(row["run_id"], 16)
 
         with os.scandir(_private(runs)) as entries:
-            rows = self._history_rows(entries, status)
-            if limit is None:
-                return sorted(rows, key=rank, reverse=True)
-            return nlargest(limit, rows, key=rank)
+            rows = self._history_rows(entries, statuses, usage)
+            selected = sorted(rows, key=rank, reverse=True) if limit is None else nlargest(limit, rows, key=rank)
+        if usage:
+            from .project_usage import history_row
+            return [history_row(row["snapshot"]) for row in selected]
+        return selected
 
     def available(self):
         if self.current.exists() and self._run()[1]["status"] not in TERMINAL:

@@ -190,7 +190,9 @@ class ProviderRecoveryTests(unittest.TestCase):
         self.assertEqual(self.checkpoint(), self.before)
 
     def test_run_shortfall_does_not_replace_or_increase_the_unknown_charge(self):
-        self.blocked(tokens="24000")
+        # Enough for initial dispatch and the later roles, or for the
+        # replacement in isolation. Counting all three exceeds this limit.
+        self.blocked(tokens="105000")
         self.assertIn("run limit", self.invoke("retry", "--wait", answer="retry-effect", expected=2))
         self.assertEqual(self.checkpoint(), self.before)
         self.assertIn("may stop before dispatch", self.invoke("retry"))

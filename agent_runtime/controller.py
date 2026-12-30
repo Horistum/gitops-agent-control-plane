@@ -150,6 +150,17 @@ class Controller:
         # Keep pending, epoch, turn and reservation. Normal dispatch validates
         # the whole reconstructed request before replay, without provider I/O.
 
+    def dispatch_model(self, payload):
+        try:
+            return self.store.effect("model", payload,
+                lambda identity: self.reasoning.execute({**payload, "effect_id": identity}),
+                prepare=getattr(self.reasoning, "prepare", None),
+                recover=getattr(self.reasoning, "recover_completed", None))
+        finally:
+            discard = getattr(self.reasoning, "discard_preparation", None)
+            if discard:
+                discard()
+
     def model(self, phase, task, extra=None):
         limits = self.policy["limits"]
         if "context_retrieval" in task:
@@ -211,7 +222,8 @@ class Controller:
                                  **{key: self.policy[key] for key in
                                     ("allowed_paths", "test_paths", "protected_paths", "critical_paths")}},
                    "criteria": criteria(self.item()) if self.task else [], **(extra or {})}
-        inventory = indexed and not previous and phase in {"discovery", "architect", "test_design", "tester"}
+        inventory = (indexed and not previous and phase in {"discovery", "architect", "test_design", "tester"}
+                     and not (phase == "tester" and task.get("supplement")))
         planning = project and phase == "architect" and (not previous or any(s.get("missing") for s in sources.values()))
         if inventory or planning:
             from .source_index import SourceIndex
@@ -230,6 +242,9 @@ class Controller:
             from .change_review import add_review_context
             from .prompts import project_profile
             payload["retrieval"].update(project_profile(self.policy))
+            from .project_consult import can_consult
+            if can_consult(self.policy, task, phase):
+                payload["retrieval"]["can_consult"] = True
             activity = task.get("context_activity")
             if activity and ("split" in activity[-1] or "rejected" in activity[-1]):
                 payload["retrieval"]["excerpt_adjustments"] = {
@@ -243,15 +258,7 @@ class Controller:
             protect_delivery(self, payload, previous)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")
-        try:
-            result = self.store.effect("model", payload,
-                lambda identity: self.reasoning.execute({**payload, "effect_id": identity}),
-                prepare=getattr(self.reasoning, "prepare", None),
-                recover=getattr(self.reasoning, "recover_completed", None))
-        finally:
-            discard = getattr(self.reasoning, "discard_preparation", None)
-            if discard:
-                discard()
+        result = self.dispatch_model(payload)
         task["turn"] = task.get("turn", 0) + 1
         final_plan = payload["retrieval"].get("final_architect_turn")
         if result.get("protocol_error"):

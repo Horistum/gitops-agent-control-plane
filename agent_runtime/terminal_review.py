@@ -69,6 +69,12 @@ def _review(store, decision, *, full=True):
     for row in decision["feedback"]:
         if row.get("phase") == "owner" and row.get("kind") == "revision":
             print("Requested correction for", _text(row["head"]), "|", _text(row["detail"]))
+    for row in (state.get("task") or {}).get("consultations", []):
+        print("Chief decision |", _text(row["role"]), "->", _text(row["target"] or "owner"),
+              "|", _text(row["head"]))
+        if full:
+            print("  Blocker (untrusted)", _text(row["reason"]))
+            print("  Guidance (untrusted)", _text(row["summary"]))
     if decision["reviews"]:
         print("\nModel reviews and findings | untrusted text")
         for role, review in decision["reviews"].items():
@@ -81,6 +87,12 @@ def _review(store, decision, *, full=True):
     for finding in decision["approval_findings"]:
         print("Prior severe finding | attempt", _text(finding["attempt"]), _text(finding["phase"]),
               _text(finding["head"]), _text(finding["severities"]), _text(finding["kinds"]))
+    proof = (state.get("task") or {}).get("repair_proof")
+    if proof:
+        print("Reproduced before repair", _text(proof["unfixed_head"]), "| failures", len(proof["failed"]))
+        if full:
+            for name in proof["failed"]:
+                print("  ", _text(name))
     if decision["evidence"]:
         print("\nController evidence")
         for name, proof in decision["evidence"].items():
@@ -220,12 +232,13 @@ def _replacement_preview(store, *, wait):
         if minimum > remaining:
             raise Closed(f"The replacement and remaining route require at least {minimum} calls. "
                          f"Only {remaining} remain. The original reservation stays charged.")
-    estimate, budget = replacement_budget(store)
+    estimate, budget, reserve = replacement_budget(store)
     if budget is None:
         return
-    print("Estimated replacement", estimate, "tokens for", role, "| remaining", budget["remaining"],
+    print("Estimated replacement", estimate, "tokens for", role, "| delivery reserve", reserve,
+          "| remaining", budget["remaining"],
           "| unknown reservations stay charged")
-    shortfall = "run limit" if estimate > budget["remaining"] else None
+    shortfall = "run limit" if estimate + reserve > budget["remaining"] else None
     if role in state["policy"]["limits"]["tokens"]["limits"]:
         remaining = budget["by_role"][role]["remaining"]
         print("Remaining role allowance", remaining)
@@ -233,7 +246,7 @@ def _replacement_preview(store, *, wait):
             shortfall = "fixed role limit"
     if shortfall:
         # A rebuilt request can omit optional context or use a narrower final schema.
-        warning = f"The estimated replacement exceeds the {shortfall}. Inspect agentctl budget."
+        warning = f"The replacement or remaining route exceeds the {shortfall}. Inspect agentctl budget."
         if wait:
             raise Closed(warning + " Use agentctl retry for manual review without waiting.")
         print(warning, "Resume checks the actual request and may stop before dispatch.")

@@ -22,7 +22,8 @@ Usage: scripts/agentctl <command> [args...]
        --review-code       Stop before independent testing to inspect or revise
        --from-run ID       Reuse a previous source diff as a draft in a fresh run
   status | usage | history    Inspect runs, costs and next steps
-       history --status STATUS --limit N --json    Filter recent runs
+       history --status STATUS --limit N --json    Filter recent runs (repeat --status)
+       history --usage       Compare consumption and selected totals
   context [--role ROLE]  Inspect requested, delivered and omitted sources per turn
        --summary         Compare calls, lookups and token counts without paths
   budget [--tokens TOTAL]   Inspect or increase this run's token budget

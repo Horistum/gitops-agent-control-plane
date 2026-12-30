@@ -7,6 +7,7 @@ from .change_review import MAX_PATCH, REVIEW_ROLES
 from .contracts import ROLE_SCHEMAS
 from .io import canonical
 from .project import TOKEN_ALLOWANCES
+from .project_consult import CONSULT_BYTES
 from .project_context import PLAN_SEED_BYTES, downstream_roles, reserve_request
 from .project_test_sources import SEED_BYTES
 from .token_budget import admission_estimate
@@ -29,6 +30,8 @@ def remaining_roles(state):
     if phase == "await_human":
         phase = task["resume_phase"]
     if phase in {"apply_developer", "apply_tester"}:
+        if phase == "apply_tester" and task.get("proposal", {}).get("restore_primary"):
+            return ["tester", *downstream_roles(state, "tester")]
         return downstream_roles(state, phase.removeprefix("apply_"))
     if phase == "baseline" and task.get("saved_candidate"):
         phase = "verify"
@@ -63,8 +66,12 @@ def _next_request(state, estimate, later_minimum):
     if diagnostic.get("code") != "TOKEN_BUDGET_EXHAUSTED":
         return None
     details = diagnostic["details"]
-    # Extra context is checked against the current request PLUS the delivery
-    # reserve. Older diagnostics did not record the reserve separately.
+    # A later role's immutable ceiling can prevent the current call. Its
+    # estimate belongs to the later row, not to the current role.
+    if details.get("deferred_by"):
+        return None
+    # The current request includes the delivery reserve in the admission
+    # diagnostic. Only extra context included it in legacy diagnostics.
     frame = state.get("task") or state.get("discovery") or {}
     included = details.get("delivery_reserve")
     if included is None:
@@ -76,13 +83,19 @@ def _forecast(state, roles, overhead, output, estimate):
     frame = state.get("task") or state.get("discovery") or {}
     rows = []
     for role in roles:
-        size = len(canonical(reserve_request(state, role)))
-        followup = _context_bytes(state, role, followup=True)
+        consultation = bool(not rows and role == "chief_plan" and frame.get("consultation"))
+        minimum = reserve_request(state, role, consultation=consultation)
+        size = len(canonical(minimum))
+        # Frozen tests are inside the source window, not additional to it.
+        fixed = sum(len(row["content"].encode()) for row in minimum["input"].get("sources", {}).values())
+        followup = max(0, _context_bytes(state, role, followup=True) - fixed)
         active_lookup = not rows and (frame.get("context_rounds") or frame.get("requested_files"))
-        window = followup if active_lookup else _context_bytes(state, role)
+        window = followup if active_lookup else max(0, _context_bytes(state, role) - fixed)
+        if consultation:
+            window = min(window, CONSULT_BYTES)
         rows.append(_Cost(role, admission_estimate(size, overhead, output),
                           admission_estimate(size + window, overhead, output),
-                          admission_estimate(size + followup, overhead, output)))
+                          0 if consultation else admission_estimate(size + followup, overhead, output)))
     quote = _next_request(state, estimate, sum(row.base for row in rows[1:]))
     if quote is not None:
         rows[0] = replace(rows[0], base=quote, context=quote)
@@ -104,12 +117,17 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     context = sum(row.context for row in rows)
     print("Token forecast | one pass |", len(rows), "call" if len(rows) == 1 else "calls", "| overhead", overhead,
           "| output reserve", settings["output_reserve"], "per call")
+    if (state.get("task") or {}).get("consultation"):
+        print("Includes one chief_plan consultation followed by a return to the requesting role.")
     print(f"  {'Role':<18} {'Base':>12} {'With context':>14}")
+    planned = {}
     for row in rows:
+        # A consultation and a later mandatory plan review share one cap.
+        planned[row.role] = planned.get(row.role, 0) + row.context
         cap = settings.get("limits", {}).get(row.role)
         if cap is not None and budget:
             cap = budget["by_role"][row.role]["remaining"]
-        warning = f"  exceeds role balance {cap}" if cap is not None and row.context > cap else ""
+        warning = f"  exceeds role balance {cap}" if cap is not None and planned[row.role] > cap else ""
         print(f"  {row.role:<18} {row.base:>12} {row.context:>14}{warning}")
     print(f"  {'Remaining':<18} {minimum:>12} {context:>14}")
     if budget:
@@ -129,8 +147,9 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     elif available > len(rows) and limits["context_rounds"] > 1:
         extra = max(row.followup for row in rows)
         print("One extra full context turn could add about", extra, "tokens | planning total", total + extra)
-    print("Base includes the goal, role instructions and schema. Context adds full source and patch windows.")
-    if estimate is not None or (state.get("diagnostic") or {}).get("code") == "TOKEN_BUDGET_EXHAUSTED":
+    print("Base includes the goal, role instructions, schema and required frozen tests. "
+          "Context fills the remaining source and patch windows.")
+    if _next_request(state, estimate, 0) is not None:
         print("Both columns use the known estimate for the next request.")
     print("Actual usage may differ. Extra turns, risk escalation and repairs can cost more.")
     return total
