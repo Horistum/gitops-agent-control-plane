@@ -1,4 +1,4 @@
-# V8 local investigation
+# V8.1 local investigation
 
 Run `python3 scripts/codex-live-v8.py self-test` from a committed checkout
 on Linux as a regular user. It runs the offline regression suite using local Git,
@@ -17,7 +17,7 @@ history. It requires the owner's existing bare V5 repository at
 `7d3725fd7d256e7e0e064f3b1c1d8f48fbcd9988`. It checks both parents and
 the reviewed tree before copying from V5. It never writes to the source repo
 or the V5 repository. Publication uses a separate local Git repository.
-The controller, logs and product live under `~/gitops-codex49-v8` (0700).
+The controller, logs and product live under `~/gitops-codex49-v8-1` (0700).
 The distributed launcher expects the pinned commit in `~/gitops-agent-control-plane`.
 These experiments ship with the source distribution. They are outside the installed CLI.
 
@@ -30,6 +30,45 @@ Generated checks and product tests run in disposable snapshots with networking
 disabled. Treat all generated code, observations and proposals as untrusted.
 Inspect the source of each proposed measurement before executing it. Passing
 a black-box test cannot prove a hostile implementation honest.
+
+## Continuing a V8 audit that ran out of source context
+
+If both original audits have explicit final responses and one stopped with
+`blocked` after dropping requested content, use this path instead of `prepare`.
+Run the V8.1 launcher from the same home in a private terminal.
+
+```bash
+python3 scripts/codex-live-v8.py import-v8
+python3 scripts/codex-live-v8.py inspect --details
+python3 scripts/codex-live-v8.py supplement --only B
+```
+
+Import reads the locked original `~/gitops-codex49-v8` from controller
+`8394f84f8ff8803c63736586b889bdd72e036e2e`. It replays source selection from
+the pinned product locally, verifies the session identities and outputs,
+and reconstructs all reservation costs in the new directory. It carries the
+verified baseline and local image pin. Unknown, incomplete, incompatible or
+later-stage runs cannot be imported. The old directory stays untouched.
+
+The preview shows actual delivery by path, line range and byte size. A full
+request marked omitted can still have a smaller excerpt under a separate key.
+Review coverage and the admission estimate. Substitute A if that audit was
+blocked. Only after review, run the following command and confirm the phrase.
+
+```bash
+python3 scripts/codex-live-v8.py supplement --only B --send
+python3 scripts/codex-live-v8.py inspect --details
+```
+
+One additional request is allowed per eligible auditor. It uses only that
+auditor's summary and previously requested, omitted source paths on the same
+base. Its own journal debits the same per-role and total token limits. The
+original refusal remains in history. If a receipt was saved, repeating the
+same command consumes it without another call. An uncertain dispatch cannot
+be sent again. Only if both audits have valid, source-backed `ready` or
+`no_findings` outcomes can you proceed to `draft`. A second block stops the
+experiment. No fallback promotes an incomplete audit. The report identifies
+carried usage and supplements so comparisons can distinguish extended audits.
 
 ## Sequence
 
@@ -51,8 +90,8 @@ Use one command at a time. Stop on any unexpected output.
 | `diff`, then `approve` | Display the exact candidate, replay its probes and authorize only the bound local merge. Alternatively use `reject` or `replan`. |
 | `resume`, then `report` | Finish the approved merge offline. Verify postmerge evidence and open the sealed V5 comparison. With no work selected, go straight to `report`. |
 
-Only `audit`, `draft`, `oppose` and `develop` request generation. Each accepts
-`--one`. For a single audit step name A or B. Only these live commands expose
+For normal steps, `audit`, `draft`, `oppose` and `develop` may request generation. Each accepts
+`--one`. The optional `supplement --send` always dispatches at most once. For a single audit step name A or B. Only these live commands expose
 repository content to Codex. The verifier and opponent receive case data only
 after both auditors have closed. The auditors never receive a solution, earlier
 claim, benchmark, prior run or each other's transcript. Independence means
@@ -74,8 +113,8 @@ separate sessions and evidence, without assuming independent model errors.
   approval and postmerge verification. A fresh measurement must match the
   declared target on both candidate and merge. The external sample is opened
   after the selection is final and recorded in `comparison.json`.
-- Each audit gets three answered turns. The verifier and opponent each get
-  two. Each stage has one additional reservation for a confirmed replacement
+- Each audit gets three regular turns plus the optional supplement above. The verifier and opponent each get
+  two. Each regular stage has one additional reservation for a confirmed replacement
   of an unknown outcome. Delivery allows sixteen calls including repairs.
   The shared token ledger can stop any stage earlier. The investigation
   target of 125,000 is advisory. The default 320,000 admission budget covers

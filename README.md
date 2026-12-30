@@ -43,7 +43,7 @@ reference fixture results in `.demo/runs/`.
 ### Measure investigation and delivery costs
 
 Run `python3 scripts/codex-live-v8.py self-test` from a committed Linux checkout
-to exercise the [V8 workflow](docs/EXPERIMENT-V8.md) without a provider.
+to exercise the [V8.1 workflow](docs/EXPERIMENT-V8.md) without a provider.
 The live comparison requires a specific local V5 merge. Other projects can
 use [indexed context and token limits](docs/OPERATIONS.md#optional-token-limits)
 independently.

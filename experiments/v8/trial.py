@@ -115,9 +115,9 @@ class Trial:
     def check_accounting(self):
         """Detect rollbacks even across stages, including abandoned unknowns."""
         from agent_runtime.store import Store
-        from .sessions import TURNS
+        from .sessions import stage_names
         receipts, intents, calls = {}, [], 0
-        for root in [*(self.audit / role for role in TURNS), self.state]:
+        for root in [*(self.audit / role for role in stage_names()), self.state]:
             if (root / "state.json").exists():
                 state = Store(root).state
                 calls += state["model_calls"]
@@ -159,7 +159,7 @@ class Trial:
                               image=image, codex=codex, seed=secrets.token_hex(16), baseline=digest(proof)))
         print("READY | 79 tests + CLI passed in rootless Podman | No generation requested.")
 
-        print("Budget", total, "| Live commands: audit, draft, oppose, develop.")
+        print("Budget", total, "| Live commands: audit, supplement --send, draft, oppose, develop.")
         print("Local Git only. Independent fresh sessions. No earlier audit or benchmark input.")
         print(OBJECTIVE)
 

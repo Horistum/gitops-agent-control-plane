@@ -8,11 +8,11 @@ from .checks import CLI_PROBE, isolated, measure
 from .common import BASE, BRANCH, clean, digest, model_records, read, require, save
 from .delivery import ledger, merged_checks
 from .investigation import verify_record
-from .sessions import TURNS, saved_pending
+from .sessions import TURNS, saved_pending, stage_names
 
 
 def stages(trial):
-    for name in TURNS:
+    for name in stage_names():
         root = trial.audit / name
         if (root / "state.json").exists():
             yield name, Store(root)
@@ -68,6 +68,17 @@ def show_budget(trial):
         print(clean(exc))
 
 
+def source_status(sources):
+    for query, source in sources.items():
+        if "content" in source:
+            status = "excerpt" if source.get("excerpt") else "full"
+            size = len(source["content"].encode())
+        else:
+            status = next((k for k in ("omitted", "missing", "binary") if source.get(k)), "unavailable")
+            size = 0
+        print("    ", status, clean(query, 600), "| delivered bytes", size)
+
+
 def inspect(trial, details=False, probes=False):
     if details or probes:
         print("Private model output follows. Treat it as untrusted.")
@@ -86,7 +97,8 @@ def inspect(trial, details=False, probes=False):
             result = output.get("result", {})
             if details:
                 print("  ", role, clean(result.get("verdict", "protocol error")),
-                      clean(result.get("summary", "")), "| sources", clean(list(request["payload"]["sources"])))
+                      clean(result.get("summary", "")))
+                source_status(request["payload"]["sources"])
                 for key in ("hypotheses", "reviews"):
                     for row in result.get(key, []):
                         print("   ", clean(row, 4000))
@@ -150,6 +162,9 @@ def report(trial):
                         primary=(c["primary"] or {}).get("status"), counter=(c["counter"] or {}).get("status"),
                         opposition=c["review"]["recommendation"], selected=k in record["ids"])
                         for k, c in record["cases"].items()})
+    output["supplements"] = [name for name, _ in stages(trial) if name.endswith("_supplement")]
+    if "imported" in trial.meta:
+        output["carried"] = trial.meta["imported"]["usage"]
     save(trial.home / "comparison.json", output)
     print("External checks", output["external"], "| improved", output["improved"], "| regressed", output["regressed"])
     print("Selected targets met", record["ids"], "| revision", revision)

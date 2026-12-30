@@ -11,6 +11,7 @@ from agent_runtime.git import GitRepository
 from agent_runtime.source_index import SourceIndex
 from .common import (BASE, BRANCH, OBJECTIVE, PROTECTED, clean, confirm, digest,
                      model_records, read, require)
+from .context import select_sources
 from .probes import JSON_FIELDS
 
 
@@ -83,13 +84,23 @@ In semantic, explain precisely what a person or consumer can determine from this
 and which superficial changes must not satisfy the check. For other verdicts leave it empty."""
 
 
-def session(trial, role, fixed, create=False):
+def stage_names():
+    return (*AUDITS, *(name + "_supplement" for name in AUDITS), "probe", "opponent")
+
+
+def session(trial, role, fixed, create=False, *, supplement=False):
     """Separate effect ledger and immutable input binding for every investigator."""
     from agent_runtime.store import Store, runtime_fingerprint
-    policy = dict(reasoning=trial.policy["reasoning"], limits=dict(model_calls=TURNS[role]+1))
+    meta = trial.meta
+    if role in AUDITS and not supplement and "imported" in meta:
+        # Imported sessions remain immutable and retain their original authority.
+        meta = meta["imported"]["meta"]
+        create = False
+    limit = 1 if supplement else TURNS[role] + 1
+    policy = dict(reasoning=trial.policy["reasoning"], limits=dict(model_calls=limit))
     identity = digest(dict(role=role, fixed=fixed, policy=policy, base=BASE,
-                           program=trial.program, environment=trial.meta))
-    folder = trial.audit / role
+                           program=meta["program"], environment=meta))
+    folder = trial.audit / (role + "_supplement" if supplement else role)
     if not (folder / "state.json").exists():
         require(create, f"Missing {role} ledger. Complete the preceding step.")
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -194,7 +205,7 @@ def transcript(store):
     return rows
 
 
-def payload_for(index, role, fixed, rows):
+def payload_for(index, role, fixed, rows, *, legacy=False):
     """No other investigator's answer, usage, benchmark or prior-run state."""
     payload = dict(phase=role, goal=OBJECTIVE, base=BASE, context_followups_remaining=TURNS[role]-len(rows)-1,
                    authority=dict(allowed_paths=["agent_runtime/*.py"], protected_paths=PROTECTED),
@@ -213,7 +224,13 @@ def payload_for(index, role, fixed, rows):
             verified = [row for row in fixed.values() if row["source_verified"]]
             files = list(dict.fromkeys(row["source"] for row in verified))
             terms = list(dict.fromkeys(row["anchor"].strip()[:180] for row in verified))
-        payload.update(index.resolve(files, terms, max_bytes=16000))
+        if legacy:
+            # Reconstruct the original request byte for byte during offline import.
+            payload.update(index.resolve(files, terms, max_bytes=16000))
+        else:
+            seen = {path for _, q, _ in rows
+                    for path, data in q["payload"]["sources"].items() if "content" in data}
+            payload.update(select_sources(index, files, terms, max_bytes=16000, seen=seen))
     return payload
 
 
@@ -259,6 +276,9 @@ def investigate(trial, role, fixed, *, live=False, one=False, retry=False):
     """Reuse a closed transcript, or stop after one requested intermediate step."""
     store = session(trial, role, fixed, create=live)
     rows = transcript(store)
+    if role in AUDITS:
+        from .continuation import audit_history
+        rows = audit_history(trial, role, rows)
     if final(rows, role):
         require(not retry, "This stage is already closed.")
         return rows
@@ -280,7 +300,10 @@ def investigate(trial, role, fixed, *, live=False, one=False, retry=False):
             elif pending and not saved_pending(store):
                 require(pending["dispatch_state"] == "not_started",
                         "Unknown dispatch. Inspect before --one --retry-unknown.")
-            print(role, len(rows)+1, "/", TURNS[role], "| source entries", len(payload["sources"]), flush=True)
+            sources = payload["sources"]
+            delivered = sum("content" in item for item in sources.values())
+            print(role, len(rows)+1, "/", TURNS[role], "| sources delivered", delivered,
+                  "of", len(sources), flush=True)
             try:
                 output = store.effect("model", payload,
                     lambda key: provider.execute({**payload, "effect_id": key}), prepare=provider.prepare)

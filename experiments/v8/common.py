@@ -19,7 +19,7 @@ MAX_ITEMS = 3
 IMAGE = "docker.io/library/python:3.12-slim"
 LOGIN = Path.home() / ".codex-gitops49"
 
-DEFAULT_WORK = Path.home() / "gitops-codex49-v8"
+DEFAULT_WORK = Path.home() / "gitops-codex49-v8-1"
 DELIVERY_LIMIT = 16
 BASE_COUNT = 79
 # Keep experiment-owned files distinct from versioned tests already in the product.

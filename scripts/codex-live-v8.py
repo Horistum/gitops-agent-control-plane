@@ -106,10 +106,10 @@ def controller_copy(home, work):
 
 
 def private_lock(work, stack):
-    if len(sys.argv) == 1 or sys.argv[1] in ("prepare", "self-test") or {"-h", "--help"}.intersection(sys.argv[1:]):
+    if len(sys.argv) == 1 or sys.argv[1] in ("prepare", "import-v8", "self-test") or {"-h", "--help"}.intersection(sys.argv[1:]):
         work.mkdir(mode=0o700, exist_ok=True)
     require(work.is_dir() and not work.is_symlink() and work.stat().st_uid == os.getuid()
-            and stat.S_IMODE(work.stat().st_mode) == 0o700, "Use prepare first. V8 requires a private 0700 directory.")
+            and stat.S_IMODE(work.stat().st_mode) == 0o700, "Use import-v8 or prepare first. V8 requires a private 0700 directory.")
     fd = os.open(work / ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     stack.callback(os.close, fd)
     info = os.fstat(fd)
@@ -129,7 +129,7 @@ def launch():
     home = Path.home()
     require(home.is_absolute() and home == home.resolve(), "Use a real Linux home directory.")
     isolate(home)
-    work = home / "gitops-codex49-v8"
+    work = home / "gitops-codex49-v8-1"
     with ExitStack() as stack:
         try:
             private_lock(work, stack)

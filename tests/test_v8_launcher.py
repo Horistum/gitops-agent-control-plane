@@ -45,7 +45,7 @@ class V8LauncherTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name).resolve()
         self.source = self.home / "gitops-agent-control-plane"
-        self.work = self.home / "gitops-codex49-v8"
+        self.work = self.home / "gitops-codex49-v8-1"
         self.controller = self.work / "controller"
         self.script = self.source / "scripts" / LAUNCHER.name
         self.download = self.home / LAUNCHER.name

@@ -1,4 +1,4 @@
-"""V8 experiment. Live commands are audit, draft, oppose and develop."""
+"""V8.1. Live commands are audit, supplement --send, draft, oppose and develop."""
 import argparse
 import os
 import subprocess as sp
@@ -18,13 +18,16 @@ from .trial import DEFAULT_TOTAL, Trial
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("self-test", "prepare", "doctor", "audit", "draft", "verify", "oppose", "plan", "decide",
+    for name in ("self-test", "prepare", "import-v8", "supplement", "doctor", "audit", "draft", "verify", "oppose", "plan", "decide",
                  "approve-plan", "develop", "inspect", "diff", "approve", "reject", "replan",
                  "resume", "report", "explain", "recover", "retry-delivery"):
         p = commands.add_parser(name, allow_abbrev=False)
         if name == "prepare":
             p.add_argument("--tokens", type=int, default=DEFAULT_TOTAL,
                            help=f"Lifetime admission limit (default {DEFAULT_TOTAL})")
+        if name == "supplement":
+            p.add_argument("--only", choices=["A", "B"], required=True)
+            p.add_argument("--send", action="store_true", help="Confirm one new request in the terminal")
         if name == "audit":
             p.add_argument("--only", choices=["A", "B"])
         if name in ("audit", "draft", "oppose", "develop"):
@@ -60,11 +63,19 @@ def execute(trial, args):
                 "Offline verification incomplete.")
         print("PASS | local fixtures only | no Codex generation, Podman, V5 or network required")
         return
+    if op == "import-v8":
+        from .continuation import import_v8
+        import_v8(trial)
+        return show_budget(trial)
     if op == "prepare":
         require(0 < args.tokens <= 10**9, "Enter a positive token budget up to 1 billion.")
         trial.bootstrap(True, args.tokens)
         return
     trial.bootstrap(False)
+    if op == "supplement":
+        from .continuation import supplement
+        supplement(trial, "audit_" + args.only.lower(), send=args.send)
+        return show_budget(trial)
     if op == "doctor":
         Reasoning(trial.policy["reasoning"]).preflight(readiness=True)
         Verification(trial.policy["execution"]).preflight()
