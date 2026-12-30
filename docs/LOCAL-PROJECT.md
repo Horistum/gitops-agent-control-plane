@@ -115,12 +115,56 @@ Use `--one` to advance a single controller step. Each step makes at most one
 model request. Roles receive a bounded repository inventory or planned files
 and can request exact files, excerpts and searches.
 
-During `run` and `resume`, a terminal shows the current step and elapsed
+During foreground `run` and `resume`, a terminal shows the current step and elapsed
 time on stderr after five seconds, then every fifteen seconds. Press Ctrl+C
 once to finish the current step, save its result and stop before the next
 step. Check `agentctl status` and use `agentctl resume` when ready. A second
 Ctrl+C forces an interruption and can leave an unknown provider outcome.
 There is no automatic retry. At confirmation prompts Ctrl+C cancels the prompt.
+
+### Run in the background
+
+After project initialization, give the worker one goal and confirm the displayed
+scope and cost exposure once. This example starts a fresh local run.
+
+```bash
+agentctl run "Keep an explicit zero replica count when reading a manifest." \
+  --keep "An absent replica count still defaults to one." --background
+```
+
+The launch checks the original tests and creates a private run. It returns
+success after the worker acquires the supervisor lock and accepts the handoff.
+Only `COMPLETED` with verified postmerge evidence means delivery succeeded.
+A failed launch can leave a resumable run. Check `agentctl status` before
+starting again. The worker advances discovery, design, implementation,
+testing, bounded repairs and review under the original policy and budget.
+It waits through eligible temporary external delays. Stable holds incur no
+model calls. It exits when the run completes or is cancelled.
+
+| Operator intent | Command and effect |
+|---|---|
+| Inspect progress | `agentctl status` shows the live lock. `agentctl context --summary` shows role costs. |
+| Pause | `agentctl pause` stops between steps. A busy call may finish and incur a charge. Check for the paused status. |
+| Lift a pause | Confirm `agentctl continue`. Other holds remain in force. |
+| Decide | Review `agentctl diff` and use `agentctl approve --full` or reject the displayed candidate. |
+| Recover after worker exit | Check status first. Use `agentctl resume --background` with the original controller and the same project. |
+| Stop unmerged work | Confirm `agentctl cancel`. The worker exits when it observes cancellation. |
+
+An active worker can start the next eligible step immediately after any
+owner action, including a budget increase, correction or permission to replace
+an uncertain call. Review recovery and potential charges before confirming.
+There is no need to run `resume` after a decision while the worker is active.
+The CLI rejects a second driver. Use the foreground for `--one` or
+`--review-code`. A run created with a code review checkpoint keeps it.
+
+The worker uses the same local account, state, credentials and installation.
+Keep that installation available. Closing a terminal is fine after launch.
+Suspending the host or shutting down WSL stops progress. For continuous
+operation use a persistent Linux host and the [service setup](RECOVERY-170.md#local-supervisor-and-review)
+with a fixed private run directory and one scheduler. This local project mode
+accepts commands from the owner through the CLI. GitHub publication uses a
+[separate policy](OPERATIONS.md). Issue comments and project fields cannot
+authorize local actions.
 
 ### Inspect planning and test context
 
@@ -424,8 +468,9 @@ for the costs and stopping conditions. Ctrl+C during the wait or Enter at
 the prompt leaves the run alone. A changed decision stops the command. A saved
 receipt calls for `reconcile-effect`. Without it, `retry-effect` retires the
 uncertain request and permits a potentially billable replacement. The old
-reservation remains charged. Only a separate `agentctl resume --one` advances
-one step. Stop and inspect the new status before continuing.
+reservation remains charged. An active supervisor may send the replacement
+immediately. In foreground mode use `agentctl resume --one` and inspect the
+new status before continuing.
 
 If an earlier controller owns a pending effect, keep using that controller
 for all decisions and execution. From the product directory you may run

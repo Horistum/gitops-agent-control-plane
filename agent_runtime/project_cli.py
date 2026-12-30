@@ -13,11 +13,12 @@ from .codex_limits import read_limits
 from .diagnostics import safe_text
 from .doctor import diagnose
 from .formatting import table
-from .io import Closed
+from .io import Closed, locked
 from .planning import plan_table
 from .project import Project, export_result
 from .project_forecast import print_run_forecast
 from .project_status import limit_rows, print_history, print_status, usage_table
+from .project_supervisor import start_background, supervisor_active
 from .service import RunService
 from .store import Store, validate_authority
 from .terminal_review import decide, show_diff
@@ -84,6 +85,8 @@ def parser():
     start.add_argument("--dry-run", action="store_true", help="Preview scope and budget offline")
     resume = add("resume", "Advance the current run with the original permissions and remaining budget.")
     for sub in (start, resume):
+        sub.add_argument("--background", action="store_true",
+                         help="Supervise this run after terminal exit. Wait at owner decisions.")
         sub.add_argument("--one", action="store_true", help="Advance one controller step at most")
         sub.add_argument("--review-code", action="store_true",
                          help="Stop after the developer's changes pass the original tests, before the tester")
@@ -118,6 +121,8 @@ def parser():
     for name, description in (
         ("approve", "Review and authorize the displayed plan or merge in the private run repository."),
         ("reject", "Reject the unmerged candidate and end this run."),
+        ("pause", "Pause the current run between steps."),
+        ("continue", "Confirm lifting an owner pause. A supervisor can continue automatically."),
         ("cancel", "Stop unmerged work, preserving history."),
         ("retry", "Review a recovery action for an interrupted or failed operation."),
         ("replan", "Retire this attempt and plan again within this run's budget."),
@@ -211,6 +216,21 @@ def _drive(engine, one, review_code=False):
     return 0 if summary["status"] == "COMPLETED" else 2
 
 
+def _advance(root, args, engine=None):
+    if args.background:
+        pid = start_background(root)
+        print("Supervisor started | PID", pid, "| run", root.name)
+        print("Next: agentctl status  |  agentctl pause  |  agentctl context --summary")
+        return 0
+    if supervisor_active(root):
+        raise Closed("A supervisor is already active. Use agentctl status or agentctl pause.")
+    from .project_pause import apply_pause
+    with locked(root / "project-driver"):
+        if apply_pause(root):
+            raise Closed("Pause still pending. Check agentctl status.")
+        return _drive(engine or Controller.resume(root), args.one, args.review_code)
+
+
 def _start(project, args):
     doctor = args.command_name == "doctor"
     checkout, head, policy, goal, plan = project.inputs(
@@ -226,6 +246,9 @@ def _start(project, args):
         return 0
     draft = None
     policy["project_workflow"]["review_code"] = args.review_code
+    if args.background:
+        print("Background supervision continues after terminal exit within the displayed limits.")
+        print("Owner decisions and uncertain calls wait for consent. Eligible work resumes automatically.")
     if args.review_code:
         print("Review    Stop after original tests, before requesting independent tests.")
     if args.omit_hunk and not args.from_run:
@@ -260,7 +283,8 @@ def _start(project, args):
         print("No action taken.")
         return 0
     _doctor(checkout, head, policy, goal)
-    return _drive(project.start(policy, goal, head, draft=draft), args.one, args.review_code)
+    engine = project.start(policy, goal, head, draft=draft)
+    return _advance(engine.root, args, engine)
 
 
 def _account_limits(project, root):
@@ -277,6 +301,8 @@ def _account_limits(project, root):
 
 def _execute(project, args):
     op = args.command_name
+    if op in {"run", "resume"} and args.background and (args.one or args.review_code):
+        raise Closed("--background cannot be combined with --one or --review-code.")
     if op == "init":
         _describe(project.configure(args), args.test_pattern)
         print("Saved", project.settings, "\nNext: agentctl doctor")
@@ -318,7 +344,7 @@ def _execute(project, args):
         value = RunService(root).usage()
         print(json.dumps(value) if args.json else usage_table(value))
     elif op == "resume":
-        return _drive(Controller.resume(root), args.one, args.review_code)
+        return _advance(root, args)
     elif op == "diff":
         return show_diff(root)
     elif op == "export":

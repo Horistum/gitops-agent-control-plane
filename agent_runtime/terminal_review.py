@@ -11,7 +11,7 @@ from .diagnostics import safe_text
 from .explain import action_guidance, evidence_summary
 from .formatting import table
 from .git import sha
-from .io import Closed, Unavailable
+from .io import Busy, Closed, Unavailable
 from .planning import replan_minimum
 from .project_status import limit_rows
 from .recovery import TERMINAL, pending_model_frame
@@ -173,7 +173,7 @@ def _choice(store, decision, command):
         name = "cancel"
     elif command == "retry":
         name = _retry(decision, choices)
-    elif command in {"replan", "cancel"}:
+    elif command in {"pause", "continue", "replan", "cancel"}:
         name = command
     else:
         raise Closed("Unknown project decision.")
@@ -310,14 +310,36 @@ def _wait_for_retry(service, store, decision, receipt):
 
 def decide(root: Path, command: str, *, full=False, wait=False) -> int:
     """Confirm one exact owner action without holding the writer lock during input."""
+    from .project_supervisor import supervisor_active
+
     service = RunService(root)
     store, decision = _snapshot(service)
+    if command in {"pause", "continue"}:
+        _current_project(store)
+        if command == "pause" and decision["paused"]:
+            print("Already paused. Check agentctl status.")
+            return 0
+        if command == "continue" and (decision.get("technical_recovery") or {}).get("exhausted"):
+            raise Closed("Technical retries exhausted. Use agentctl retry to review the exact recovery.")
     if command == "retry":
         choice, binding = _retry_choice(service, store, decision, wait)
     else:
         choice, binding = _choice(store, decision, command)
     name = choice["id"]
-    full = full or command not in {"approve", "retry"} or name == "approve-work"
+    if name == "pause":
+        try:
+            service.act("pause", decision["decision_hash"])
+        except Busy:
+            if not supervisor_active(service.root):
+                raise Closed("Another step is active. Pause was not recorded. Retry agentctl pause.") from None
+            from .project_pause import queue_pause
+            queue_pause(store)
+            print("Pause requested. The supervisor checks between steps. Verify with agentctl status.")
+        else:
+            print("Recorded pause | run", _text(decision["run_id"]))
+            print("Next: agentctl status")
+        return 0
+    full = full or command not in {"approve", "retry", "continue"} or name == "approve-work"
     _review(store, decision, full=full)
     try:
         _patch(service, decision, required=name == "approve", full=full)
@@ -332,6 +354,9 @@ def decide(root: Path, command: str, *, full=False, wait=False) -> int:
         print("Rejecting cancels this run. Use agentctl replan for another attempt.")
     if name == "approve":
         print("Approval allows a merge into the run repository only. Your checkout stays unchanged.")
+    supervised = supervisor_active(service.root)
+    if supervised and name != "cancel":
+        print("Supervisor active. Eligible work may advance automatically and incur additional charges.")
     token = "reject" if command == "reject" else name
     try:
         answer = input(f"Type '{token}' to confirm or press Enter to leave unchanged > ")
@@ -345,12 +370,14 @@ def decide(root: Path, command: str, *, full=False, wait=False) -> int:
         # The actual merge independently checks the base and updates it by CAS.
         if service.status()["product"]["base_ref_sha"] != decision["base"]:
             raise Closed("The run's base branch changed. Approval refused.")
-    if name == "retry-effect":
+    if name in {"retry-effect", "continue"}:
         _current_project(store)
+    if name != "cancel" and not supervised and supervisor_active(service.root):
+        raise Closed("Supervisor started during confirmation. Review agentctl status before acting.")
     result = service.act(name, decision["decision_hash"], binding=binding)
     print("Recorded", token, "|", _text(result["status"]), "| phase", _text(result["phase"]))
     if result["status"] not in TERMINAL:
         ready = not result["paused"] and result["status"] in {"RUNNING", "WAITING_EXTERNAL"}
         resume = "agentctl resume --one" if name == "retry-effect" else "agentctl resume"
-        print("Next:", resume if ready else "agentctl status")
+        print("Next:", resume if ready and not supervisor_active(service.root) else "agentctl status")
     return 0

@@ -18,6 +18,7 @@ Usage: scripts/agentctl <command> [args...]
   doctor                 Check the provider and run original tests without generation
   run "goal"             Deliver a bounded change in a private local repository
        --keep "behavior"   Require tests preserving existing behavior (repeatable)
+       --background        Run unattended, waiting for required decisions (also on resume)
        --review-code       Stop before independent testing to inspect or revise
        --from-run ID       Reuse a previous source diff as a draft in a fresh run
   status | usage | history    Inspect runs, costs and next steps
@@ -29,6 +30,7 @@ Usage: scripts/agentctl <command> [args...]
   restore [--hunk ID]    List or undo chosen source changes without a model
   limits | status --limits    Query current Codex limits without generation
   diff | approve | reject     Review and decide in the terminal
+  pause | continue          Stop between steps or lift an owner pause
   resume | retry | replan | cancel    Continue or recover a run
        approve --full | retry --full   Include the full patch before confirmation
        retry --wait            Wait, check limits online and ask for consent
@@ -94,7 +96,7 @@ main() {
         *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
       esac
       ;;
-    status|usage|limits|history|context|budget|revise|restore|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
+    status|usage|limits|history|context|budget|revise|restore|diff|approve|reject|resume|pause|continue|retry|replan|cancel|doctor|export)
       exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)

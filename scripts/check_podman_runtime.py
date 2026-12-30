@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 from agent_runtime.controller import Controller
@@ -117,6 +118,35 @@ def check_project_commands(root, product, image):
     print("Verified project CLI, regions/v1 over command/v2, focused unittest, regression binding, "
           "budget increase, selected-hunk revision, "
           "fresh approval, history and local export.")
+
+    def wait_for_status(expected):
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            current = json.loads(invoke("status", "--json"))
+            if current["status"] == expected:
+                return current
+            if current["status"] not in {"RUNNING", "WAITING_EXTERNAL"}:
+                raise SystemExit(f"Background delivery stopped at {current['status']} in {current['phase']}")
+            time.sleep(1)
+        raise SystemExit(f"Background delivery did not reach {expected}")
+
+    # Launch from the public CLI and let its process exit. No client calls tick
+    # or resume. An explicit decision on the temporary fixture unlocks the merge.
+    launch = invoke("run", "Return two from value()", "--keep", "value() still returns an integer.",
+                    "--background", answer="run\n")
+    if "Supervisor started" not in launch:
+        raise SystemExit("Missing supervisor startup acknowledgement")
+    held = wait_for_status("NEEDS_DECISION")
+    if held["merge_sha"] or "new behavior 1 | preserved behavior 1" not in invoke("diff"):
+        raise SystemExit("Background delivery did not retain both independent checks before approval")
+    if "Supervisor active" not in invoke("approve", "--full", answer="approve\n"):
+        raise SystemExit("Owner confirmation did not disclose automatic continuation")
+    final = wait_for_status("COMPLETED")
+    if (not final["merge_sha"] or final["model_calls"] != held["model_calls"]
+            or final["run_id"] != held["run_id"] or final["run_id"] == first["run_id"]
+            or original != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)):
+        raise SystemExit("Background worker lost its run binding or changed the source checkout")
+    print("Verified detached project from initial goal through Podman, owner decision and postmerge checks.")
 
 
 def main():

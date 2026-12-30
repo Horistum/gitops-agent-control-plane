@@ -203,6 +203,10 @@ def budget_command(root, total=None):
         raise Closed("Choose a new total above the current limit and charge, up to 1000000000000.")
     if not state.get("pending") and estimate is not None and total < charged + estimate:
         raise Closed(f"The next admission needs an estimated total of at least {charged + estimate}.")
+    from .project_supervisor import supervisor_active
+    supervised = supervisor_active(root)
+    if supervised:
+        print("Supervisor active. Raising this limit can immediately restart eligible work.")
     print("New total", total, "| remaining after increase", total - charged)
     if total < planning_total:
         print("The proposed total is", planning_total - total, "tokens below the context forecast.")
@@ -215,10 +219,12 @@ def budget_command(root, total=None):
         print("Budget unchanged.")
         return 0
     with locked(root):
+        if not supervised and supervisor_active(root):
+            raise Closed("Supervisor started during confirmation. Review agentctl status before acting.")
         current = _snapshot(root)
         if current.binding() != review.binding():
             raise Closed("Run or accounting changed. Review the budget again.")
         _increase(current, total)
-    print("Token limit increased to", total, "for this run only. No calls sent.")
+    print("Token limit increased to", total, "for this run only.")
     print("Next: agentctl status")
     return 0

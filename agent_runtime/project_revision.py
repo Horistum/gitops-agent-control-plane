@@ -164,6 +164,7 @@ def revise(root, feedback, ids=None):
 def _request(root, feedback, ids, *, restoring):
     """Preview without a lock, then authorize an exact repair, never a merge."""
     from .service import RunService
+    from .project_supervisor import supervisor_active
     from .terminal_review import _escape, _patch, _review, _snapshot
 
     _check_feedback(feedback)
@@ -181,11 +182,14 @@ def _request(root, feedback, ids, *, restoring):
         print("Selected source changes | untrusted text with control characters escaped")
         _display(selected, full=True)
     print("This uses one repair and clears merge approval. Frozen tests remain mandatory.")
+    supervised = supervisor_active(root)
+    if supervised:
+        print("Supervisor active. Eligible work may advance automatically and incur additional charges.")
     if restoring:
-        print("Resume --one will apply only these reversals, without a model call.")
+        print("The next step applies only these reversals, without a model call.")
         print(f"Later testing and review will require at least {minimum} model calls.")
     else:
-        print(f"Resume will share this feedback with the model. At least {minimum} calls will be needed.")
+        print(f"The next step shares this feedback with the model. At least {minimum} calls will be needed.")
     if "tokens" in store.state["policy"]["limits"]:
         budget = service.usage()["token_budget"]
         print("Remaining tokens", budget["remaining"], "| no increase included")
@@ -201,8 +205,13 @@ def _request(root, feedback, ids, *, restoring):
     if answer.strip() != name:
         print("No action taken.")
         return 0
+    if not supervised and supervisor_active(root):
+        raise Closed("Supervisor started during confirmation. Review agentctl status before acting.")
     service.act(name, decision["decision_hash"], binding=binding, reason=feedback,
                 hunks=[h.id for h in selected])
+    if supervisor_active(root):
+        print("Correction recorded. Next: agentctl status")
+        return 0
     print("Correction recorded. No model call was made.")
     print("Next: agentctl resume --one" if restoring else "Next: agentctl resume")
     return 0

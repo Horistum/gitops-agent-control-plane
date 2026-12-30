@@ -74,7 +74,7 @@ def usage_table(report):
     return "\n".join(lines)
 
 
-def _next(state, decision, actions, root):
+def _next(state, decision, actions, root, *, supervised=False):
     from .project_revision import can_revise
 
     enabled = {row["id"] for row in actions if row["enabled"]}
@@ -88,7 +88,9 @@ def _next(state, decision, actions, root):
     if code in {"AUTHORITY_CHANGED", "RUNTIME_CHANGED"}:
         return "agent-control explain --state " + shlex.quote(str(root))
     if state["paused"] and "continue" in enabled:
-        return "agentctl retry (confirm continue to unpause)"
+        return "agentctl continue  |  agentctl status"
+    if supervised and state["status"] in {"RUNNING", "WAITING_EXTERNAL"} and not state["paused"]:
+        return "agentctl pause  |  agentctl status  |  agentctl context --summary"
     revision = 'agentctl revise "correction"' if can_revise(state, root) else None
     restore = "agentctl restore" if can_revise(state, root, restoring=True) else None
     if decision["approvable"]:
@@ -186,6 +188,9 @@ def _dispatch_rows(state, receipt):
 
 
 def print_status(root, *, historical=False, limits=None):
+    from .project_supervisor import supervisor_active
+    from .project_pause import PAUSE_FILE
+    supervised = supervisor_active(root)
     store = Store(root)
     state = store.state
     decision = decision_document(state)
@@ -193,6 +198,12 @@ def print_status(root, *, historical=False, limits=None):
     rows = [("Run directory", root), ("Goal", state["goal"]["objective"]),
             ("Status", state["status"] + (" (paused)" if state["paused"] else "")),
             ("Phase", decision["phase"]), ("Model call limit", state["policy"]["limits"]["model_calls"])]
+    if supervised:
+        rows.append(("Supervisor", "active | eligible work advances automatically"))
+    elif state["status"] not in {"COMPLETED", "CANCELLED"} and (root / "health.json").is_file():
+        rows.append(("Supervisor", "inactive | agentctl resume --background to restart"))
+    if not state["paused"] and (root / PAUSE_FILE).exists():
+        rows.append(("Pause", "requested | pending between steps"))
     if decision["head"]:
         rows.append(("Candidate", decision["head"]))
     task = state.get("task")
@@ -242,4 +253,4 @@ def print_status(root, *, historical=False, limits=None):
     else:
         if Path(state["policy"]["product"]) != Path.cwd():
             print("Run these commands from", shlex.quote(state["policy"]["product"]))
-        print("Next:", _next(state, decision, actions, root))
+        print("Next:", _next(state, decision, actions, root, supervised=supervised))

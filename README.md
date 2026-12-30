@@ -25,6 +25,12 @@ agentctl run "Keep an explicit zero replica count when reading a manifest." \
   --keep "An absent replica count still defaults to one."
 ```
 
+For [unattended development](docs/LOCAL-PROJECT.md#run-in-the-background),
+add `--background` to the initial run. The worker keeps going after terminal
+exit, waits at owner decisions and continues after approval. Use
+`agentctl status`, `agentctl pause` and `agentctl continue` from the same
+project. The host must stay running.
+
 Preview [token estimates](docs/TOKEN-PLANNING.md) with `agentctl run "goal" --dry-run`.
 After initialization, `agentctl limits` can check the Codex account online without
 a model turn. Compare calls, context requests and reported tokens by role with
@@ -35,7 +41,7 @@ To undo an unrelated change, use `agentctl restore --hunk ID` with the
 displayed ID. For a model correction, use `agentctl revise "Describe the correction" --hunk ID`.
 Both require confirmation and fresh verification on resume.
 To accept the reviewed candidate at the owner decision,
-run `agentctl approve`, then `agentctl resume` to verify the private merge.
+run `agentctl approve`. In foreground mode, follow with `agentctl resume` to verify the private merge.
 Use `agentctl export review/result` to create a new local branch without
 changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).
 

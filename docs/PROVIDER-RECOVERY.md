@@ -49,8 +49,10 @@ admission to this run. Provider usage and billing can differ.
    `/status` with the same account before deciding.
 3. Inspect the effect ID and the cost warning. Press Enter to leave the
    run unchanged. Only typing `retry-effect` retires the displayed pending
-   request and permits a replacement. No new call is sent at confirmation.
-4. When ready, run `agentctl resume --one` and inspect the new status.
+   request and permits a replacement. An active supervisor can immediately
+   send that replacement. Check `agentctl status` before giving consent.
+4. In foreground mode run `agentctl resume --one` when ready. With an active
+   supervisor inspect the new status without starting another driver.
    A replacement consumes a new call reservation. A second unknown result
    retains both charges. Recheck the account and budget before considering
    any further attempt.
