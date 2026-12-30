@@ -4,20 +4,23 @@ from pathlib import Path
 import threading
 
 from .io import atomic_json, locked
-from .service import RunService
 
 
 def supervise(root, *, poll_seconds=5, max_backoff=60, stop=None, max_ticks=0,
-              service=None, wait=None, ready=None, idle_on_hold=False):
+              service=None, wait=None, ready=None):
     from .project_pause import apply_pause
+
     root = Path(root).resolve()
     if not 0 < poll_seconds <= max_backoff <= 60 or max_ticks < 0:
         raise ValueError("Supervisor bounds must satisfy 0 < poll <= backoff <= 60")
     stop = stop or threading.Event()
     wait = wait or stop.wait
-    service = service or RunService(root)
     delay, ticks = poll_seconds, 0
     with locked(root / "project-driver"), locked(root / "supervisor"):
+        if service is None:
+            from .project_supervisor import service_for_run
+            service = service_for_run(root)
+        idle_on_hold = getattr(service, "idle_on_hold", False)
         if ready is not None:
             ready()
         held_revision = None

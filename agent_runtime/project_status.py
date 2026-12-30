@@ -88,6 +88,8 @@ def _next(state, decision, actions, root, *, supervised=False):
     if code in {"AUTHORITY_CHANGED", "RUNTIME_CHANGED"}:
         return "agent-control explain --state " + shlex.quote(str(root))
     if state["paused"] and "continue" in enabled:
+        if (decision.get("technical_recovery") or {}).get("exhausted"):
+            return "agentctl retry (review exhausted technical recovery)"
         return "agentctl continue  |  agentctl status"
     if supervised and state["status"] in {"RUNNING", "WAITING_EXTERNAL"} and not state["paused"]:
         return "agentctl pause  |  agentctl status  |  agentctl context --summary"

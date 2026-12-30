@@ -14,6 +14,7 @@ from agent_runtime.io import Busy, Closed, atomic_json, locked, read_json
 from agent_runtime.project_supervisor import _ProjectService, check_background, start_background, supervisor_active
 from agent_runtime.service import RunService
 from agent_runtime.store import Store
+from agent_runtime.supervisor import supervise
 import test_project_cli as fixtures
 
 
@@ -119,6 +120,20 @@ class BackgroundTests(unittest.TestCase):
         with self.assertRaisesRegex(Closed, "--review-code"):
             start_background(self.root)
         self.assertFalse((self.root / "supervisor").exists())
+        with self.assertRaisesRegex(Closed, "--review-code"):
+            supervise(self.root, max_ticks=1, wait=lambda _: None)
+        self.assertEqual(Store(self.root).state["model_calls"], 0)
+
+    def test_persistent_project_supervisor_sanitizes_state_and_checks_pointer(self):
+        self.start_project()
+        result = supervise(self.root, max_ticks=1, wait=lambda _: None)
+        self.assertEqual(result["status"], "BLOCKED_POLICY")
+        self.assertEqual(result["model_calls"], 1)
+        self.assertNotIn("PRIVATE", (self.root / "health.json").read_text())
+        atomic_json(self.case.project.current, {"run": "f" * 32})
+        with self.assertRaisesRegex(Closed, "current"):
+            supervise(self.root, max_ticks=1, wait=lambda _: None)
+        self.assertEqual(Store(self.root).state["model_calls"], 1)
 
     def test_owner_budget_increase_preserves_binding_and_continue_releases_the_next_tick(self):
         self.start_project()

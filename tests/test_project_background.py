@@ -75,7 +75,7 @@ class ProjectBackgroundTests(unittest.TestCase):
                 self.assertNotIn("agentctl resume", decision)
 
         with patch.object(worker, "tick", wraps=worker.tick) as tick:
-            final = supervise(root, service=worker, wait=owner, ready=observe, idle_on_hold=True, max_ticks=40)
+            final = supervise(root, service=worker, wait=owner, ready=observe, max_ticks=40)
         self.assertEqual(final["status"], "COMPLETED")
         self.assertEqual(len(reviews), 2)
         self.assertEqual(final["model_calls"], reviews[0][2])

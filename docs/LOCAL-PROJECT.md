@@ -145,7 +145,7 @@ model calls. It exits when the run completes or is cancelled.
 |---|---|
 | Inspect progress | `agentctl status` shows the live lock. `agentctl context --summary` shows role costs. |
 | Pause | `agentctl pause` stops between steps. A busy call may finish and incur a charge. Check for the paused status. |
-| Lift a pause | Confirm `agentctl continue`. Other holds remain in force. |
+| Lift a pause | Confirm `agentctl continue`. With exhausted technical retries, use `agentctl retry` to review renewal. |
 | Decide | Review `agentctl diff` and use `agentctl approve --full` or reject the displayed candidate. |
 | Recover after worker exit | Check status first. Use `agentctl resume --background` with the original controller and the same project. |
 | Stop unmerged work | Confirm `agentctl cancel`. The worker exits when it observes cancellation. |
@@ -161,7 +161,13 @@ The worker uses the same local account, state, credentials and installation.
 Keep that installation available. Closing a terminal is fine after launch.
 Suspending the host or shutting down WSL stops progress. For continuous
 operation use a persistent Linux host and the [service setup](RECOVERY-170.md#local-supervisor-and-review)
-with a fixed private run directory and one scheduler. This local project mode
+with a fixed private run directory and one scheduler. Use the same user,
+controller build, state home and provider environment as the initial launch.
+`agent-control serve --state RUN` checks the current project pointer before
+starting unfinished project work. Both supervisors refuse runs configured
+with `--review-code`. Keep those runs in the foreground.
+
+This local project mode
 accepts commands from the owner through the CLI. GitHub publication uses a
 [separate policy](OPERATIONS.md). Issue comments and project fields cannot
 authorize local actions.

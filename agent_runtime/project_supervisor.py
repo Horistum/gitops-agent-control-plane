@@ -20,7 +20,6 @@ from .project_context import is_project
 from .recovery import TERMINAL
 from .service import RunService
 from .store import Store
-from .supervisor import supervise
 
 
 START_TIMEOUT = 15
@@ -80,6 +79,10 @@ def check_background(root):
 
 class _ProjectService(RunService):
     """Publish only operational counters in health.json, never the full status document."""
+    # Owner-only holds resume by a new durable revision. The explicit
+    # service and the detached module use the same polling semantics.
+    idle_on_hold = True
+
     def __init__(self, root, binding):
         super().__init__(root)
         self.binding = binding
@@ -108,7 +111,20 @@ class _ProjectService(RunService):
         return outcome
 
 
+def service_for_run(root):
+    """Use the same project safeguards when a persistent worker owns the loop."""
+    state = Store(root).state
+    if "project_workflow" not in state["policy"]:
+        return RunService(root)
+    # A service manager may restart a completed unit after the owner has
+    # already moved to another project run. There is no work left to launch.
+    binding = _identity(state) if state["status"] in TERMINAL else _checked(root)
+    return _ProjectService(root, binding)
+
+
 def _serve(root, binding, channel):
+    from .supervisor import supervise
+
     stop = threading.Event()
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
     for signum in (signal.SIGTERM, signal.SIGINT):
@@ -129,7 +145,7 @@ def _serve(root, binding, channel):
             channel.close()
 
     try:
-        supervise(root, stop=stop, service=service, ready=ready, idle_on_hold=True)
+        supervise(root, stop=stop, service=service, ready=ready)
         return 0
     except Exception as exc:
         if channel.fileno() != -1:
