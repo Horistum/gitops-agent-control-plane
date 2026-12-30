@@ -12,7 +12,8 @@ from .contracts import ROLE_SCHEMAS as ROLE_SCHEMAS
 from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
-from .usage import codex_usage, validate_usage
+from .codex_events import completed_turn
+from .usage import validate_usage
 from .prompts import PROJECT_BRIEF, PROJECT_PROFILE, SHARED_INSTRUCTIONS, codex_request
 from .diagnostics import command_failure, safe_text
 
@@ -119,7 +120,8 @@ def provider_request(payload):
     roles = (REGION_INSTRUCTIONS if payload.get("retrieval", {}).get("edit_protocol") == "regions/v1"
              else ROLE_INSTRUCTIONS)
     brief = PROJECT_BRIEF if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE else ""
-    return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + roles[phase],
+    from .project_checks import instructions
+    return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + roles[phase] + instructions(payload),
             "input": payload, "output_schema": response_schema(payload)}
 
 
@@ -288,10 +290,13 @@ class Reasoning:
                     "--output-schema", str(schema_path), "--output-last-message", str(output_path),
                     "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
                     "-c", 'approval_policy="never"', "-c", "project_doc_max_bytes=0",
-                    "-c", "features.shell_tool=false",
+                    "-c", "features.shell_tool=false", "-c", "features.view_image=false",
+                    "-c", "features.image_generation=false", "-c", "features.goals=false",
+                    "-c", "features.sleep_tool=false",
                     "-c", "features.unified_exec=false", "-c", "features.multi_agent=false",
                     "-c", 'web_search="disabled"', "-c", "hide_agent_reasoning=true"]
-                if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE:
+                project_role = payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE
+                if project_role:
                     # Only controller constants go in the privileged instructions.
                     # Neither project data nor an owner path can supply this file.
                     instructions = root / "role.txt"
@@ -306,38 +311,14 @@ class Reasoning:
                              timeout=self.config["timeout"], check=False)
                 if result.returncode:
                     raise self._codex_failure(result)
-                complete, error, usage = False, False, {}
-                for line in result.stdout.splitlines():
-                    event = loads(line)
-                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
-                        raise Closed("Malformed Codex event")
-                    if "item" in event or event["type"].startswith("item."):
-                        item = event.get("item")
-                        # Both supported CLIs use error items for non-fatal warnings.
-                        # Unknown tool families must not silently become data.
-                        if not isinstance(item, dict) or item.get("type") not in (
-                                "agent_message", "reasoning", "todo_list", "error"):
-                            raise Closed("Unexpected effect/tool in data-only Codex session")
-                    if event["type"] == "turn.failed":
-                        raise self._codex_failure(result)
-                    if event["type"] == "error":
-                        error = True
-                    if event["type"] == "turn.completed":
-                        if complete:
-                            raise Closed("Multiple completed turns in a single Codex request")
-                        complete, usage = True, event.get("usage", {})
-                        error = False  # A reconnect can precede a successful turn.
-                if error:
-                    raise self._codex_failure(result)
-                if not complete or not output_path.is_file():
-                    raise Closed("Codex produced no completed structured turn")
+                usage, provider, rejection = completed_turn(result, self._codex_failure, project=project_role)
+                if rejection is not None:
+                    return rejection
                 try:
-                    usage, provider = codex_usage(usage, provider)
-                except Closed:
-                    # Preserve a completed protocol failure instead of leaving
-                    # an indeterminate call or breaking later usage reports.
-                    return {"protocol_error": "Codex usage violates the token contract"}
-                value = read_json(output_path)
+                    value = read_json(output_path)
+                except (InvalidJSON, ValueError, RecursionError, FileNotFoundError):
+                    return {"protocol_error": "Codex completed without a valid JSON proposal",
+                            "usage": usage, "provider": provider}
         value = normalize_role_output(value)
         try:
             validate_instance(value, schema)

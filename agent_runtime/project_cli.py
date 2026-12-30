@@ -148,6 +148,8 @@ def _describe(policy, patterns=()):
     if patterns:
         print("Test patterns", ", ".join(dict.fromkeys(patterns)))
     print("New test ", policy["test_paths"][0])
+    if len(policy["test_paths"]) > 1:
+        print("Extra test", policy["test_paths"][1], "| reserved for independent regression checks")
     print("Provider ", reasoning["kind"], reasoning["model"] or "(default)", "|", reasoning["argv"][0])
     print("Image    ", policy["execution"]["image"])
     print("Limits   ", policy["limits"]["model_calls"], "model calls |",

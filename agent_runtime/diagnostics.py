@@ -77,6 +77,9 @@ def recovery_steps(code, state):
     pending = state.get("pending") or {}
     if code == "APPROVAL_REQUIRED" and (state.get("task") or {}).get("approval_purpose") == "work-plan":
         return ["Review the accepted plan, test scenarios and working files; use approve-work for this exact work binding. Merge approval remains a separate decision."]
+    if code == "CODEX_DATA_ONLY_VIOLATION" and not pending:
+        return ["The entire response was discarded. Inspect the event category and provider setup "
+                "before choosing a permitted recovery action."]
     if code == "AUTHORITY_CHANGED":
         return ["Restore the exact authorized policy and goal snapshot, or prepare a separately authorized run. Do not rewrite its hash."]
     if code == "RUNTIME_CHANGED":

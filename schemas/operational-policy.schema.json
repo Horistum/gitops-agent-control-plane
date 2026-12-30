@@ -612,6 +612,12 @@
           "type": "string",
           "minLength": 64,
           "maxLength": 64
+        },
+        "independent_checks": {
+          "type": "string",
+          "enum": [
+            "unittest/v1"
+          ]
         }
       },
       "required": [

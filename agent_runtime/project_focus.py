@@ -5,7 +5,7 @@ import ast
 import re
 import warnings
 
-from .git import EXCERPT_LINES
+from .git import EXCERPT, EXCERPT_LINES
 from .io import Closed, canonical, digest
 from .project_restore import line_hunks
 
@@ -34,17 +34,24 @@ def _windows(text, hunks):
     for change in hunks:
         keep.update(range(max(0, change.new_start - 3), min(len(lines), change.new_end + 3)))
     functions = list(_functions(tree.body))
-    # Keep the enclosing function and local helpers named by the changed lines
-    # or by their enclosing function. This is navigation, never a proof of scope.
-    for start, stop, _ in functions:
+    # Keep enclosing functions and walk through local helpers, including
+    # validators called indirectly. Resolve each name once, even in cycles or
+    # when several classes use the same method name. This is navigation only.
+    helpers = {}
+    for start, stop, name in functions:
+        helpers.setdefault(name, []).append((start, stop))
         if not keep.isdisjoint(range(start, stop)):
             keep.update(range(start, stop))
     names = set(re.findall(r"\w+", "".join(lines[i] for i in sorted(keep)) +
                            "".join(change.before for change in hunks)))
+    while names:
+        for start, stop in helpers.pop(names.pop(), ()):
+            keep.update(range(start, stop))
+            names.update(word for word in re.findall(r"\w+", "".join(lines[start:stop])) if word in helpers)
     windows = []
     left = 0
-    for start, stop, name in functions:
-        if name in names or not keep.isdisjoint(range(start, stop)):
+    for start, stop, _ in functions:
+        if not keep.isdisjoint(range(start, stop)):
             continue
         if start > left:
             windows.append((left, start))
@@ -80,18 +87,62 @@ def _excerpts(engine, path, source):
         for start, stop, total, part in windows}
 
 
+def _verified_repair(task, review, sources):
+    """Only focus a repair with its own successful verification and intact tests."""
+    candidate = task.get("candidate_evidence", {})
+    baseline = task.get("independent_baseline", {})
+    tests = task.get("frozen_tests")
+    return (tests is not None and candidate.get("passed") is True
+            and candidate.get("head") == task["head"]
+            and all(baseline.get(k) == candidate.get(k) == task[k] for k in ("base", "spec_hash"))
+            and task.get("acceptance", {}).get("passed") is True
+            and task.get("obligations", {}).get("passed") is True
+            and all("content" in sources.get(path, {}) for path in review["changed"])
+            and all(sources.get(edit["path"], {}).get("content") == edit["content"] for edit in tests["edits"]))
+
+
+def _eligible(task, phase, review, sources):
+    if not task.get("repairs"):
+        return phase in {"tester", "architect_accept"}
+    if phase not in {"reviewer", "architect_accept"} or not _verified_repair(task, review, sources):
+        return False
+    if phase == "architect_accept":
+        return True
+    # A repair can precede the very first review. Keep that review in full.
+    # The checkpoint only tells us that the reviewer previously saw complete
+    # modules. Never copy old source, conclusions or evidence into a new turn.
+    prior = task.get("memory", {}).get(phase, {}).get("sources", {})
+    for path in review["modified_originals"]:
+        observation = prior.get(path, {})
+        if not observation.get("sha256") or observation.get("observed_sha256") != observation["sha256"]:
+            return False
+    return True
+
+
 def focus_sources(engine, payload):
-    """Keep the primary reviewer, challenge, critical work and all follow-ups in full."""
+    """Never trim owner inputs, new files, primary first review or explicit reads."""
     task = engine.task
     review = payload["retrieval"].get("change_review", {})
-    if (payload["phase"] not in {"tester", "architect_accept"} or not task
-            or task.get("risk") not in {"low", "medium"} or task.get("critical")
-            or task.get("context_rounds") or task.get("requested_files")
-            or task.get("repairs") or not review.get("modified_patch") or review["truncated"]
-            or review["head"] != task["head"] or review["base"] != task["base"]):
-        return
+    phase = payload["phase"]
     sources = payload["sources"]
-    required = set(task.get("context", ())) | set(engine.policy["test_paths"])
+    if (phase not in {"tester", "reviewer", "architect_accept"} or not task
+            or task.get("risk") not in {"low", "medium"} or task.get("critical")
+            or task.get("candidate_critical_paths") or task.get("supplement")
+            or not review.get("modified_patch") or review["truncated"]
+            or review["head"] != task["head"] or review["base"] != task["base"]
+            or not _eligible(task, phase, review, sources)):
+        return
+    required = set(engine.policy["test_paths"])
+    for query in task.get("context", []) + task.get("requested_files", []):
+        match = EXCERPT.fullmatch(query)
+        required.add(match[1] if match else query)
+    if task.get("context_rounds"):
+        # An explicit lookup for another file does not require restoring
+        # unrelated code. Never shrink a previous full view on a follow-up.
+        if not task.get("requested_files"):
+            return
+        prior = task.get("memory", {}).get(phase, {}).get("sources", {})
+        required.update(prior)
     reduced = []
     for path in review["modified_originals"]:
         if (path in required or path not in sources or path not in task["working_set"]
@@ -106,6 +157,9 @@ def focus_sources(engine, payload):
         sources.update(parts)
         reduced.append(path)
     if reduced:
+        if payload.get("memory"):
+            from .project_context import compact_memory
+            payload["memory"] = compact_memory(payload["memory"], sources)
         review["focused_files"] = reduced
         review["source_note"] = ("Excerpts omit unchanged functions. The patch includes all changed originals. "
                                  "If a follow-up is available, request full paths for missing interactions. "

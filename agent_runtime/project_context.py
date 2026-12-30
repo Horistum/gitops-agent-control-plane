@@ -203,7 +203,8 @@ def downstream_roles(state, phase):
         adaptive=policy.get("adaptive_agent_graph", True), challenge=policy["challenge"],
         critical=task.get("critical", False), return_phase=task.get("risk_gate_return"))
     frozen = task.get("frozen_tests") or state.get("carried_tests", {}).get(item["id"])
-    return [role for role in route[1:] if role in ROLE_SCHEMAS and not (role == "tester" and frozen)]
+    extra = task.get("supplement") or state.get("carried_checks", {}).get(item["id"], {}).get("supplement")
+    return [role for role in route[1:] if role in ROLE_SCHEMAS and (role != "tester" or not frozen or extra)]
 
 
 def reserve_request(state, role):
@@ -217,6 +218,8 @@ def reserve_request(state, role):
             retrieval["edit_protocol"] = "regions/v1"
         if retrieval:
             payload["retrieval"] = retrieval
+        from .project_checks import add_contract
+        add_contract(state, payload)
     return provider_request(payload)
 
 

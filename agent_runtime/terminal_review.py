@@ -89,6 +89,10 @@ def _review(store, decision, *, full=True):
         if checks:
             changed = sum(row["mode"] == "new_behavior" for row in checks)
             print("  Test bindings | new behavior", changed, "| preserved behavior", len(checks) - changed)
+            tests = (state.get("task") or {}).get("frozen_tests") or {}
+            for row in tests.get("checks", []):
+                print("  Independent check", _text(row["criterion_id"]), _text(row["variant"]),
+                      _text(row["mode"]), _text(row["test_id"]))
 
 
 def _patch(service, decision, *, required, full=True):

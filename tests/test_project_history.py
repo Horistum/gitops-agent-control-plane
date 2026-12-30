@@ -7,6 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from weakref import WeakSet
+
+from agent_runtime.project import Project
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,6 +122,35 @@ class HistoryContract(unittest.TestCase):
     def test_limit_with_no_filter(self):
         self.assertEqual(self.as_json("--limit", "1"), [self.d])
         self.assertEqual(self.invoke("--limit", "100"), self.text(self.order))
+        self.assertEqual(self.as_json("--limit", str(10**80)), self.order)
+
+    def test_limit_retains_only_the_top_rows_but_reads_every_identity(self):
+        # Track live objectives, avoiding timing or platform-specific byte thresholds.
+        class Objective(str):
+            pass
+
+        for key in "9876543210":
+            self.add(key, self.d["updated_at"], "RUNNING", key)
+        with patch.dict(os.environ, self.env):
+            project = Project(self.product)
+        original = project._run
+        live, seen = WeakSet(), set()
+
+        def observe(key):
+            self.assertNotIn(key, seen)
+            seen.add(key)
+            root, state = original(key)
+            value = Objective(state["goal"]["objective"])
+            state["goal"]["objective"] = value
+            live.add(value)
+            # At most the two selected rows plus transient iteration references.
+            self.assertLessEqual(len(live), 5)
+            return root, state
+
+        with patch.object(project, "_run", observe):
+            rows = project.history(limit=2, status="RUNNING")
+        self.assertEqual(seen, {p.name for p in self.runs.iterdir()})
+        self.assertEqual([row["run_id"] for row in rows], ["0" * 32, "1" * 32])
 
     def test_status_only_and_no_matches(self):
         self.assertEqual(self.as_json("--status", "RUNNING"), [self.d])

@@ -9,6 +9,7 @@ from .contracts import criteria
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
 from .verification import ObservationRejected
+from . import project_checks
 from .roles import repair
 from .workflow import require_evidence, transition
 from .authorization import approval_findings, work_gate
@@ -49,6 +50,8 @@ def frozen_intact(engine, head):
 
 def observations(engine, receipt, stage):
     task = engine.task
+    if project_checks.enabled(engine.policy):
+        project_checks.check_observations(task, criteria(engine.item()), receipt)
     bindings = task["frozen_tests"]["bindings"]
     executable = test_criteria(criteria(engine.item()))
     test_results = (acceptance_evidence([row["id"] for row in executable],
@@ -75,7 +78,14 @@ def observations(engine, receipt, stage):
 def verification_step(engine):
     task, phase = engine.task, engine.task["phase"]
     if phase == "independent_baseline":
-        tests = task["frozen_tests"] or task["proposed_tests"]
+        extending = bool(task.get("supplement"))
+        tests = task["proposed_tests"] if extending else task["frozen_tests"] or task["proposed_tests"]
+        if extending:
+            old = task["frozen_tests"]
+            if (not frozen_intact(engine, task["head"])
+                    or fingerprint(old) != task["supplement"]["frozen_hash"]
+                    or any(tests[key][:len(old[key])] != old[key] for key in ("edits", "bindings", "checks"))):
+                raise Closed("Supplement changed frozen independent tests or their bindings.")
         inputs = {"base": task["base"], "tests": tests}
         if (engine.state.get("pending") or {}).get("kind") == "verify":
             # The commit completed before this verification was dispatched.
@@ -97,7 +107,7 @@ def verification_step(engine):
                  and failures.isdisjoint(baseline) and bound <= executed
                  and (not expected or any(row["exit_code"] != 0 for row in receipt["commands"])))
         if not valid:
-            if task["frozen_tests"]:
+            if task["frozen_tests"] and not extending:
                 engine.hold("Previously accepted negative control no longer holds; frozen tests require diagnosis", verification_receipt=receipt)
             else:
                 task["head"] = task["production_head"]
@@ -112,6 +122,7 @@ def verification_step(engine):
                 repair(engine, verification_transition(phase, False),
                        {"phase": phase, "observation": receipt, "test_mismatch": mismatch})
             return
+        task.pop("supplement", None)
         task["frozen_tests"] = tests
         task["independent_baseline"] = receipt
         engine.advance()
@@ -164,6 +175,11 @@ def candidate_gate(engine):
         raise Closed("Final diff exceeds the current architect working set")
     if any(not may_write(path, **edit_scope(engine.policy, tester=path in frozen_paths)) for path in changed):
         raise Closed("Final diff exceeds path authority")
+    if project_checks.enabled(engine.policy):
+        project_checks.check_observations(task, criteria(engine.item()), receipt)
+        if task.get("supplement") or any(not project_checks.reviewed(task, row)
+                for role, row in task["role_results"].items() if role in project_checks.REVIEW_ROLES):
+            raise Closed("Independent coverage review is incomplete.")
     require_evidence(engine)
     current = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
     if current != task["base"] or task.get("base_refresh"):

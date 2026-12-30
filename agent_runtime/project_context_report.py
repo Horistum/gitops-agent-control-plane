@@ -3,46 +3,12 @@ from __future__ import annotations
 
 import json
 
-from control_plane_core import fingerprint
-
 from .contracts import COMMON, ROLE_SCHEMAS
 from .diagnostics import safe_text
 from .io import Closed
 from .paths import valid_path
 from .store import Store
-from .usage import receipt_usage
-
-
-def _calls(store):
-    """Observe just this snapshot's reservations, even during receipt publication."""
-    state = store.state
-    if (store.root / "receipts").is_symlink():
-        raise Closed("Invalid receipt directory")
-    consumed = state.get("receipts", {})
-    for identity, entry in consumed.items():
-        receipt = store.read_receipt(identity)
-        request = receipt["request"]
-        if (not isinstance(entry, dict) or entry.get("kind") != request.get("kind")
-                or entry.get("output_hash") != receipt["output_hash"]):
-            raise Closed("Consumed receipt differs from the recorded state")
-        if request["kind"] == "model":
-            yield request, receipt["output"], "recorded"
-
-    seen = set(consumed)
-    for intent in [*state.get("abandoned_effects", []), state.get("pending")]:
-        if not intent or intent["kind"] != "model":
-            continue
-        key, request = intent["id"], intent["request"]
-        if (key in seen or fingerprint(request) != key or request["kind"] != "model"
-                or request["run_id"] != state["run_id"]):
-            raise Closed("Invalid context reservation")
-        seen.add(key)
-        if (store.root / "receipts" / (key + ".json")).exists():
-            yield request, store.read_receipt(key)["output"], "saved"
-        elif intent.get("dispatch_state") == "not_started":
-            yield request, None, "not_dispatched"
-        else:
-            yield request, None, "pending_unknown" if intent is state.get("pending") else "abandoned_unknown"
+from .usage import model_observations, receipt_usage
 
 
 def _path(name):
@@ -113,7 +79,8 @@ def context_report(store, role=None):
     """Compare consecutive input selectors per role. No prompt, search text or proposal bodies."""
     try:
         reasoning = store.state["policy"].get("reasoning", {})
-        rows = [_row(*call, reasoning) for call in _calls(store)]
+        rows = [_row(request, output, status, reasoning)
+                for _, request, output, status in model_observations(store)]
     except (AttributeError, KeyError, TypeError):
         raise Closed("Malformed context evidence") from None
     state = store.state

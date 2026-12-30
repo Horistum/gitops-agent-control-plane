@@ -88,7 +88,7 @@ def check_project_commands(root, product, image):
     if json.loads(invoke("status", "--json"))["status"] != "NEEDS_DECISION":
         raise SystemExit("Project did not stop for review")
     diff = invoke("diff")
-    if "return 2" not in diff or "new behavior 1 | preserved behavior 1" not in diff:
+    if "return 2" not in diff or "Independent check AC-1 boundary" not in diff or "new behavior 1 | preserved behavior 2" not in diff:
         raise SystemExit("Missing candidate diff or independent behavior checks")
     reviewed = json.loads(invoke("status", "--json"))
     hunks = re.findall(r"^([0-9a-f]{16}) app\.py base 2,1 candidate 2,1$", diff, re.MULTILINE)
@@ -137,7 +137,7 @@ def check_project_commands(root, product, image):
     if "Supervisor started" not in launch:
         raise SystemExit("Missing supervisor startup acknowledgement")
     held = wait_for_status("NEEDS_DECISION")
-    if held["merge_sha"] or "new behavior 1 | preserved behavior 1" not in invoke("diff"):
+    if held["merge_sha"] or "new behavior 1 | preserved behavior 2" not in invoke("diff"):
         raise SystemExit("Background delivery did not retain both independent checks before approval")
     if "Supervisor active" not in invoke("approve", "--full", answer="approve\n"):
         raise SystemExit("Owner confirmation did not disclose automatic continuation")

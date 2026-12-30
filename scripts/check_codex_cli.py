@@ -58,6 +58,13 @@ CASES = (
 )
 
 
+# Two provider responses within a single CLI turn. The first attempts an
+# unavailable tool, the second is valid but must never override a known attempt.
+ATTEMPT = {**CASES[1][0], "retrieval": {**CASES[1][0]["retrieval"],
+                                      "codex_profile": PROJECT_PROFILE, "context_followups_remaining": 1}}
+TOOL = "fixture_not_available"
+
+
 def _prompt_bytes(body):
     return len(canonical({k: body[k] for k in ("instructions", "input", "tools", "text") if k in body}))
 
@@ -67,10 +74,19 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         index = self.server.requests
         self.server.requests += 1
-        if index >= len(CASES):
+        attempt = index - len(CASES)
+        if attempt in (0, 1):
+            payload, schema, proposal = ATTEMPT, CASES[1][1], CASES[1][2]
+            outputs = [item["type"] for item in body.get("input", [])
+                       if item["type"] in ("function_call", "function_call_output")]
+            if body.get("tools") or outputs != (["function_call", "function_call_output"] if attempt else []):
+                self.send_error(400)
+                return
+        elif attempt < 0:
+            payload, schema, proposal = CASES[index]
+        else:
             self.send_error(400)
             return
-        payload, schema, proposal = CASES[index]
         prompt = [part.get("text", "") for item in body["input"] if item.get("role") == "user"
                   for part in item.get("content", [])]
         if (self.path != "/v1/responses" or "Authorization" in self.headers
@@ -91,7 +107,8 @@ class ResponsesFixture(BaseHTTPRequestHandler):
                     or any(brief in text for text in prompt)):
                 self.send_error(400)
                 return
-            self.server.project_size = _prompt_bytes(body)
+            if attempt < 0:
+                self.server.project_size = _prompt_bytes(body)
         if proposal is None:
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
@@ -105,13 +122,16 @@ class ResponsesFixture(BaseHTTPRequestHandler):
                  "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 18}
         message = {"type": "message", "id": "msg-test", "role": "assistant",
                    "content": [{"type": "output_text", "text": json.dumps(proposal)}]}
+        if attempt == 0:
+            message = {"type": "function_call", "name": TOOL, "call_id": "call_fixture",
+                       "arguments": "{}", "status": "completed", "id": "fc_1"}
         for event in ({"type": "response.created", "response": {"id": "resp-test"}},
                       {"type": "response.output_item.done", "item": message},
                       {"type": "response.completed", "response": {"id": "resp-test", "usage": usage}}):
             self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\n")
 
 
-def check_exec(adapter, server):
+def check_exec(adapter, server, version):
     def local_run(argv, **kwargs):
         # Exercise the actual process, flags, stdin, schema, JSONL and output file.
         # Replace the provider before launching. Never fall back to hosted inference.
@@ -141,11 +161,23 @@ def check_exec(adapter, server):
                 raise SystemExit("Unexpected diagnosis of HTTP 429")
         else:
             raise SystemExit("HTTP 429 did not stop the model call")
+        if server.requests != len(CASES):
+            raise SystemExit("Unexpected requests before the tool-attempt fixture")
+        value = adapter.execute(ATTEMPT)
+        if value.get("usage") != {"input_tokens": 26, "output_tokens": 10, "cached_input_tokens": 6}:
+            raise SystemExit("Cumulative usage from two responses must be recorded once")
+        if version == "0.180.0":
+            if (value.get("codex_item") != "tool_attempt" or not value.get("protocol_error")
+                    or "result" in value or TOOL in json.dumps(value)):
+                raise SystemExit("A reported tool attempt did not safely discard the proposal")
+        elif value.get("result") != CASES[1][2]:
+            # 0.153.4 does not expose this attempt in exec JSONL.
+            raise SystemExit("Legacy tool-attempt visibility changed")
     print(f"Loopback prompt bytes | default {server.original_size} | project {server.project_size}")
     if server.project_size >= server.original_size:
         raise SystemExit("Project role instructions did not reduce the direct CLI prompt")
-    if server.requests != len(CASES):
-        raise SystemExit(f"Expected exactly {len(CASES)} local requests with no retries")
+    if server.requests != len(CASES) + 2:
+        raise SystemExit("Expected exactly two local responses during the tool-attempt fixture")
 
 
 def main():
@@ -154,7 +186,7 @@ def main():
     version = parser.parse_args().version
     with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, isolated_environment(home), clear=True):
         os.environ["CODEX_HOME"] = home
-        config = {"kind": "codex", "argv": ["codex"], "codex_home": home, "model": "fixture-test", "timeout": 30}
+        config = {"kind": "codex", "argv": ["codex"], "codex_home": home, "model": "", "timeout": 30}
         report = inspect_cli(config["argv"], "codex-cli " + version, SCHEMAS[version])
         print(json.dumps(report, indent=2))
         adapter = Reasoning(config)
@@ -167,12 +199,12 @@ def main():
             worker = threading.Thread(target=server.serve_forever)
             worker.start()
             try:
-                check_exec(adapter, server)
+                check_exec(adapter, server, version)
             finally:
                 server.shutdown()
                 worker.join()
         print(f"Codex {version} passed. App-server schema, permissions, login required, "
-              "loopback legacy, scoped edits, final architect and tester exec, usage and HTTP 429. "
+              "loopback legacy, scoped edits, final architect and tester exec, tool attempts, usage and HTTP 429. "
               "No hosted model or account used.")
 
 

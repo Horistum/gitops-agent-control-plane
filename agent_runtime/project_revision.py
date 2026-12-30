@@ -10,6 +10,7 @@ from .io import Closed
 from .project_restore import _display, select
 from .recovery import can_cancel_pending_model, pending_model_frame
 from .reverification import recovery_binding
+from . import project_checks
 from .roles import repair
 
 
@@ -70,7 +71,8 @@ def _require_revision(state, root, *, restoring=False):
 
     if task["repairs"] >= policy["limits"]["repairs"]:
         raise Closed("Repair budget exhausted. Review the remaining options with agentctl status.")
-    minimum = int(not restoring) + int(not task.get("frozen_tests")) + len(reviews)
+    additional = not restoring and project_checks.can_extend(policy, task) and project_checks.data_required(task)
+    minimum = int(not restoring) + int(not task.get("frozen_tests") or additional or bool(task.get("supplement"))) + len(reviews)
     remaining = policy["limits"]["model_calls"] - state["model_calls"]
     if remaining < minimum:
         raise Closed(f"Revision needs at least {minimum} model calls. Only {remaining} remain.")
@@ -137,6 +139,9 @@ def revise_candidate(engine, name, binding, feedback, ids=()):
     # candidate proofs, reviews, CI and merge authority, retaining plan scope.
     repair(engine, "developer", {"phase": "owner", "kind": "revision",
                                  "head": task["head"], "detail": feedback})
+    if not restoring and project_checks.can_extend(engine.policy, task) and project_checks.data_required(task):
+        affected = [row["id"] for row in engine.item()["acceptance"] if row["kind"] == "behavior"]
+        project_checks.request_extension(engine.policy, task, feedback, affected)
     if task.get("verification_recovery"):
         task.setdefault("verification_recovery_history", []).append(task.pop("verification_recovery"))
     for key in ("approval_purpose", "approvable", "resume_phase", "hold_kind", "retryable",
@@ -189,6 +194,9 @@ def _request(root, feedback, ids, *, restoring):
         print("The next step applies only these reversals, without a model call.")
         print(f"Later testing and review will require at least {minimum} model calls.")
     else:
+        if (project_checks.can_extend(store.state["policy"], store.state["task"])
+                and project_checks.data_required(store.state["task"])):
+            print("This data-handling revision also requires a new independent regression test.")
         print(f"The next step shares this feedback with the model. At least {minimum} calls will be needed.")
     if "tokens" in store.state["policy"]["limits"]:
         budget = service.usage()["token_budget"]

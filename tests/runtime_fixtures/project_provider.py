@@ -8,6 +8,23 @@ from runtime_support import proposal
 
 
 def answer(payload, *, regions=False):
+    result = _answer(payload, regions=regions)
+    check = payload["retrieval"].get("independent_checks")
+    if check:
+        result["data_boundary"] = "internal"
+        if payload["phase"] == "tester":
+            result["edits"][0]["content"] += (
+                "\ndef check_signature(case, variant):\n"
+                "    with case.assertRaises(TypeError):\n"
+                "        value(1)\n")
+            result["probes"] = [dict(criterion_id="AC-1", kind="boundary",
+                                     helper="check_signature", base_failures=[])]
+        if "observed" in check:
+            result["checked_probes"] = [row["test_id"] for row in check["observed"]]
+    return result
+
+
+def _answer(payload, *, regions=False):
     phase, task = payload["phase"], payload["task"]
     if regions and phase in ("architect", "developer"):
         assert payload["retrieval"]["edit_protocol"] == "regions/v1"

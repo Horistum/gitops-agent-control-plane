@@ -92,7 +92,7 @@ out with `--no-related-tests` because other integration tests need Git in the
 image. Prefer a suitable test image when those checks matter. Existing settings
 retain their original selection until you explicitly configure them again.
 
-The runner also includes the exact new test file for the current run, even
+The runner also includes the exact new test paths for the current run, even
 when its name falls outside the patterns. You can omit `--test-file`. To
 keep that test in the same selection after export and checkout, give it a
 matching name such as `--test-file 'tests/test_usage_{id}.py'`. Custom
@@ -234,6 +234,46 @@ design must supply scenarios and the tester must supply new tests with
 bindings, or identify the missing evidence and affected criterion.
 The controller still runs and evaluates the tests before approval.
 
+### Independent negative tests and automatic repairs
+
+New local projects using the built-in unittest runner with direct Codex or
+a structured command/v2 peer advertise `independent_checks` version
+`unittest/v1`. The start preview names the primary test file and a second
+literal path reserved for a possible regression check. The developer cannot
+write either. Custom runners, command/v1, brokered workers and previously
+bound policies keep their existing contracts.
+
+These checks use existing role calls during a successful first pass.
+
+1. Planning, test and review roles classify the changed behavior as internal,
+   external or stored. A data classification by any of them persists even
+   if a later role disagrees.
+2. The tester proposes ordinary positive methods plus a negative or boundary
+   helper per behavior criterion. External and stored data also require
+   missing fields, wrong types and invalid values. The controller declares
+   the variants and generates distinct test methods and bindings. The tester
+   supplies domain fixtures and expected public behavior. A helper returning
+   without an assertion is a test error.
+3. On the original version each declared new behavior must fail by assertion.
+   Regressions must pass there. Both groups must execute and pass on the
+   candidate and after merge. Each reviewing role must assess the observed
+   probes before approving the candidate. `agentctl diff` shows their names.
+   These checks establish execution and expected outcomes. Reviewers still
+   need to evaluate whether the fixtures exercise the right failure modes.
+4. A review identifying missing coverage can send work straight to the
+   tester. A production defect also goes to the developer. The controller
+   can add one independent module while preserving all frozen files and
+   bindings. It runs the combined suite on the original and the candidate,
+   and requests a bounded code repair if a new assertion exposes a defect.
+   A data-handling correction requested via `agentctl revise` also uses
+   the spare module when available. `restore` needs no model for the edit.
+
+Every additional proposal consumes the existing allowance. Unresolved
+coverage gaps, exhausted budgets, safety holds and ambiguous observations
+stop advancement. The supervisor never grants itself approval or additional
+funds. Start a fresh run to adopt the new test contract. Keep the matching
+controller for a run already in progress.
+
 ### Reducing repeated context
 
 Direct Codex project turns use a short controller-owned role brief for
@@ -243,6 +283,14 @@ proposals remain input data. Each role still starts a fresh, read-only
 session with a strict output schema. Command adapters and worker sessions
 retain their own transport contracts.
 
+For direct project sessions the entire response is discarded if Codex
+reports a tool attempt. A single completed attempt for an unavailable tool
+with both input and output accounting may be corrected once per role and
+attempt. The discarded response remains charged. Execution events, repeated
+attempts or uncertain dispatch stop the run. Older CLIs may omit a rejected
+tool request from their event stream. Prefer the pinned 0.180.0 CLI for
+this diagnostic.
+
 On the first turn, test design may receive one dependency named in the
 goal. The developer may receive two observed dependencies and neighboring
 code at edit sites. The controller reads the same Git revision again and
@@ -251,13 +299,21 @@ conversation or past approval. Optional reads yield to explicit requests,
 source limits and the delivery reserve. An excerpt never grants edit rights.
 
 On ordinary low and medium risk work the tester and accepting architect
-may receive excerpts of large modified Python modules on their first turn.
-The controller keeps changed functions, nearby lines, imports, directly
-referenced local helpers, the deletion evidence and new test files. It
-keeps the normal full-source selection for repairs, critical work, explicit
-reads, truncated patches and unsupported syntax. The primary reviewer and
-challenge reviewer use the original source selection. Source limits apply
-throughout. Missing essential evidence still calls for a lookup or a block.
+may receive excerpts of large modified Python modules. The controller
+keeps changed functions, nearby lines, imports, local helpers referenced
+directly or through other helpers, and the complete patch to existing
+files. New test files stay intact. A lookup can request full files without
+reloading unrelated functions. Explicit reads and earlier full views at
+the same revision stay in the normal source selection.
+
+The first primary review and all challenge reviews use the normal source
+selection. After a repair, the primary reviewer may use excerpts only if
+it previously received the modified modules in full. Both the repeat
+review and architect acceptance require fresh verification of the
+repaired candidate and intact independent tests before using excerpts.
+Critical work, truncated patches and unsupported syntax keep the normal
+source selection. Source limits apply throughout. Missing essential
+evidence still calls for a lookup or a block.
 
 ### Planned edits
 

@@ -42,7 +42,8 @@ def replan_minimum(state):
         current = active if key == active.get("id") else {}
         risk = current.get("risk") or state.get("carried_risks", {}).get(key) or item["risk"]
         frozen = current.get("frozen_tests") or state.get("carried_tests", {}).get(key)
-        minimum += sum(1 for role in model_roles(state["policy"], risk) if role != "tester" or not frozen)
+        extra = current.get("supplement") or state.get("carried_checks", {}).get(key, {}).get("supplement")
+        minimum += sum(1 for role in model_roles(state["policy"], risk) if role != "tester" or not frozen or extra)
     return minimum
 
 

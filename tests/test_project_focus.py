@@ -76,6 +76,7 @@ class FocusedSources(unittest.TestCase):
             focus_sources(self.engine, view)
             self.assertEqual(view, before)
         for override in (dict(critical=True), dict(risk="high"), dict(context_rounds=1),
+                         dict(candidate_critical_paths=["test.py"]), dict(supplement={"frozen_hash": "hash"}),
                          dict(repairs=1), dict(context=["app.py"]), dict(requested_files=["app.py"])):
             with self.subTest(override=override), patch.dict(self.engine.task, override):
                 view = copy.deepcopy(self.payload)
@@ -103,6 +104,100 @@ class FocusedSources(unittest.TestCase):
                 self.assertTrue(any("        pass\n" in src["content"] for src in view["sources"].values()))
             else:
                 self.assertEqual(view["sources"]["app.py"]["content"], after)
+
+    def repaired_review(self):
+        payload = copy.deepcopy(self.payload)
+        payload["phase"] = "reviewer"
+        self.engine.policy["test_paths"].append("extra.py")
+        payload["sources"]["extra.py"] = {"content": "independent supplementary checks"}
+        payload["retrieval"]["independent_checks"] = {"observed": [{"test_id": "extra.Case:test_revision"}]}
+        payload["retrieval"]["change_review"]["changed"] = list(payload["sources"])
+        payload["task"]["acceptance"] = {"rows": ["immutable binding"]}
+        payload["task"]["feedback"] = [{"findings": ["recheck the boundary"]}]
+        previous = digest(b"previous candidate")
+        proof = dict(base="base", spec_hash="spec")
+        self.engine.task.update(
+            repairs=1, spec_hash="spec", acceptance=dict(passed=True), obligations=dict(passed=True),
+            candidate_evidence=dict(proof, head="head", passed=True),
+            independent_baseline=dict(proof, head="original-with-tests"),
+            frozen_tests=dict(edits=[dict(path=path, content=payload["sources"][path]["content"])
+                                     for path in self.engine.policy["test_paths"]]),
+            memory={"reviewer": {"sources": {"app.py": dict(sha256=previous, observed_sha256=previous)},
+                                 "entries": [{"summary": "private previous opinion"}]}})
+        return payload
+
+    def test_repair_reviews_keep_live_patch_tests_and_evidence_without_sharing_opinions(self):
+        original = self.repaired_review()
+        before = copy.deepcopy(self.engine.task)
+        for role in ("reviewer", "architect_accept"):
+            payload = copy.deepcopy(original)
+            payload["phase"] = role
+            focus_sources(self.engine, payload)
+            review = payload["retrieval"]["change_review"]
+            self.assertEqual(review["focused_files"], ["app.py"])
+            self.assertEqual(review["modified_patch"], original["retrieval"]["change_review"]["modified_patch"])
+            self.assertEqual(payload["retrieval"]["independent_checks"], original["retrieval"]["independent_checks"])
+            for path in ("test.py", "extra.py", "new.py"):
+                self.assertEqual(payload["sources"][path], original["sources"][path])
+            self.assertEqual(payload["task"], original["task"])
+            encoded = canonical(payload)
+            self.assertIn(b"return helper()", encoded)
+            self.assertNotIn(b"private previous opinion", encoded)
+            self.assertLess(len(encoded), len(canonical(original)) // 2)
+            self.assertEqual(self.engine.task, before)
+
+    def test_repairs_require_current_proofs_intact_tests_and_a_first_full_primary_review(self):
+        payload = self.repaired_review()
+        task = self.engine.task
+        prior = task["memory"]["reviewer"]["sources"]["app.py"]
+        for target, override in (
+                (task, dict(memory={})), (prior, dict(observed_sha256="only an excerpt")),
+                (task["candidate_evidence"], dict(head="old")), (task["candidate_evidence"], dict(passed=False)),
+                (task["independent_baseline"], dict(base="other")),
+                (task, dict(acceptance={"passed": False})), (task, dict(obligations={})),
+                (task, dict(frozen_tests=None)), (task["frozen_tests"]["edits"][0], dict(content="changed")),
+                (task["frozen_tests"]["edits"][1], dict(content="changed")),
+                (payload["sources"], {"test.py": {"omitted": True}}),
+                (payload["sources"], {"new.py": {"binary": True}}),
+                (payload, dict(phase="tester")), (payload, dict(phase="challenge_review"))):
+            with self.subTest(override=override), patch.dict(target, override):
+                view = copy.deepcopy(payload)
+                focus_sources(self.engine, view)
+                self.assertEqual(view, payload)
+
+    def test_followup_keeps_requested_files_and_prior_full_views(self):
+        task = self.engine.task
+        task.update(context_rounds=1, requested_files=["new.py"])
+        view = copy.deepcopy(self.payload)
+        first = copy.deepcopy(self.payload)
+        with patch.dict(task, context_rounds=0, requested_files=[]):
+            focus_sources(self.engine, first)
+        parts = {k: {"excerpt": row["excerpt"]} for k, row in first["sources"].items() if "excerpt" in row}
+        prior = {"sources": parts}
+        task["memory"] = {"tester": prior}
+        view["memory"] = prior
+        focus_sources(self.engine, view)
+        self.assertEqual(view["sources"], first["sources"])
+        self.assertTrue(prior["sources"])
+        self.assertFalse(view["memory"]["sources"])
+        for override in (dict(requested_files=["app.py"]), dict(requested_files=["app.py#L1-L2"]),
+                         dict(context=["app.py#L3-L4"]), dict(memory={"tester": {"sources": {"app.py": {}}}})):
+            with self.subTest(override=override), patch.dict(task, override):
+                view = copy.deepcopy(self.payload)
+                focus_sources(self.engine, view)
+                self.assertEqual(view, self.payload)
+
+    def test_indirect_validators_and_cycles_are_kept_once(self):
+        validator = "def validate():\n    return 'validated' if safe else helper()\n\n"
+        self.before = validator + self.before.replace("return 'kept dependency'", "return validate()")
+        after = self.before.replace("return 2", "return helper()")
+        view = copy.deepcopy(self.payload)
+        view["sources"]["app.py"] = dict(content=after, sha256=digest(after.encode()))
+        focus_sources(self.engine, view)
+        visible = "".join(row["content"] for row in view["sources"].values())
+        self.assertNotIn("unrelated implementation", visible)
+        self.assertEqual(visible.count("def validate()"), 1)
+        self.assertEqual(visible.count("def helper()"), 1)
 
 
 class ProjectCodexProfile(unittest.TestCase):

@@ -73,13 +73,22 @@ def response_schema(payload):
     phase = payload["phase"]
     retrieval = payload.get("retrieval", {})
     schemas = SCOPED_SCHEMAS if retrieval.get("edit_protocol") == "regions/v1" else ROLE_SCHEMAS
+    fields = dict(schemas[phase]["properties"])
+    if retrieval.get("independent_checks"):
+        fields["data_boundary"] = enum("internal", "external", "stored")
+        if phase == "tester":
+            fields["probes"] = array(obj({"criterion_id": text(128, 1),
+                "kind": enum("boundary", "malformed", "revision"),
+                "helper": text(100, 1), "base_failures": array(
+                    enum("boundary", "missing", "wrong_type", "invalid_value", "revision"), 3)}), 32)
+        elif phase not in {"architect", "test_design"}:
+            fields["checked_probes"] = array(text(500, 1), 128)
     if ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
             or (phase == "architect" and retrieval.get("final_architect_turn"))):
-        fields = dict(schemas[phase]["properties"], verdict=enum("ready", "blocked"))
+        fields["verdict"] = enum("ready", "blocked")
         for key in ("requested_files", "requested_searches", "requested_facts"):
             fields[key] = dict(fields[key], maxItems=0)
-        return obj(fields)
-    return schemas[phase]
+    return obj(fields)
 
 
 PROVIDER_RESPONSE_SCHEMA = obj({
@@ -133,6 +142,7 @@ POLICY_SCHEMA["properties"]["context_mode"] = enum("indexed")
 # run need not adopt project-specific test rules or prompt layout.
 PROJECT_WORKFLOW = obj({"review_code": {"type": "boolean"}})
 PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
+PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -171,6 +181,14 @@ def validate_configuration(policy, goal):
         if any(type(n) is not int for n in counts):
             raise Closed("Token limits must use integer counters")
     validate_patterns(policy)
+    if policy.get("project_workflow", {}).get("independent_checks"):
+        from .project_context import is_project
+        from .project_edits import scoped_provider
+        tests = policy["test_paths"]
+        if (not is_project({"policy": policy, "goal": goal}) or not scoped_provider(policy)
+                or len(tests) != 2 or len(set(tests)) != 2
+                or any(not Path(p).stem.isidentifier() or not p.endswith(".py") for p in tests)):
+            raise Closed("Independent unittest checks need two distinct local project test paths.")
     from .credentials import validate_provider_credentials, validate_reference
     validate_provider_credentials(policy["reasoning"])
     if "worker" in policy["reasoning"]:

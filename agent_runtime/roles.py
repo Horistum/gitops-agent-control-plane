@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from control_plane_core import (CoreError, evidence_status_valid, fingerprint,
                                 repair_target, test_criteria, validate_bindings)
+from . import project_checks
+from .change_review import REVIEW_ROLES
 from .contracts import criteria
 from .io import Closed
 from .paths import edit_scope, is_critical, may_write
@@ -56,6 +58,19 @@ def role_step(engine):
     if not planning and not work_gate(engine):
         return
     if phase == "tester" and task["frozen_tests"]:
+        if (project_checks.can_extend(policy, task)
+                and project_checks.requirements(task, criteria(engine.item())) - project_checks._keys(task["frozen_tests"])):
+            project_checks.request_extension(policy, task, "Cover the data boundary identified during replanning.", [])
+        if task.get("supplement"):
+            edits = task["frozen_tests"]["edits"]
+            if all(engine.repo.read(task["head"], row["path"]) is None for row in edits):
+                # On a fresh replan restore the exact primary test before generating its supplement.
+                task["proposal"] = dict(task["frozen_tests"], restore_primary=True)
+                task["phase"] = "apply_tester"
+                return
+            if any(engine.repo.read(task["head"], row["path"]) != row["content"].encode() for row in edits):
+                raise Closed("Supplement requires the exact frozen tests.")
+    if phase == "tester" and task["frozen_tests"] and not task.get("supplement"):
         # A replan can expand the working set after a single-file attempt.
         # Neither weaken the new requirement nor let the tester replace proof.
         if is_project(engine.state):
@@ -67,7 +82,7 @@ def role_step(engine):
         if all(engine.repo.read(task["head"], row["path"]) == row["content"].encode() for row in edits):
             engine.advance()
         elif all(engine.repo.read(task["head"], row["path"]) is None for row in edits):
-            task["proposal"] = {"edits": edits, "bindings": task["frozen_tests"]["bindings"]}
+            task["proposal"] = task["frozen_tests"]
             task["phase"] = "apply_tester"
         else:
             raise Closed("Retained test paths conflict with the new candidate")
@@ -96,6 +111,14 @@ def role_step(engine):
             blocker = Closed(output["summary"], code="TEST_PROPOSAL_BLOCKED")
         engine.hold(output["summary"], kind="FAILED", exc=blocker)
         return
+    guarded = project_checks.enabled(policy)
+    if guarded and phase in project_checks.CHECK_ROLES:
+        boundaries = task.setdefault("check_boundaries", {})
+        if boundaries.get(phase) not in {"external", "stored"}:
+            boundaries[phase] = output["data_boundary"]
+        if (phase in REVIEW_ROLES and routed["phase"] == phase and output["verdict"] != "replan"
+                and project_checks.route_gap(engine, output, blocking)):
+            return
     if output["verdict"] in {"fix", "replan"} or blocking:
         target = repair_target(phase, output["verdict"], output["findings"])
         if task.get("revision_hunks") and target != "developer":
@@ -109,7 +132,11 @@ def role_step(engine):
         return
     if not planning and not work_gate(engine):
         return
-    if phase in {"reviewer", "challenge_review", "architect_accept", "chief_accept"}:
+    if phase in REVIEW_ROLES:
+        if guarded:
+            if not project_checks.reviewed(task, output):
+                raise Closed("Independent review must assess every generated probe exactly once.")
+            task["role_results"][phase]["checked_probes"] = output["checked_probes"]
         expected = criteria(engine.item())
         rows = output["acceptance_evidence"]
         if len(rows) != len(expected) or {row["criterion_id"] for row in rows} != {row["id"] for row in expected}:
@@ -141,6 +168,8 @@ def role_step(engine):
     elif phase in {"developer", "tester"}:
         if phase == "tester":
             try:
+                if guarded:
+                    output = project_checks.assemble(policy, task, criteria(engine.item()), output)
                 _check_tests(engine, output)
             except (Closed, CoreError) as exc:
                 if not is_project(engine.state):
@@ -190,7 +219,14 @@ def apply_step(engine):
     # Retain candidate objects across interruption and rejected attempts.
     engine.repo.text("update-ref", "refs/heads/agent/" + engine.state["run_id"] + "/" + task["id"] +
                      "/" + str(task["attempt"]), task["head"])
+    if tester and output.get("restore_primary"):
+        task.pop("proposal")
+        task["phase"] = "tester"
+        return
     if tester:
-        task["proposed_tests"] = {"edits": edits, "bindings": output["bindings"], "hash": fingerprint(edits)}
+        combined = [*task["frozen_tests"]["edits"], *edits] if task.get("supplement") else edits
+        task["proposed_tests"] = {"edits": combined, "bindings": output["bindings"], "hash": fingerprint(combined)}
+        if "checks" in output:
+            task["proposed_tests"]["checks"] = output["checks"]
     task.pop("proposal")
     engine.advance(role)

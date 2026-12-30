@@ -100,6 +100,9 @@ def retire_attempt(engine):
             state.setdefault("carried_tests", {})[task["id"]] = task["frozen_tests"]
         state.setdefault("carried_risks", {})[task["id"]] = task["risk"]
         if name == "replan":
+            if task.get("supplement") or task.get("check_boundaries"):
+                state.setdefault("carried_checks", {})[task["id"]] = {
+                    k: task[k] for k in ("supplement", "check_boundaries") if k in task}
             count = state.setdefault("owner_replans", {}).get(task["id"], 0)
             state["owner_replans"][task["id"]] = count + 1
     if not task and name == "replan":

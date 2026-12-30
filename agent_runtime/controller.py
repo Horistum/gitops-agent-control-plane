@@ -164,6 +164,8 @@ class Controller:
         required = task.get("context", [])
         if phase in {"reviewer", "challenge_review", "architect_accept", "chief_accept"}:
             required = list(dict.fromkeys(required + self.repo.changed(task["base"], task["head"])))
+        if phase == "tester" and task.get("supplement"):
+            required = list(dict.fromkeys([e["path"] for e in task["frozen_tests"]["edits"]] + required))
         retained = list(previous.get("sources", {}))
         if phase == "discovery":
             # Seed selection from eligible items, but let explicit retrieval
@@ -232,6 +234,8 @@ class Controller:
                     key: activity[-1].get(key, 0) for key in ("split", "rejected")}
             payload["memory"] = compact_memory(previous, sources)
             add_review_context(self, payload)
+            from .project_checks import add_contract
+            add_contract(self.state, payload)
             from .project_focus import focus_sources
             focus_sources(self, payload)
             protect_delivery(self, payload, previous)
@@ -249,6 +253,10 @@ class Controller:
         task["turn"] = task.get("turn", 0) + 1
         final_plan = payload["retrieval"].get("final_architect_turn")
         if result.get("protocol_error"):
+            from .codex_events import enforce_item_policy
+            from .prompts import PROJECT_PROFILE
+            enforce_item_policy(result, task, phase,
+                                project=project and payload["retrieval"].get("codex_profile") == PROJECT_PROFILE)
             charge_round(task, "protocol")
             task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
@@ -330,6 +338,10 @@ class Controller:
             "feedback": replan_feedback(self.state, item, head),
             "memory": {}, "role_results": {}, "working_set": [], "completed_phases": [],
             "frozen_tests": self.state.get("carried_tests", {}).get(item["id"])}
+        carried = self.state.get("carried_checks", {}).pop(item["id"], {})
+        for key in ("supplement", "check_boundaries"):
+            if key in carried:
+                self.task[key] = carried[key]
         self.state["discovery"] = None
         self.state.pop("discovery_retry", None)
 

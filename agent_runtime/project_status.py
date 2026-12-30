@@ -220,6 +220,12 @@ def print_status(root, *, historical=False, limits=None):
         task = latest_completed(state)
         rows.extend([("Verified local merge", task["merge_sha"]),
                      ("Postmerge tests", len(task["postmerge_evidence"]["junit"]["executed_identities"]))])
+    if task and task.get("supplement"):
+        rows.append(("Coverage", "Additional independent tests required. Frozen tests retained."))
+    elif task and (task.get("frozen_tests") or {}).get("checks"):
+        controls = task["frozen_tests"]["checks"]
+        rows.append(("Frozen checks", f"{len(controls)} independent cases | "
+                     f"{sum(row['kind'] == 'malformed' for row in controls)} malformed inputs"))
     diagnostic = decision["diagnostic"] or {}
     if diagnostic or state.get("reason"):
         rows.append(("Stop", diagnostic.get("code")))

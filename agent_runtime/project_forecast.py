@@ -32,7 +32,8 @@ def remaining_roles(state):
         return downstream_roles(state, phase.removeprefix("apply_"))
     if phase == "baseline" and task.get("saved_candidate"):
         phase = "verify"
-    current = phase in ROLE_SCHEMAS and not (phase == "tester" and task.get("frozen_tests"))
+    current = phase in ROLE_SCHEMAS and not (phase == "tester" and task.get("frozen_tests")
+                                             and not task.get("supplement"))
     return ([phase] if current else []) + downstream_roles(state, phase)
 
 

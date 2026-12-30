@@ -90,11 +90,11 @@ def behavior_goal(objective, acceptance, risk, context):
 
 
 def _validate_scope(checkout, head, policy, context, *, patterns=False):
-    test, = policy["test_paths"]
-    if len(context) + 1 > policy["limits"]["context_files"]:
+    tests = policy["test_paths"]
+    if len(context) + len(tests) > policy["limits"]["context_files"]:
         raise Closed("Select at most 23 initial files to leave room for the independent test.")
     tree = checkout.tree(head)
-    for path in [*context, test]:
+    for path in [*context, *tests]:
         if not valid_path(path) or any(c in path for c in "*?["):
             raise Closed("Source, context and test paths must be literal repository-relative file names.")
     sources = policy["allowed_paths"]
@@ -107,8 +107,8 @@ def _validate_scope(checkout, head, policy, context, *, patterns=False):
         for path in paths:
             if not may_write(path, **edit_scope(policy, tester=tester)):
                 raise Closed("A requested file is reserved or protected by the selected scope: " + path)
-    if (test in tree or any(p.startswith(test + "/") for p in tree)
-            or any(p.as_posix() in tree for p in Path(test).parents)):
+    if any(test in tree or any(p.startswith(test + "/") for p in tree)
+           or any(p.as_posix() in tree for p in Path(test).parents) for test in tests):
         raise Closed("Choose a new test file that does not collide with a tracked file or directory.")
     for path in context:
         if path not in tree:
@@ -117,7 +117,7 @@ def _validate_scope(checkout, head, policy, context, *, patterns=False):
     # An overly broad selector could otherwise remove code from every snapshot.
     selectors = policy["execution"]["junit"]
     _validate_group("junit", selectors)
-    entries = set(tree) | {test}
+    entries = set(tree) | set(tests)
     for path in list(entries):
         while "/" in path:
             path = path.rsplit("/", 1)[0]

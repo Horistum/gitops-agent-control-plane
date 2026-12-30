@@ -1,6 +1,7 @@
 """Private per-checkout settings and immutable, independently resumable local runs."""
 from __future__ import annotations
 
+from heapq import nlargest
 import os
 from pathlib import Path
 import re
@@ -149,7 +150,12 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
         goal["machine_conditions"].append({
             "id": f"preserve-{number}", "kind": "criterion", "item": "TASK-1", "criterion": key})
     if directory is not None:
+        from .project_edits import scoped_provider
+        from .project_checks import VERSION
         path = Path(test)
+        if scoped_provider(policy):
+            policy["project_workflow"]["independent_checks"] = VERSION
+            policy["test_paths"].append(str(path.with_name("test_agentctl_extra_" + uuid.uuid4().hex[:12] + ".py")))
         if (path.parent != Path(directory) or not path.name.startswith("test_")
                 or path.suffix != ".py" or not path.stem.isidentifier()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
@@ -160,7 +166,8 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
             if settings.get("related_tests"):
                 related = related_tests(checkout, tree, policy, directory, selected)
                 selected.update(related)
-            command = unittest_runner.command(directory, REPORT, patterns, independent=test, related=related or ())
+            command = unittest_runner.command(directory, REPORT, patterns, independent=test,
+                                              related=[*(related or []), *policy["test_paths"][1:]])
             policy["execution"] = dict(policy["execution"], commands=[command])
         goal["items"][0]["description"] += (
             f"\nIndependent tests use Python unittest discovery under {directory}. "
@@ -255,6 +262,16 @@ class Project:
     def root(self, key=None):
         return self._run(key)[0]
 
+    def _history_rows(self, entries, status):
+        for entry in entries:
+            if not (Path(entry.path) / "state.json").exists():
+                continue
+            # Always check the snapshot's identity, including filtered and older runs.
+            _, state = self._run(entry.name)
+            if status is None or status == state["status"]:
+                yield {"run_id": entry.name, "updated_at": state["updated_at"],
+                       "status": state["status"], "objective": state["goal"]["objective"]}
+
     def history(self, *, status=None, limit=None):
         """Select from the same private snapshots that passed identity checks."""
         if limit is not None and (type(limit) is not int or limit <= 0):
@@ -263,17 +280,16 @@ class Project:
         runs = self.home / "runs"
         if not runs.exists() and not runs.is_symlink():
             return []
-        records = []
-        # Stable time sort retains ascending run IDs for equal UTC timestamps.
-        for path in sorted(_private(runs).iterdir()):
-            if not (path / "state.json").exists():
-                continue
-            _, state = self._run(path.name)
-            if status is None or status == state["status"]:
-                records.append({"run_id": path.name, "updated_at": state["updated_at"],
-                                "status": state["status"], "objective": state["goal"]["objective"]})
-        records.sort(key=lambda row: row["updated_at"], reverse=True)
-        return records[:limit]
+
+        def rank(row):
+            # _run validated a fixed-width lowercase hex ID. Smaller IDs win ties.
+            return row["updated_at"], -int(row["run_id"], 16)
+
+        with os.scandir(_private(runs)) as entries:
+            rows = self._history_rows(entries, status)
+            if limit is None:
+                return sorted(rows, key=rank, reverse=True)
+            return nlargest(limit, rows, key=rank)
 
     def available(self):
         if self.current.exists() and self._run()[1]["status"] not in TERMINAL:

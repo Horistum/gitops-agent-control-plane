@@ -83,6 +83,43 @@ class ProjectContextTests(unittest.TestCase):
             self.assertIn("return 2", request["sources"]["app.py"]["content"])
             self.assertNotIn("README.md", request["sources"])
 
+    def test_reviewer_repair_uses_fresh_git_excerpts_and_rerun_evidence(self):
+        padding = "\n" * 6 + "def unmodified():\n" + "    # unrelated details\n" * 360 + "    return None\n"
+        app = self.product / "app.py"
+        app.write_text(app.read_text() + padding)
+        GitRepository(self.product, "main").command("commit", "-am", "Add unrelated function")
+        self.start()
+        execute = self.peer.execute
+
+        def propose(payload):
+            output = execute(payload)
+            result = output["result"]
+            if payload["phase"] == "developer":
+                value = "int(2)" if payload["task"]["repairs"] else "2"
+                result["edits"][0]["content"] = f"def value():\n    return {value}\n" + padding
+            elif payload["phase"] == "reviewer" and not payload["task"]["repairs"]:
+                result.update(verdict="fix", summary="Check the return type")
+            return output
+
+        with patch.object(self.peer, "execute", side_effect=propose):
+            status = self.stop()
+        self.assertEqual(status["status"], "NEEDS_DECISION", status)
+        first, repair, review, accept = self.peer.calls[-4:]
+        self.assertEqual([p["phase"] for p in (first, repair, review, accept)],
+                         ["reviewer", "developer", "reviewer", "architect_accept"])
+        self.assertIn(padding, first["sources"]["app.py"]["content"])
+        self.assertNotEqual(first["task"]["head"], status["head"])
+        for request in (review, accept):
+            change = request["retrieval"]["change_review"]
+            self.assertEqual(change["focused_files"], ["app.py"])
+            self.assertIn("-    return 1", change["modified_patch"])
+            self.assertIn("+    return int(2)", change["modified_patch"])
+            self.assertIn("return int(2)", request["sources"]["app.py#L1-L8"]["content"])
+            self.assertEqual(request["sources"]["tests/test_task_1.py"], first["sources"]["tests/test_task_1.py"])
+            self.assertEqual(request["task"]["candidate_evidence"]["head"], status["head"])
+            self.assertTrue(request["task"]["acceptance"]["passed"])
+            self.assertFalse(request["memory"])
+
     def test_seed_scope_excludes_broad_patterns_reserved_and_protected_paths(self):
         paths = ["module" + str(i) for i in range(10)]
         self.config.update(allowed_paths=["src/**", "tools/test.py", ".github/actions", *paths])
