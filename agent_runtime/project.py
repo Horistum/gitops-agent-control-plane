@@ -153,12 +153,16 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
         from .project_edits import scoped_provider
         from .project_checks import VERSION
         path = Path(test)
-        if scoped_provider(policy):
-            policy["project_workflow"]["independent_checks"] = VERSION
-            policy["test_paths"].append(str(path.with_name("test_agentctl_extra_" + uuid.uuid4().hex[:12] + ".py")))
         if (path.parent != Path(directory) or not path.name.startswith("test_")
                 or path.suffix != ".py" or not path.stem.isidentifier()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
+        if scoped_provider(policy):
+            policy["project_workflow"]["independent_checks"] = VERSION
+            # Keep future focused discovery consistent with the owner's name template.
+            suffix = uuid.uuid4().hex[:12]
+            extra = (template.replace("{id}", suffix) if "{id}" in template else
+                     str(path.with_name(f"{path.stem}_extra_{suffix}.py")))
+            policy["test_paths"].append(extra)
         if patterns:
             selected = unittest_runner.selected_files(directory, patterns, tree)
             # Preserve the exact selectors of projects initialized before this

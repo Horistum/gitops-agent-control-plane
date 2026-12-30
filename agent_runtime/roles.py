@@ -49,6 +49,35 @@ def _check_tests(engine, output):
                          "passing on both the original and candidate.")
 
 
+def _reuse_frozen(engine):
+    """Reuse the immutable suite. A pending supplement still needs the tester."""
+    task, policy = engine.task, engine.policy
+    frozen = task["frozen_tests"]
+    if (project_checks.can_extend(policy, task)
+            and project_checks.requirements(task, criteria(engine.item())) - project_checks.probe_keys(frozen)):
+        project_checks.request_extension(policy, task, "Cover the data boundary identified during replanning.", [])
+    extending = bool(task.get("supplement"))
+    if is_project(engine.state) and not extending:
+        # A replan can expand the working set. Retained proof must still cover it.
+        try:
+            _check_tests(engine, frozen)
+        except (Closed, CoreError) as exc:
+            raise Closed(f"Retained tests cannot cover this plan. Start a new run. {exc}") from exc
+    entries = [(engine.repo.read(task["head"], row["path"]), row["content"].encode())
+               for row in frozen["edits"]]
+    if all(actual == expected for actual, expected in entries):
+        if extending:
+            return False
+        engine.advance()
+    elif all(actual is None for actual, _ in entries):
+        # A new attempt restores the primary file before asking for the supplement.
+        task["proposal"] = dict(frozen, restore_primary=True) if extending else frozen
+        task["phase"] = "apply_tester"
+    else:
+        raise Closed("Retained test paths conflict with the new candidate")
+    return True
+
+
 def role_step(engine):
     task, policy = engine.task, engine.policy
     phase = task["phase"]
@@ -57,35 +86,7 @@ def role_step(engine):
     planning = phase in {"architect", "test_design", "chief_plan"}
     if not planning and not work_gate(engine):
         return
-    if phase == "tester" and task["frozen_tests"]:
-        if (project_checks.can_extend(policy, task)
-                and project_checks.requirements(task, criteria(engine.item())) - project_checks._keys(task["frozen_tests"])):
-            project_checks.request_extension(policy, task, "Cover the data boundary identified during replanning.", [])
-        if task.get("supplement"):
-            edits = task["frozen_tests"]["edits"]
-            if all(engine.repo.read(task["head"], row["path"]) is None for row in edits):
-                # On a fresh replan restore the exact primary test before generating its supplement.
-                task["proposal"] = dict(task["frozen_tests"], restore_primary=True)
-                task["phase"] = "apply_tester"
-                return
-            if any(engine.repo.read(task["head"], row["path"]) != row["content"].encode() for row in edits):
-                raise Closed("Supplement requires the exact frozen tests.")
-    if phase == "tester" and task["frozen_tests"] and not task.get("supplement"):
-        # A replan can expand the working set after a single-file attempt.
-        # Neither weaken the new requirement nor let the tester replace proof.
-        if is_project(engine.state):
-            try:
-                _check_tests(engine, task["frozen_tests"])
-            except (Closed, CoreError) as exc:
-                raise Closed(f"Retained tests cannot cover this plan. Start a new run. {exc}") from exc
-        edits = task["frozen_tests"]["edits"]
-        if all(engine.repo.read(task["head"], row["path"]) == row["content"].encode() for row in edits):
-            engine.advance()
-        elif all(engine.repo.read(task["head"], row["path"]) is None for row in edits):
-            task["proposal"] = task["frozen_tests"]
-            task["phase"] = "apply_tester"
-        else:
-            raise Closed("Retained test paths conflict with the new candidate")
+    if phase == "tester" and task["frozen_tests"] and _reuse_frozen(engine):
         return
     output = engine.model(phase, task)
     if output is None:
@@ -116,9 +117,12 @@ def role_step(engine):
         boundaries = task.setdefault("check_boundaries", {})
         if boundaries.get(phase) not in {"external", "stored"}:
             boundaries[phase] = output["data_boundary"]
-        if (phase in REVIEW_ROLES and routed["phase"] == phase and output["verdict"] != "replan"
-                and project_checks.route_gap(engine, output, blocking)):
-            return
+        if phase in REVIEW_ROLES and routed["phase"] == phase and output["verdict"] != "replan":
+            target = project_checks.route_gap(engine, output, blocking)
+            if target:
+                repair(engine, target, {"phase": phase, "kind": "coverage", "summary": output["summary"],
+                                        "findings": output["findings"]})
+                return
     if output["verdict"] in {"fix", "replan"} or blocking:
         target = repair_target(phase, output["verdict"], output["findings"])
         if task.get("revision_hunks") and target != "developer":

@@ -39,7 +39,12 @@ class AgentctlNegativeControls(_agentctl_unittest.TestCase):
                     return result
                 return assertion
 
-        check(Case(), variant)
+        try:
+            check(Case(), variant)
+        except self.failureException as exc:
+            if observed:
+                raise
+            raise RuntimeError("Failure before case.assert* for probe variant " + variant) from exc
         if not observed:
             raise RuntimeError("Missing case.assert* for probe variant " + variant)
 '''

@@ -33,10 +33,15 @@ class ProjectChecks(unittest.TestCase):
         return Store(self.project.root()).state
 
     def test_command_peer_checks_cost_no_extra_model_turn_and_export(self):
-        self.invoke(*self.case.setup, *fixtures.prepare_focused_suite(self.case.product))
+        self.invoke(*self.case.setup, *fixtures.prepare_focused_suite(self.case.product),
+                    "--test-file", "tests/test_history_{id}.py")
         out = self.invoke(*self.args, answer="run", expected=2)
         self.assertIn("NEEDS_DECISION", out)
         state = self.state()
+        primary, extra = state["policy"]["test_paths"]
+        self.assertNotEqual(primary, extra)
+        for path in (primary, extra):
+            self.assertRegex(path, r"^tests/test_history_[0-9a-f]{12}\.py$")
         self.assertEqual(state["model_calls"], 8)  # Normal medium-risk route + architect context lookup.
         self.assertEqual(state["task"]["repairs"], 0)
         self.assertEqual(len(state["task"]["frozen_tests"]["checks"]), 1)
@@ -206,6 +211,7 @@ class NegativeControlContract(unittest.TestCase):
         for change in (
                 lambda p: p["probes"].pop(),
                 lambda p: p["bindings"].clear(),
+                lambda p: p["bindings"][0].update(test_id="other.Valid:test_smuggled"),
                 lambda p: p["bindings"].append(p["bindings"][0]),
                 lambda p: p["probes"][1].update(helper="check_limit"),
                 lambda p: p["probes"][0].update(helper="check_limit()"),
@@ -229,4 +235,18 @@ class NegativeControlContract(unittest.TestCase):
         self.proposal["edits"][0]["path"] = "test_two.py"
         frozen["edits"][0]["content"] = "changed"
         with self.assertRaisesRegex(Closed, "frozen"):
+            self.assemble()
+
+    def test_partial_review_sources_and_oversized_probes_stop_before_dispatch(self):
+        tests = self.assemble()
+        self.task["frozen_tests"] = tests
+        state = dict(policy=self.policy, task=self.task, goal={"items": [{"acceptance": self.criteria}]})
+        payload = dict(phase="reviewer", sources={"test_one.py": {"omitted": True}})
+        with self.assertRaisesRegex(Closed, "complete frozen tests"):
+            checks.add_contract(state, payload)
+        payload["sources"]["test_one.py"] = {"content": tests["edits"][0]["content"]}
+        checks.add_contract(state, payload)
+        self.assertEqual(payload["retrieval"]["independent_checks"]["observed"], tests["checks"])
+        self.policy["limits"]["context_bytes"] = 1000
+        with self.assertRaisesRegex(Closed, "review context"):
             self.assemble()

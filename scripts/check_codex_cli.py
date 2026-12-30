@@ -33,6 +33,11 @@ FINAL_TEST = {"phase": "tester", "goal": "local-test-input",
 FINAL_PLAN = {"phase": "architect", "goal": "local-test-input",
               "retrieval": {"edit_protocol": "regions/v1", "final_architect_turn": True,
                             "context_followups_remaining": 0}}
+GUARDED_TEST = {**FINAL_TEST, "retrieval": {**FINAL_TEST["retrieval"],
+                "independent_checks": {"version": "unittest/v1"}, "codex_profile": PROJECT_PROFILE}}
+GUARDED_REVIEW = {"phase": "reviewer", "goal": "local-test-input",
+                  "retrieval": {"independent_checks": {"version": "unittest/v1", "observed": []},
+                                "codex_profile": PROJECT_PROFILE}}
 REGION = {"id": "0123456789abcdef", "path": "app.py", "content": "value = 1\n",
           "first_line": 1, "line_count": 1, "new_file": False, "whole_file": False}
 # Exercise both contracts through the actual CLI. The final request must fail
@@ -52,6 +57,12 @@ CASES = (
      {**READY, "verdict": "blocked", "summary": "Missing source", "working_set": [], "steps": [], "anchors": []}),
     (FINAL_TEST, response_schema(FINAL_TEST),
      {**READY, "verdict": "blocked", "summary": "Missing AC-1 fixture", "edits": [], "bindings": []}),
+    (GUARDED_TEST, response_schema(GUARDED_TEST),
+     {**READY, "data_boundary": "stored", "edits": [], "bindings": [],
+      "probes": [{"criterion_id": "AC-1", "kind": "malformed", "helper": "check_fixture",
+                  "base_failures": ["wrong_type", "invalid_value"]}]}),
+    (GUARDED_REVIEW, response_schema(GUARDED_REVIEW),
+     {**READY, "data_boundary": "stored", "checked_probes": []}),
     ({**LEGACY, "retrieval": {"codex_profile": PROJECT_PROFILE}},
      ROLE_SCHEMAS["developer"], {**READY, "edits": []}),
     (LEGACY, ROLE_SCHEMAS["developer"], None),

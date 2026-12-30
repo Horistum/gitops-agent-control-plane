@@ -33,6 +33,24 @@ class ForecastTests(unittest.TestCase):
         self.ledger.reserve("prior", "tester", b"private input")
         self.ledger.record("prior", {"input_tokens": 20000, "cached_input_tokens": 15000, "output_tokens": 360000})
 
+    def test_supplement_reserves_exactly_one_more_tester_without_charging_the_ledger(self):
+        policy, task = self.state["policy"], self.state["task"]
+        policy["project_workflow"]["independent_checks"] = "unittest/v1"
+        policy["test_paths"] = ["tests/test_primary.py", "tests/test_extra.py"]
+        primary = policy["test_paths"][0]
+        task.update(phase="developer", frozen_tests={"edits": [{"path": primary}], "checks": []})
+        before = self.ledger.report()
+        without = reserve_tokens(self.ledger, self.state, "developer")
+        self.assertNotIn("tester", remaining_roles(self.state))
+        task["supplement"] = {"criteria": ["AC-1"], "reason": "Missing case"}
+        request = reserve_request(self.state, "tester")
+        self.assertEqual(remaining_roles(self.state).count("tester"), 1)
+        self.assertEqual(request["input"]["retrieval"]["independent_checks"]["frozen"], primary)
+        self.assertEqual(reserve_tokens(self.ledger, self.state, "developer"), without + self.ledger.estimate(request))
+        task["phase"] = "tester"
+        self.assertEqual(remaining_roles(self.state).count("tester"), 1)
+        self.assertEqual(self.ledger.report(), before)
+
     def preview(self, estimate=None):
         with redirect_stdout(StringIO()) as out:
             total = print_remaining_forecast(self.state, self.ledger.report(), estimate)

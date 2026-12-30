@@ -36,7 +36,7 @@ def _requirements(criteria, data):
             for kind in (("boundary", "malformed") if data else ("boundary",))}
 
 
-def _keys(tests):
+def probe_keys(tests):
     return {(row["criterion_id"], row["kind"]) for row in tests.get("checks", [])}
 
 
@@ -61,7 +61,7 @@ def requirements(task, criteria):
     required = _requirements(criteria, data_required(task))
     extra = task.get("supplement")
     if extra:
-        required -= _keys(task["frozen_tests"])
+        required -= probe_keys(task["frozen_tests"])
         required.update((key, "revision") for key in extra["criteria"]
                         if (key, "malformed") not in required)
     return required
@@ -92,7 +92,13 @@ def add_contract(state, payload):
             payload["goal"] = dict(payload["goal"], items=[dict(item, description=description)])
             payload["retrieval"]["require_new_regression"] = False
     elif phase in REVIEW_ROLES:
-        check["observed"] = (task.get("frozen_tests") or {}).get("checks", [])
+        frozen = task.get("frozen_tests") or {}
+        # A forecast has no sources. A real request must carry the complete
+        # reviewed test bytes, even when large production modules compete.
+        if "sources" in payload and any(payload["sources"].get(edit["path"], {}).get("content")
+                                        != edit["content"] for edit in frozen.get("edits", [])):
+            raise Closed("Independent review needs the complete frozen tests.", code="CONTEXT_LIMIT")
+        check["observed"] = frozen.get("checks", [])
 
 
 def instructions(payload):
@@ -111,6 +117,7 @@ def instructions(payload):
                  "variant='boundary' for a negative or limiting case. For stored/external behavior also include "
                  "malformed probes for each behavior even if absent from required. Branch on variant='missing', 'wrong_type', 'invalid_value' "
                  "to corrupt real inputs including metadata. Assert safe output and errors, never just no crash. "
+                 "For CLI changes capture SystemExit and distinguish unsupported options from product errors. "
                  "In base_failures list only variants expected to fail by assertion on the base (e.g. "
                  "['wrong_type']); unlisted variants are regressions passing on both. Return probes=[] "
                  "on context requests.")
@@ -169,6 +176,9 @@ def assemble(policy, task, criteria, output):
         raise Closed("Invalid unittest source. Correct the syntax before proposing tests.") from exc
     if any(isinstance(n, ast.ClassDef) and n.name == GENERATED for n in tree.body):
         raise Closed("The controller owns the negative control test class.")
+    prefix = PurePosixPath(path).stem + "."
+    if any(not row["test_id"].startswith(prefix) for row in output["bindings"]):
+        raise Closed(f"Bind only new unittest methods in {prefix}ClassName:test_method form.")
     bindings = [*old.get("bindings", []), *output["bindings"]]
     if not extra:
         for row in criteria:
@@ -200,12 +210,13 @@ def assemble(policy, task, criteria, output):
             checks.append(dict(binding, kind=key[1], variant=variant))
     required = requirements(task, criteria)
     if any(kind == "malformed" for _, kind in keys):
-        required.update(_requirements(criteria, True) - _keys(old))
+        required.update(_requirements(criteria, True) - probe_keys(old))
     if not required or keys != required:
         raise Closed(f"Supply exactly these independent probes: {sorted(required)}.")
     content = source + "\n".join(lines)
-    if sum(len(e["content"].encode()) for e in old.get("edits", [])) + len(content.encode()) > maximum:
-        raise Closed("Combined independent tests exceed the edit budget.")
+    combined_size = sum(len(e["content"].encode()) for e in old.get("edits", [])) + len(content.encode())
+    if combined_size > min(maximum, policy["limits"].get("context_bytes", maximum)):
+        raise Closed("Shorten independent tests to fit both the edit and review context budgets.")
     if len({b["test_id"] for b in bindings}) != len(bindings):
         raise Closed("Do not reuse independent method identities across criteria or probes.")
     return dict(output, edits=[dict(edits[0], content=content)], bindings=bindings, checks=checks)
@@ -215,10 +226,10 @@ def check_observations(task, criteria, receipt):
     """Validate generated identities against runner observations, never a model's summary."""
     tests = task["frozen_tests"]
     checks = tests.get("checks", [])
-    if not _requirements(criteria, data_required(task)) <= _keys(tests):
+    if not _requirements(criteria, data_required(task)) <= probe_keys(tests):
         raise Closed("Required independent negative controls are absent.")
     actual = {(r["criterion_id"], r["kind"], r["variant"]) for r in checks}
-    expected = {(c, k, v) for c, k in _keys(tests) for v in VARIANTS[k]}
+    expected = {(c, k, v) for c, k in probe_keys(tests) for v in VARIANTS[k]}
     if actual != expected or len(checks) != len(expected):
         raise Closed("Incomplete or duplicate independent negative controls.")
     bound = {b["test_id"]: (b["criterion_id"], b["mode"]) for b in tests["bindings"]}
@@ -244,19 +255,17 @@ def reviewed(task, output):
 
 def route_gap(engine, output, blocking):
     """Route missing tests to their author, not through an unnecessary production edit."""
-    from .roles import repair
     task = engine.task
-    phase = task["phase"]
     criteria = engine.item()["acceptance"]
-    missing = _requirements(criteria, data_required(task)) - _keys(task["frozen_tests"])
+    missing = _requirements(criteria, data_required(task)) - probe_keys(task["frozen_tests"])
     gaps = {r["criterion_id"] for r in output["acceptance_evidence"] if r["status"] == "gap"}
     gap_findings = [f for f in blocking if f["kind"] in {"testing", "evidence"}]
     data_repair = (data_required(task) and can_extend(engine.policy, task)
                    and any(f["kind"] in {"correctness", "security"} for f in blocking))
     if not (missing or gap_findings or data_repair or (gaps and output["verdict"] == "ready" and not blocking)):
-        return False
+        return None
     if any(f["kind"] in {"architecture", "scope"} for f in blocking):
-        return False
+        return None
     affected = {r["id"] for r in criteria if r["id"] in gaps and r["kind"] in {"behavior", "compatibility"}}
     affected.update(key for key, _ in missing)
     if not affected:
@@ -268,6 +277,4 @@ def route_gap(engine, output, blocking):
     if task["repairs"] >= engine.policy["limits"]["repairs"]:
         raise Closed("Independent coverage gap remains and the repair budget is exhausted.")
     request_extension(engine.policy, task, reason, affected)
-    repair(engine, target, {"phase": phase, "kind": "coverage", "summary": output["summary"],
-                            "findings": output["findings"]})
-    return True
+    return target

@@ -163,7 +163,9 @@ class Controller:
         previous = context_view(memory, phase, revision)
         required = task.get("context", [])
         if phase in {"reviewer", "challenge_review", "architect_accept", "chief_accept"}:
-            required = list(dict.fromkeys(required + self.repo.changed(task["base"], task["head"])))
+            frozen = task.get("frozen_tests") or {}
+            tests = [e["path"] for e in frozen["edits"]] if frozen.get("checks") else []
+            required = list(dict.fromkeys(tests + required + self.repo.changed(task["base"], task["head"])))
         if phase == "tester" and task.get("supplement"):
             required = list(dict.fromkeys([e["path"] for e in task["frozen_tests"]["edits"]] + required))
         retained = list(previous.get("sources", {}))

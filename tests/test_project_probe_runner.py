@@ -74,3 +74,13 @@ def check(case, variant):
         for row in rows.values():
             failure, = row
             self.assertEqual(failure.tag, "failure")
+
+    def test_product_assertion_before_the_oracle_is_a_harness_error(self):
+        source = """
+def check(case, variant):
+    raise AssertionError("Fixture or product failure")
+"""
+        rows = self.observe(source, ["missing"], expected_exit=1)
+        error, = rows["test_missing"]
+        self.assertEqual(error.tag, "error")
+        self.assertIn("Failure before case.assert*", error.text)
