@@ -27,6 +27,9 @@ At the owner decision, run `agentctl diff` and `agentctl approve` or
 Use `agentctl export review/result` to create a new local branch without
 changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).
 
+For a larger Python suite, repeat [`--test-pattern`](docs/LOCAL-PROJECT.md#select-unittest-files)
+on `agentctl init` to select test files. The new independent test is included automatically.
+
 ## Try it locally
 
 A preview environment asks for zero replicas. A bug in a manifest reader returns

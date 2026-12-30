@@ -56,6 +56,8 @@ def _settings(args, checkout, head):
     if not args.allow:
         print("Authorize a source directory, file or segment pattern (e.g. src/**).")
         args.allow = [input("Editable scope > ").strip()]
+    if args.test_pattern and (args.command or args.junit):
+        raise Closed("--test-pattern selects built-in unittest files and cannot be used with --command or --junit.")
     if bool(args.command) != bool(args.junit):
         raise Closed("Supply both --command and --junit, or omit both for Python unittest.")
     builtin = not args.command
@@ -76,13 +78,14 @@ def _settings(args, checkout, head):
     policy = local_policy(checkout, reasoning, image, sources, filename, args)
     policy["context_mode"] = "indexed"
     if builtin:
-        policy["execution"]["commands"] = [unittest_runner.command(args.tests, REPORT)]
+        policy["execution"]["commands"] = [unittest_runner.command(args.tests, REPORT, args.test_pattern)]
     policy["limits"]["context_rounds"] = 6
     policy["execution"]["timeout"] = args.timeout
     if args.tokens is not None:
         policy["limits"]["tokens"] = {"total": args.tokens, "limits": {}, "overhead": 10000,
                                       "output_reserve": 2000}
-    return {"schema": 1, "policy": policy, "unittest": args.tests if builtin else None}
+    return {"schema": 1, "policy": policy, "unittest": args.tests if builtin else None,
+            "test_patterns": list(dict.fromkeys(args.test_pattern))}
 
 
 def _local(policy, product):
@@ -102,17 +105,29 @@ def _inputs(settings, checkout, head, objective, acceptance=None):
     test = template.replace("{id}", uuid.uuid4().hex[:12])
     policy["test_paths"] = [test]
     directory = settings["unittest"]
+    patterns = settings.get("test_patterns", [])
+    if patterns and directory is None:
+        raise Closed("--test-pattern requires built-in unittest discovery.")
+    tree = checkout.tree(head)
+    selected = set()
     goal = behavior_goal(objective, acceptance or objective, policy["risk_ceiling"], [])
     if directory is not None:
         path = Path(test)
         if (path.parent != Path(directory) or not path.name.startswith("test_")
                 or path.suffix != ".py" or not path.stem.isidentifier()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
+        if patterns:
+            selected = unittest_runner.selected_files(directory, patterns, tree)
+            # Freeze the exact exception for this run, without widening the
+            # owner's filters to previous or similarly named independent tests.
+            command = unittest_runner.command(directory, REPORT, patterns, independent=test)
+            policy["execution"] = dict(policy["execution"], commands=[command])
         goal["items"][0]["description"] += (
             f"\nIndependent tests use Python unittest discovery under {directory}. "
             f"Write {test}. Bind each method as {path.stem}.ClassName:test_method, "
             "with the actual class and method names. Each subTest shares its method identity.")
     plan = delivery_plan(policy, goal)
+    plan["test_patterns"] = patterns
     tokens = policy["limits"].get("tokens")
     if tokens and tokens["total"] <= tokens["overhead"] + tokens["output_reserve"]:
         raise Closed("Token budget cannot admit even one call with the configured overhead and output reserve.")
@@ -122,9 +137,9 @@ def _inputs(settings, checkout, head, objective, acceptance=None):
     _validate_scope(checkout, head, policy, [], patterns=True)
     # A broad edit grant must not silently include the existing verification suite.
     scope = edit_scope(policy, tester=False)
-    for name in checkout.tree(head):
+    for name in tree:
         p = Path(name)
-        is_suite = (directory not in (None, ".") and p.is_relative_to(directory)
+        is_suite = (name in selected or (directory not in (None, ".") and p.is_relative_to(directory))
                     or "tests" in p.parts[:-1] or "test" in p.parts[:-1]
                     or p.match("test_*.py") or p.match("*_test.py"))
         if is_suite and may_write(name, **scope):

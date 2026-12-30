@@ -13,6 +13,7 @@ usage() {
 Usage: scripts/agentctl <command> [args...]
 
   init --allow PATH      Configure a local product once (also accepts directories)
+       --test-pattern GLOB  Select unittest filenames. Repeat to combine patterns.
   doctor                 Check the provider and run original tests without generation
   run "goal"             Deliver a bounded change in a private local repository
   status | usage | history    Inspect runs, costs and next steps

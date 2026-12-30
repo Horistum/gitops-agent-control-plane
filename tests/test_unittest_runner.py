@@ -8,7 +8,7 @@ from control_plane_core import acceptance_evidence
 from control_plane_core.schema import validate_instance
 from agent_runtime.contracts import ARGV
 from agent_runtime.io import Closed
-from agent_runtime.unittest_runner import command
+from agent_runtime.unittest_runner import command, selected_files
 from agent_runtime.verification import Verification, junit
 
 
@@ -25,12 +25,54 @@ class UnittestRunnerTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(textwrap.dedent(content))
 
-    def observe(self, exit_code, directory="tests", report="results/tests.xml"):
-        argv = command(directory, report)
+    def observe(self, exit_code, directory="tests", report="results/tests.xml", **selection):
+        argv = command(directory, report, **selection)
         validate_instance(argv, ARGV)
         result = self.runner.command(argv, self.root)
         self.assertEqual(result.returncode, exit_code, result.stderr)
         return junit(self.root, [report])
+
+    def test_patterns_filter_before_import_and_overlap_only_runs_once(self):
+        case = """
+            import unittest
+            class Example(unittest.TestCase):
+                def test_case(self):
+                    pass
+        """
+        self.write("spec/__init__.py", "")
+        self.write("spec/sub/__init__.py", "")
+        self.write("spec/sub/check_usage.py", case)
+        self.write("spec/test_budget.py", case)
+        self.write("spec/test_new.py", case)
+        for name in ("sub/test_new.py", "test_newer.py", "test_other.py", "sub/Check_usage.py"):
+            self.write("spec/" + name, "raise RuntimeError('unselected module imported')")
+        patterns = ["check_*.py", "test_budget.py", "check_?sage.py", "test_budget.py"]
+        report = self.observe(0, "spec", patterns=patterns, independent="spec/test_new.py")
+        self.assertEqual(report["executed_identities"], [
+            "sub.check_usage.Example:test_case", "test_budget.Example:test_case", "test_new.Example:test_case"])
+
+    def test_only_discoverable_tracked_modules_satisfy_a_pattern(self):
+        paths = {"tests/sub/__init__.py", "tests/sub/test_valid.py", "tests/plain/test_hidden.py",
+                 "tests/bad-name.py", "other/test_elsewhere.py", "tests/sub/test_data.txt"}
+        self.assertEqual(selected_files("tests", ["test_[vV]*.py", "test_valid.py"], paths),
+                         {"tests/sub/test_valid.py"})
+        for typo in ("test_hidden.py", "bad-name.py", "test_elsewhere.py", "test_data.*", "Test_valid.py"):
+            with self.subTest(typo=typo), self.assertRaisesRegex(Closed, "No tracked unittest"):
+                selected_files("tests", ["test_valid.py", typo], paths)
+
+    def test_selector_argv_is_bounded_and_never_used_as_code(self):
+        pattern = "test_*.py'; exit 1"
+        argv = command("tests", "out.xml", [pattern, pattern])
+        self.assertEqual(argv.count(pattern), 1)
+        self.assertNotIn(pattern, argv[2])
+        for invalid in ("", " ", ".", "..", "tests/*.py", r"..\x.py", "/root.py", "x\0y", "x\ny", "a" * 256):
+            with self.subTest(pattern=invalid), self.assertRaisesRegex(Closed, "--test-pattern"):
+                command("tests", "out.xml", [invalid])
+        with self.assertRaisesRegex(Closed, "--test-pattern"):
+            command("tests", "out.xml", [f"test_{i}.py" for i in range(64)])
+        for invalid in ("other/test.py", "tests/nested/test.py", "../test.py", "tests/*.py"):
+            with self.subTest(independent=invalid), self.assertRaises(Closed):
+                command("tests", "out.xml", independent=invalid)
 
     def test_scoped_identities_and_imports_with_or_without_test_package(self):
         self.write("app.py", "value = 1")

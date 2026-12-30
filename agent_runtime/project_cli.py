@@ -40,6 +40,9 @@ def parser():
     init.add_argument("--model", help="Codex model override")
     init.add_argument("--provider-policy", type=Path, help="Trusted adapter and image profile instead of defaults")
     init.add_argument("--tests", default="tests", help="Python unittest discovery directory (default tests)")
+    init.add_argument("--test-pattern", action="append", default=[], metavar="GLOB",
+                      help="Select unittest filenames under --tests (default test_*.py). "
+                           "Repeat to combine patterns. Quote wildcards. The new independent test is included.")
     init.add_argument("--test-file", help="New independent test file. {id} expands to a fresh suffix per run.")
     init.add_argument("--command", action="append", default=[], help="Custom test argv, quoted, no shell. Repeatable.")
     init.add_argument("--junit", action="append", default=[], help="Generated XML selector for custom commands")
@@ -77,11 +80,13 @@ def parser():
     return cli
 
 
-def _describe(policy):
+def _describe(policy, patterns=()):
     reasoning = policy["reasoning"]
     print("Product  ", policy["product"], "| branch", policy["base_branch"])
     print("Writable ", ", ".join(policy["allowed_paths"]))
     print("Protected", ", ".join(policy["protected_paths"]) or "(built-in restrictions)")
+    if patterns:
+        print("Test patterns", ", ".join(dict.fromkeys(patterns)))
     print("New test ", policy["test_paths"][0])
     print("Provider ", reasoning["kind"], reasoning["model"] or "(default)", "|", reasoning["argv"][0])
     print("Image    ", policy["execution"]["image"])
@@ -126,7 +131,7 @@ def _start(project, args):
     doctor = args.command_name == "doctor"
     checkout, head, policy, goal, plan = project.inputs(
         "Check project readiness" if doctor else args.objective, None if doctor else args.accept)
-    _describe(policy)
+    _describe(policy, plan.get("test_patterns"))
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0
@@ -149,7 +154,7 @@ def _start(project, args):
 def _execute(project, args):
     op = args.command_name
     if op == "init":
-        _describe(project.configure(args))
+        _describe(project.configure(args), args.test_pattern)
         print("Saved", project.settings, "\nNext: agentctl doctor")
         return 0
     if op in ("doctor", "run"):

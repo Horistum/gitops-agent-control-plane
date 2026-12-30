@@ -55,6 +55,33 @@ agentctl run "Preserve an explicit replica count of zero. Default to one only wh
   oversized files and snapshots are refused. Keep private state on the Linux
   filesystem with owner-only permissions.
 
+## Select unittest files
+
+By default, the built-in runner discovers `test_*.py` under `tests`. To focus
+on part of a larger suite, repeat `--test-pattern` at initialization. For
+example, in a separate checkout of this repository, select the usage modules
+and the token budget tests together.
+
+```bash
+agentctl init --allow agent_runtime/project_status.py \
+  --test-pattern 'test_usage_*.py' \
+  --test-pattern test_token_budget.py
+agentctl doctor
+```
+
+Use `--tests path` to change the discovery directory. Patterns match filenames
+case-sensitively. Quote wildcards to prevent shell expansion. Each pattern
+must match a tracked test module. The supplied patterns replace the default
+and run in a single discovery pass, so overlapping matches run once.
+
+The runner also includes the exact new test file for the current run, even
+when its name falls outside the patterns. You can omit `--test-file`. To
+keep that test in the same selection after export and checkout, give it a
+matching name such as `--test-file 'tests/test_usage_{id}.py'`. Custom
+`--command` and `--junit` configurations cannot use `--test-pattern`.
+To change an existing selection, use `agentctl init --replace` with all
+desired settings and check the baseline again with `agentctl doctor`.
+
 ## Run and decide
 
 ```bash

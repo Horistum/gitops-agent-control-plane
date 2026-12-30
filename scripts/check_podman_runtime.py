@@ -54,7 +54,7 @@ def check_project_setup(root, product, configuration):
 
 def check_project_commands(root, product, image):
     """Exercise the everyday CLI using real snapshots and a test-only protocol peer."""
-    from test_project_cli import profile
+    from test_project_cli import prepare_focused_suite, profile
     profile_path = root / "project-profile.json"
     profile_path.write_text(json.dumps(profile(product, image)))
     env = dict(os.environ, XDG_STATE_HOME=str(root / "state-home"))
@@ -66,9 +66,11 @@ def check_project_commands(root, product, image):
             raise SystemExit(f"Unexpected {args[0]} result ({result.returncode}): {result.stdout[-3000:]}")
         return result.stdout
 
+    selection = prepare_focused_suite(product)
     original = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
-    invoke("init", "--allow", "app.py", "--provider-policy", profile_path)
-    invoke("doctor")
+    invoke("init", "--allow", "app.py", "--provider-policy", profile_path, *selection)
+    if "Original tests 2 | failures 0 | errors 0" not in invoke("doctor"):
+        raise SystemExit("Expected both selected test modules in the baseline")
     invoke("run", "Return two from value()", answer="run\n", expected=2)
     if json.loads(invoke("status", "--json"))["status"] != "NEEDS_DECISION":
         raise SystemExit("Project did not stop for review")
@@ -84,7 +86,7 @@ def check_project_commands(root, product, image):
             or original != subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=product)
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=product)):
         raise SystemExit("Verified branch export changed the checkout or lost the result")
-    print("Verified project CLI, indexed discovery, built-in unittest, approval, resume and local export.")
+    print("Verified project CLI, indexed discovery, focused unittest, approval, resume and local export.")
 
 
 def main():

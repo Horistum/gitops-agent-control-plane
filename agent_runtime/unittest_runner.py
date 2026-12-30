@@ -3,13 +3,53 @@
 The policy carries the runner source, so every observation uses the same
 implementation, including on the original revision without any product edits.
 """
+from fnmatch import fnmatchcase
 import inspect
+from pathlib import PurePosixPath
+from unittest.loader import VALID_MODULE_NAME
 
+from .contracts import ARGV
 from .io import Closed
 from .paths import valid_path
 
 
-def command(directory: str, report: str) -> list[str]:
+DEFAULT_PATTERN = "test_*.py"
+
+
+def _patterns(patterns):
+    if not isinstance(patterns, (tuple, list)):
+        raise Closed("Expected a list of --test-pattern values.")
+    for pattern in patterns:
+        if (not isinstance(pattern, str) or not pattern.isprintable() or not pattern.strip()
+                or "/" in pattern or "\\" in pattern or pattern in {".", ".."} or len(pattern) > 255):
+            raise Closed("Use a filename glob for --test-pattern and set the directory with --tests.")
+    return tuple(dict.fromkeys(patterns))
+
+
+def selected_files(directory, patterns, tree):
+    """Check explicit selectors against tracked modules without importing product code."""
+    patterns = _patterns(patterns)
+    root = PurePosixPath(directory)
+    selected, matched = set(), set()
+    for name in tree:
+        path = PurePosixPath(name)
+        if not path.is_relative_to(root) or not VALID_MODULE_NAME.fullmatch(path.name):
+            continue
+        # unittest descends into a child directory only if it is a package.
+        parents = path.relative_to(root).parents
+        if any(str(root / parent / "__init__.py") not in tree for parent in parents if parent.parts):
+            continue
+        for pattern in patterns:
+            if fnmatchcase(path.name, pattern):
+                matched.add(pattern)
+                selected.add(name)
+    for pattern in patterns:
+        if pattern not in matched:
+            raise Closed(f"No tracked unittest module under {directory} matches --test-pattern {pattern!r}.")
+    return selected
+
+
+def command(directory: str, report: str, patterns=(), *, independent=None) -> list[str]:
     """Return Podman argv. Test IDs are discovery-relative module.Class:method."""
     def literal(path):
         return valid_path(path) and len(path) <= 500 and not any(c in path for c in "*?[")
@@ -18,8 +58,16 @@ def command(directory: str, report: str) -> list[str]:
         raise Closed("Use literal repository-relative unittest and report paths.")
     if not report.endswith(".xml"):
         raise Closed("Provide a generated .xml file for unittest results.")
+    if independent is not None and (
+            not literal(independent) or PurePosixPath(independent).parent != PurePosixPath(directory)):
+        raise Closed("The independent unittest must be directly inside the discovery directory.")
     source = inspect.getsource(_run) + "\n_run()"
-    return ["python3", "-c", source, directory, report]
+    argv = ["python3", "-c", source, directory, report, independent or "."]
+    patterns = _patterns(patterns) or (DEFAULT_PATTERN,)
+    limit = ARGV["maxItems"] - len(argv)
+    if len(patterns) > limit:
+        raise Closed(f"Use at most {limit} distinct --test-pattern values.")
+    return [*argv, *patterns]
 
 
 def _run():
@@ -27,13 +75,15 @@ def _run():
     sys.dont_write_bytecode = True
     if sys.path[0] == "":
         sys.path.pop(0)
+    from fnmatch import fnmatchcase
     from pathlib import Path
     import re
     import unittest
     import xml.etree.ElementTree as ET
 
     root = Path.cwd()
-    directory, report = (root / arg for arg in sys.argv[1:])
+    directory, report, extra = map(root.joinpath, sys.argv[1:4])
+    patterns = sys.argv[4:]
     del sys.argv[1:]
     if directory.resolve() != directory or report.resolve() != report:
         sys.exit("Unexpected symlink in unittest paths")
@@ -46,6 +96,10 @@ def _run():
     package = ".".join(directory.relative_to(top).parts)
     prefix = package + "." if package else ""
     suite = ET.Element("testsuite")
+
+    class Loader(unittest.TestLoader):
+        def _match_path(self, path, full_path, pattern):
+            return full_path == str(extra) or any(fnmatchcase(path, p) for p in patterns)
 
     class Result(unittest.TestResult):
         current = None
@@ -107,14 +161,13 @@ def _run():
     report.parent.mkdir(parents=True, exist_ok=True)
     with report.open("xb") as stream:
         result = Result()
-        tests = unittest.TestLoader().discover(str(directory), "test_*.py", str(top))
-        tests.run(result)
+        Loader().discover(str(directory), patterns[0], str(top)).run(result)
         suite.set("tests", str(len(suite)))
         for tag, key in (("skipped", "skipped"), ("failure", "failures"), ("error", "errors")):
             suite.set(key, str(sum(case.find(tag) is not None for case in suite)))
         ET.ElementTree(suite).write(stream, encoding="utf-8")
     if len(suite) == 0:
-        sys.exit(f"No unittest cases discovered in {directory.relative_to(root)} (test_*.py)")
+        sys.exit(f"No unittest cases discovered in {directory}")
     print(f"Ran {result.testsRun} tests, {suite.get('failures')} failed, "
           f"{suite.get('errors')} errors, {suite.get('skipped')} skipped")
     sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)

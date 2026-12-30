@@ -30,6 +30,16 @@ def profile(product, image):
     return config
 
 
+def prepare_focused_suite(product):
+    """Include two existing modules. Only the current run's new test may bypass the filters."""
+    tests = product / "tests"
+    (tests / "test_usage_current.py").write_text((tests / "test_base.py").read_text())
+    (tests / "test_agentctl_previous.py").write_text("raise AssertionError('unselected module imported')\n")
+    subprocess.run(["git", "add", "tests"], cwd=product, check=True)
+    subprocess.run(["git", "commit", "-qm", "Add focused and unrelated tests"], cwd=product, check=True)
+    return ["--test-pattern", "test_base.py", "--test-pattern", "test_usage_*.py", "--min-tests", "2"]
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="owner space ")
@@ -117,6 +127,56 @@ class ProjectTests(unittest.TestCase):
         self.invoke("cancel", answer="cancel")
         self.assertIn("CANCELLED", self.invoke("status"))
 
+    def test_patterns_preserve_generated_test_across_approval_and_resume(self):
+        self.isolated_test_peer()
+        self.invoke(*self.setup, *prepare_focused_suite(self.product), "--risk", "low")
+        self.assertIn("Original tests 2 | failures 0 | errors 0", self.invoke("doctor"))
+        self.assertIn("NEEDS_DECISION", self.invoke("run", "Return two", answer="run", expected=2))
+        self.invoke("approve", answer="approve")
+        self.assertIn("COMPLETED", self.invoke("resume"))
+        state = Store(self.project.root()).state
+        path, = state["policy"]["test_paths"]
+        added = Path(path).stem + ".TASK1:test_value"
+        selected = ["test_base.Baseline:test_positive", "test_usage_current.Baseline:test_positive"]
+        task = state["archive"][0]
+        self.assertEqual(task["baseline"]["junit"]["executed_identities"], selected)
+        self.assertEqual(task["independent_baseline"]["junit"]["failed_identities"], [added])
+        for phase in ("independent_baseline", "candidate_evidence", "postmerge_evidence"):
+            self.assertEqual(task[phase]["junit"]["executed_identities"], sorted(selected + [added]), phase)
+
+    def test_one_unmatched_pattern_stops_setup_even_if_another_matches(self):
+        with patch("agent_runtime.reasoning.Reasoning.execute") as dispatch:
+            output = self.invoke(*self.setup, "--test-pattern", "test_base.py",
+                                 "--test-pattern", "test_typo_*.py", expected=2)
+            self.assertIn("test_typo_*.py", output)
+            self.assertFalse(self.project.settings.exists())
+            dispatch.assert_not_called()
+
+    def test_selected_nonstandard_module_at_root_cannot_be_editable(self):
+        (self.product / "check_math.py").write_text((self.product / "tests/test_base.py").read_text())
+        self.git("add", "check_math.py")
+        self.git("commit", "-m", "Add root-level checks")
+        flags = ["--tests", ".", "--test-pattern", "check_math.py"]
+        output = self.invoke(*self.setup, *flags, "--allow", "check_math.py", expected=2)
+        self.assertIn("existing tests", output)
+        self.assertIn("check_math.py", output)
+        self.assertFalse(self.project.settings.exists())
+        self.invoke(*self.setup, *flags)
+
+    def test_run_rechecks_every_saved_pattern_before_dispatch(self):
+        self.invoke(*self.setup, *prepare_focused_suite(self.product))
+        preview = self.invoke("run", "Return two", "--dry-run")
+        self.assertIn("test_base.py", preview)
+        self.assertIn("test_usage_*.py", preview)
+        self.git("rm", "tests/test_usage_current.py")
+        self.git("commit", "-m", "Remove the last usage module")
+        with patch("agent_runtime.reasoning.Reasoning.execute") as dispatch:
+            output = self.invoke("run", "Return two", answer="run", expected=2)
+            self.assertIn("No tracked unittest module", output)
+            self.assertIn("test_usage_*.py", output)
+            self.assertFalse(self.project.current.exists())
+            dispatch.assert_not_called()
+
     def test_offline_preview_requires_no_login_model_or_podman_and_ignores_product_modules(self):
         (self.product / "agent_runtime.py").write_text("raise Exception('product module imported')")
         self.git("add", "agent_runtime.py")
@@ -138,6 +198,8 @@ class ProjectTests(unittest.TestCase):
         self.isolated_test_peer()
         for flags in (["--allow", "tests"], ["--model-calls", "1"], ["--command", "python3 test.py"],
                       ["--test-file", "tests/test_base.py"], ["--protect", "app.py"],
+                      ["--command", "python3 tools/test.py", "--junit", "results/*.xml",
+                       "--test-file", "tests/test_custom.py", "--test-pattern", "test_base.py"],
                       ["--tokens", "100"], ["--test-file", "../test.py"]):
             self.invoke(*self.setup, *flags, expected=2)
             self.assertFalse(self.project.settings.exists())
