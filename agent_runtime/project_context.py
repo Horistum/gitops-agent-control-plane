@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from control_plane_core import risk_rank
 
+from .context import observed_lines
 from .contracts import ROLE_SCHEMAS
+from .git import EXCERPT, EXCERPT_LINES, safe_path
 from .io import Closed
 from .paths import SEGMENTS, edit_scope, may_write
 from .planning import workflow_path
@@ -27,6 +29,32 @@ def is_project(state, *, allow_legacy=False):
             and not state.get("external_budget"))
 
 
+def requested_windows(requests, slots):
+    """Split model lookups before packing. Never expand a long range beyond available slots."""
+    paths = []
+    spare = max(0, slots - len(requests))
+    split = rejected = 0
+    for query in requests:
+        match = EXCERPT.fullmatch(query)
+        if not match:
+            paths.append(query)
+            continue
+        path = safe_path(match[1])
+        start, end = int(match[2]), int(match[3])
+        extra = (end - start) // EXCERPT_LINES
+        if extra < 0 or extra > spare:
+            rejected += 1
+        elif extra == 0:
+            paths.append(query)
+        else:
+            split += 1
+            spare -= extra
+            for line in range(start, end + 1, EXCERPT_LINES):
+                last = min(line + EXCERPT_LINES - 1, end)
+                paths.append(f"{path}#L{line}-L{last}")
+    return list(dict.fromkeys(paths)), split, rejected
+
+
 def _recent_reads(previous, exclude):
     """Reopen recent evidence from this role and revision, never old text or omissions."""
     seen = set(exclude)
@@ -40,6 +68,12 @@ def _recent_reads(previous, exclude):
             seen.add(path)
             remaining -= size
             yield path
+
+
+def _planning_targets(policy):
+    scope = edit_scope(policy, tester=False)
+    return [p for p in policy["allowed_paths"]
+            if not any(c in p for c in "*?[") and "#L" not in p and may_write(p, **scope)]
 
 
 def project_seeds(policy, task, phase, previous, retained, *, repo=None, objective="", policy_hash=None):
@@ -64,19 +98,25 @@ def project_seeds(policy, task, phase, previous, retained, *, repo=None, objecti
         if phase == "test_design" and not previous and not fresh:
             return seeds, min(maximum, PLAN_SEED_BYTES + SEED_BYTES)
         return seeds + list(_recent_reads(previous, seeds + fresh)), maximum
+    if phase == "architect" and previous:
+        # Keep observed edit targets together with dependencies. The caller
+        # binds previous to this role and revision, and packs fresh paths first.
+        fresh = task.get("context", []) + task.get("requested_files", [])
+        seen = previous["sources"]
+        targets = [p for p in _planning_targets(policy) if seen.get(p, {}).get("observed_sha256")]
+        seeds = targets[:PLAN_SEED_FILES]
+        return seeds + list(_recent_reads(previous, seeds + fresh)), maximum
     if (previous or task.get("context") or task.get("requested_files")
             or phase not in {"architect", "test_design", "chief_plan"}):
         return retained, maximum
     if phase == "architect":
-        scope = edit_scope(policy, tester=False)
-        candidates = [p for p in policy["allowed_paths"]
-                      if not any(c in p for c in "*?[") and "#L" not in p and may_write(p, **scope)]
+        candidates = _planning_targets(policy)
     else:
         candidates = task.get("working_set", [])
     return candidates[:PLAN_SEED_FILES], min(maximum, PLAN_SEED_BYTES)
 
 
-def read_sources(repo, head, paths, omitted, maximum):
+def read_sources(repo, head, paths, omitted, maximum, *, observed=None):
     """Do not spend a second slot or byte allowance on text already supplied in full."""
     sources = repo.context(head, paths, maximum)
     if omitted or any(row.get("omitted") for row in sources.values()):
@@ -89,6 +129,14 @@ def read_sources(repo, head, paths, omitted, maximum):
             size = len(paths)
             sources = repo.context(head, ordered[:size], maximum)
             omitted = ordered[size:]
+    if observed:
+        # A displaced target is an omission in this input. Do not overwrite
+        # the checkpoint used to validate an earlier observation of that blob.
+        displaced = [k for k, row in sources.items() if row.get("omitted")
+                     and observed.get(k, {}).get("observed_sha256")]
+        for key in displaced:
+            del sources[key]
+        omitted = displaced + omitted
     return sources, omitted
 
 
@@ -108,21 +156,25 @@ def _known(query, row, seen):
     if "excerpt" not in row:
         return False
     part = row["excerpt"]
-    return any(prior.get("observed_sha256") and prior.get("sha256") == row["sha256"]
-               and "excerpt" in prior and other.rsplit("#L", 1)[0] == name
-               and prior["excerpt"]["start"] <= part["start"] and prior["excerpt"]["end"] >= part["end"]
-               for other, prior in seen.items())
+    return observed_lines(seen, name, row["sha256"], part["start"], part["end"])
 
 
 def lookup_stalled(task, previous, sources):
     """Compare actual bytes across the role's window, not the wording/order of requests."""
     activity = task.get("context_activity", [])
-    if not previous or not activity or activity[-1]["kind"] != "need_context":
+    if not previous or not activity:
+        return False
+    latest = activity[-1]
+    if latest["kind"] != "need_context" and not latest.get("rejected"):
         return False
     seen = previous["sources"]
     for query, row in sources.items():
         if row.get("content") and not _known(query, row, seen):
             return False
+    # Give the first rejected window one chance to be corrected. Alternating
+    # invalid selectors must not buy further rounds without new evidence.
+    if latest.get("rejected"):
+        return any(event.get("rejected") for event in activity[:-1])
     # Give a search one chance to select a secondary hit. The same unopened
     # paths must not keep granting turns when only the search wording changes.
     if (not any(event.get("searches") for event in activity[:-1])
@@ -177,8 +229,10 @@ def protect_delivery(engine, payload, previous):
         retrieval[key] = min(retrieval[key], max(0, count))
         if phase in TEST_ROLES:
             retrieval["final_test_turn"] = retrieval[key] == 0
+        elif phase == "architect":
+            retrieval["final_architect_turn"] = retrieval[key] == 0
 
-    if phase in TEST_ROLES and lookup_stalled(engine.task, previous, payload["sources"]):
+    if (phase == "architect" or phase in TEST_ROLES) and lookup_stalled(engine.task, previous, payload["sources"]):
         retrieval["stalled"] = True
         limit_followups(0)
     retrieval["guidance"] = (
@@ -216,7 +270,7 @@ def protect_delivery(engine, payload, previous):
     if cap is not None:
         limit_followups(cap["remaining"] // current - 1)
     limit_followups((remaining - reserve) // current - 1)
-    if retrieval.get("final_test_turn"):
+    if retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
         # The final schema is narrower. Apply both guards to the actual request.
         current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
     if cap is not None and current > cap["remaining"]:

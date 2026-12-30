@@ -46,7 +46,9 @@ ROLE_INSTRUCTIONS = {
         "In legacy-v1, * can cross directories. Never add a path under test_paths or protected_paths. "
         "Any .github, .agent-control or AGENTS.md segment is reserved. test_paths is the tester role's exclusive "
         "authority later in the pipeline, not yours to plan into working_set. Describe needed test "
-        "coverage in verification steps or findings instead of adding its file path."
+        "coverage in verification steps or findings instead of adding its file path. "
+        "Prefer retrieval.existing_test_paths over guessing test names. These paths are read-only examples. "
+        "If retrieval.final_architect_turn is true, leave requests empty and give a plan or the concrete blocker."
     ),
     "test_design": ("Design independent executable scenarios for every test criterion before implementation. "
                     "If retrieval.require_new_regression is true, include a neighboring behavior to preserve. "

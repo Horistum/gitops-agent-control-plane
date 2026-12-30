@@ -28,6 +28,9 @@ READY = {"verdict": "ready", "summary": "Local response", "risk": "low",
 LEGACY = {"phase": "developer", "goal": "local-test-input"}
 FINAL_TEST = {"phase": "tester", "goal": "local-test-input",
               "retrieval": {"final_test_turn": True, "context_followups_remaining": 0}}
+FINAL_PLAN = {"phase": "architect", "goal": "local-test-input",
+              "retrieval": {"edit_protocol": "regions/v1", "final_architect_turn": True,
+                            "context_followups_remaining": 0}}
 REGION = {"id": "0123456789abcdef", "path": "app.py", "content": "value = 1\n",
           "first_line": 1, "line_count": 1, "new_file": False, "whole_file": False}
 # Exercise both contracts through the actual CLI. The final request must fail
@@ -43,6 +46,8 @@ CASES = (
       "retrieval": {"edit_protocol": "regions/v1", "editable_regions": [REGION]}},
      SCOPED_SCHEMAS["developer"],
      {**READY, "replacements": [{"id": REGION["id"], "content": "value = 2\n", "delete_file": False}]}),
+    (FINAL_PLAN, response_schema(FINAL_PLAN),
+     {**READY, "verdict": "blocked", "summary": "Missing source", "working_set": [], "steps": [], "anchors": []}),
     (FINAL_TEST, response_schema(FINAL_TEST),
      {**READY, "verdict": "blocked", "summary": "Missing AC-1 fixture", "edits": [], "bindings": []}),
     (LEGACY, ROLE_SCHEMAS["developer"], None),
@@ -129,8 +134,9 @@ def main():
         print(json.dumps(report, indent=2))
         adapter = Reasoning(config)
         adapter.preflight()
-        if read_limits(config)["status"] != "login_required":
-            raise SystemExit("Unexpected unauthenticated account/rateLimits/read response")
+        status = read_limits(config)["status"]
+        if status != "login_required":
+            raise SystemExit(f"Unexpected unauthenticated account/rateLimits/read status: {status}")
         with ThreadingHTTPServer(("127.0.0.1", 0), ResponsesFixture) as server:
             server.requests = 0
             worker = threading.Thread(target=server.serve_forever)
@@ -141,7 +147,7 @@ def main():
                 server.shutdown()
                 worker.join()
         print(f"Codex {version} passed. App-server schema, permissions, login required, "
-              "loopback legacy, scoped architect/developer and final tester exec, usage and HTTP 429. "
+              "loopback legacy, scoped edits, final architect and tester exec, usage and HTTP 429. "
               "No hosted model or account used.")
 
 

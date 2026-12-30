@@ -122,9 +122,10 @@ step. Check `agentctl status` and use `agentctl resume` when ready. A second
 Ctrl+C forces an interruption and can leave an unknown provider outcome.
 There is no automatic retry. At confirmation prompts Ctrl+C cancels the prompt.
 
-### Inspect test context
+### Inspect planning and test context
 
 ```bash
+agentctl context --role architect
 agentctl context --role test_design
 agentctl context --role tester
 agentctl context --role tester --run-id "$old_run_id" --json
@@ -138,6 +139,26 @@ interpreting a row. A saved response can still be awaiting reconciliation.
 `binary` explain why a selector supplied no text. A full file can replace
 an earlier excerpt. Byte counts cover source text only. Paths can be private.
 The report leaves out file contents, search terms, model prose and test code.
+
+For a local project, the architect starts with up to six literal source
+targets within 48,000 bytes. With the bundled unittest runner, the first
+turn and turns with missing paths can list up to eight tracked examples
+from the configured suite by name. On a follow-up, required files and fresh requests take
+priority. The controller reopens observed targets and recent dependencies
+from the same revision when they fit. This does not expand edit permissions.
+If a lookup returns only known text, the architect can get one final turn
+to supply a plan with the required anchors or explain what is missing.
+
+Line excerpts use one-based inclusive ranges such as `module.py#L1-L100`.
+Each excerpt can cover at most 400 lines. When space permits, the controller
+splits a longer model request into adjacent excerpts before reading Git.
+The normal source byte and file limits still apply. Reversed ranges and
+expansions that would exceed the available slots produce bounded feedback.
+Valid requests in the same response remain eligible. The request row keeps
+the original selectors. The next input row shows the split and rejected
+counts, along with the sources actually supplied. A split is not evidence
+that every line was delivered. A planned anchor may cross the boundary only
+if the observed excerpts cover every line of the same file and revision.
 
 Each test turn has its own context. The controller prioritizes required
 and explicitly requested sources, then fits relevant tests, planned code

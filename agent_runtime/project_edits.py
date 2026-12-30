@@ -9,7 +9,8 @@ from collections import defaultdict
 
 from control_plane_core import fingerprint
 
-from .git import RejectedEdit
+from .context import observed_lines
+from .git import EXCERPT_LINES, RejectedEdit
 from .io import Closed, digest
 from .project_restore import line_hunks
 
@@ -75,11 +76,7 @@ def bind_regions(repo, task, output, *, maximum=None):
         for start, end in spans:
             if start < previous or start == end == previous:
                 raise Closed(f"Overlapping or duplicate planned anchors: {path}")
-            if text is not None and not any(
-                    "observed_sha256" in row and row.get("sha256") == source_hash and
-                    (name == path or (row.get("excerpt") and name.rsplit("#L", 1)[0] == path
-                     and row["excerpt"]["start"] <= start + 1 and end <= row["excerpt"]["end"]))
-                    for name, row in observed.items()):
+            if text is not None and not observed_lines(observed, path, source_hash, start + 1, end):
                 raise Closed(f"Read the planned original lines before selecting them: {path}")
             if start == previous:
                 regions[-1]["end"] = end
@@ -147,9 +144,10 @@ def region_sources(spans):
     for row in spans:
         left, right = max(1, row["start"] - 10), row["end"] + 10
         path = row["path"]
-        if right - left >= 400:
+        if right - left >= EXCERPT_LINES:
             continue
-        if windows and windows[-1][0] == path and left <= windows[-1][2] + 1 and right - windows[-1][1] < 400:
+        if (windows and windows[-1][0] == path and left <= windows[-1][2] + 1
+                and right - windows[-1][1] < EXCERPT_LINES):
             windows[-1][2] = max(right, windows[-1][2])
         else:
             windows.append([path, left, right])

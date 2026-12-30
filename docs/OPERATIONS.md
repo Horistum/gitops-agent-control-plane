@@ -253,6 +253,23 @@ agent-control resume --state /absolute/agent-runs/my-goal
 
 `upgrade --suspend` is limited to a held unchanged attempt with no PR, merge,
 checkpoint or pending effect. It cannot migrate an in-flight candidate by relabeling it.
+For example, after a planning hold in a local project with no edits, use
+the run directory printed by `agentctl status`. Check the run ID, the stop
+reason and the absence of an outstanding call first. Keep both controller
+versions available. Choose a new private backup filename outside the run.
+
+```bash
+"$old_controller/scripts/agentctl" run pause --state "$run" &&
+"$old_controller/scripts/agentctl" run backup --state "$run" --output "$backup" &&
+"$new_controller/scripts/agentctl" run upgrade --state "$run" --suspend &&
+"$new_controller/scripts/agentctl" run continue --state "$run"
+```
+
+This archives the held attempt and returns the same run to `reconcile`.
+The original goal, receipts, spent budget and diagnostic history remain.
+The archived stop is no longer an active failure. Inspect `status` and
+`budget` with the new controller in the product checkout. Only when ready
+to request another model call, use `agentctl resume --one`.
 
 ## Reproducible fixture demonstrations and development checks
 

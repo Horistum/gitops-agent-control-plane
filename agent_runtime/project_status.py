@@ -100,7 +100,7 @@ def _next(state, decision, actions, root):
         return "  |  ".join(filter(None, options))
     commands = []
     phase = (state.get("task") or {}).get("resume_phase")
-    if phase in {"test_design", "tester"}:
+    if phase in {"architect", "test_design", "tester"}:
         commands.append("agentctl context --role " + phase)
     if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
         commands.append("agentctl budget")

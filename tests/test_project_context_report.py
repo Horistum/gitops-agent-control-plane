@@ -102,6 +102,20 @@ class ContextReportTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("old.py", text)
 
+    def test_architect_final_turn_shows_only_adjustment_counts_and_original_request(self):
+        self.call({"app.py": {"content": "PRIVATE"}}, role="architect", ask=["app.py#L1-L500"])
+        self.call({"app.py": {"content": "PRIVATE"}}, role="architect", turn=1, verdict="ready",
+                  retrieval=dict(final_architect_turn=True, stalled=True, context_followups_remaining=0,
+                                 excerpt_adjustments=dict(split=1, rejected=0, extra="PRIVATE")))
+        before, final = json.loads(self.invoke("--role", "architect", "--json"))["calls"]
+        self.assertEqual(before["requested_files"], ["app.py#L1-L500"])
+        self.assertFalse(before["final_architect_turn"])
+        self.assertTrue(final["final_architect_turn"])
+        self.assertEqual(final["split_ranges"], 1)
+        text = self.invoke("--role", "architect")
+        self.assertIn("final architect turn | stalled", text)
+        self.assertIn("prior ranges split 1 | rejected 0", text)
+
     def test_unsettled_replacement_and_saved_but_not_consumed_do_not_claim_success(self):
         self.call({}, error=True)
         state = self.store.state

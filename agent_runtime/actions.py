@@ -232,6 +232,8 @@ def upgrade(root, *, suspend=False):
             state["archive"].append(result["previous"])
             state["attempts"][task["id"]] = result["next_attempt"]
             state.update(task=None, discovery=None, phase="reconcile", status="RUNNING")
+            state.pop("reason", None)
+            state.pop("diagnostic", None)
         if not task:
             remember_discovery(state)
         state["runtime_hash"] = runtime_fingerprint()

@@ -86,12 +86,20 @@ def _row(request, output, status):
     row = dict(role=role, attempt=request["attempt"], epoch=request["epoch"], turn=task.get("turn", 0),
                round=task.get("context_rounds", 0) + 1, status=status, verdict=response.get("verdict"),
                followups_remaining=retrieval.get("context_followups_remaining"),
-               final_test_turn=bool(retrieval.get("final_test_turn")), stalled=bool(retrieval.get("stalled")),
+               final_test_turn=bool(retrieval.get("final_test_turn")),
+               final_architect_turn=bool(retrieval.get("final_architect_turn")),
+               stalled=bool(retrieval.get("stalled")),
                **_sources(payload), searches=len(searches),
                searches_with_hits=sum(bool(r.get("matches")) for r in searches.values()),
                requested_files=[_path(name) for name in response.get("requested_files", [])],
                requested_searches=len(response.get("requested_searches", [])),
                edits=len(response.get("edits", [])) if response else None)
+    adjustments = retrieval.get("excerpt_adjustments", {})
+    for key in ("split", "rejected"):
+        count = adjustments.get(key, 0)
+        if type(count) is not int or count < 0:
+            raise Closed("Invalid excerpt adjustment count")
+        row[key + "_ranges"] = count
     if any(type(row[key]) is not int or row[key] < 0 for key in ("epoch", "turn", "round")) or any(
             row[key] is not None and type(row[key]) is not int for key in ("attempt", "followups_remaining")):
         raise Closed("Invalid context position")
@@ -132,10 +140,16 @@ def print_context(root, *, role=None, json_output=False):
         print("No matching model calls.")
     for row in report["calls"]:
         remaining = row["followups_remaining"]
-        flags = (" | final test turn" if row["final_test_turn"] else "") + (" | stalled" if row["stalled"] else "")
+        flags = (" | final test turn" if row["final_test_turn"] else "")
+        if row["final_architect_turn"]:
+            flags += " | final architect turn"
+        if row["stalled"]:
+            flags += " | stalled"
         print(row["role"], "| attempt", row["attempt"] or "-", "| round", row["round"],
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
               "| follow-ups left", str(remaining if remaining is not None else "-") + flags)
+        if row["split_ranges"] or row["rejected_ranges"]:
+            print("   prior ranges split", row["split_ranges"], "| rejected", row["rejected_ranges"])
         if row["searches"]:
             print("   searches with hits", row["searches_with_hits"], "of", row["searches"])
         for key in ("full", "excerpts", "omitted", "missing", "binary", "dropped",

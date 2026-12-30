@@ -43,6 +43,14 @@ def _suite(commands, tree, working, terms):
     return {p: rank for p, rank in ranks.items() if any(rank) or len(ranks) <= SEED_FILES}
 
 
+def planning_test_paths(tree, policy, objective):
+    """Offer existing test names to the planner without loading test bodies or expanding scope."""
+    suite = _suite(policy["execution"]["commands"], tree, policy["allowed_paths"], _words(objective))
+    eligible = suite.keys() - set(policy["test_paths"])
+    paths = sorted(eligible, key=lambda p: tuple(-score for score in suite[p]) + (p,))
+    return [p for p in paths if len(p.encode()) <= 500][:8]
+
+
 def _design_sources(task, policy_hash):
     """Use only the controller's observations of a completed plan for this item."""
     result = task.get("role_results", {}).get("test_design", {})

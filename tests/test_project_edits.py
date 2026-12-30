@@ -74,6 +74,24 @@ class RegionTests(unittest.TestCase):
         sources["p#L1-L1"]["excerpt"]["end"] = 2
         self.assertEqual(bind_regions(repo, task, plan), task["edit_regions"])
 
+    def test_anchor_may_span_adjacent_verified_windows_but_not_gaps_or_different_sources(self):
+        repo, task = planned({"p": b"a\nb\nc\nd\n"}, {"p": ["b\nc"]})
+        plan = dict(working_set=["p"], anchors=[dict(path="p", original="b\nc")])
+        sources = task["memory"]["architect"]["sources"]
+        blob = sources.pop("p")["sha256"]
+        sources["p#L3-L4"] = dict(sha256=blob, observed_sha256=digest(b"c\nd\n"), excerpt=dict(start=3, end=4))
+        first = dict(sha256=blob, observed_sha256=digest(b"a\nb\n"), excerpt=dict(start=1, end=2))
+        for path, row in [("p#L1-L1", dict(first, excerpt=dict(start=1, end=1))),
+                          ("p#L1-L2", dict(first, sha256="stale")),
+                          ("p#L1-L2", dict(sha256=blob, omitted=True, excerpt=dict(start=1, end=2))),
+                          ("other#L1-L2", first)]:
+            sources[path] = row
+            with self.subTest(path=path), self.assertRaisesRegex(Closed, "Read the planned"):
+                bind_regions(repo, task, plan)
+            del sources[path]
+        sources["p#L1-L2"] = first
+        self.assertEqual(bind_regions(repo, task, plan), task["edit_regions"])
+
     def test_unknown_stale_repeated_noop_or_escape_refused_before_any_native_write(self):
         repo, task = planned({"x": b"left\nright\n"}, {"x": ["left"]})
         row, = editable_regions(repo, task, active_regions(repo, task), 100)

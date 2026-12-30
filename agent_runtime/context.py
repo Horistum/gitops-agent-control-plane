@@ -4,12 +4,33 @@ import re
 
 from control_plane_core import fingerprint
 from .contracts import normalize_role_output
+from .git import EXCERPT_LINES
 from .io import Closed, canonical
 
 
 def context_revision(task, policy_hash):
     return fingerprint({key: task.get(key) for key in ("head", "base", "spec_hash", "goal_hash")} |
                        {"authority": policy_hash})
+
+
+def observed_lines(sources, path, sha256, first, last):
+    """Cover inclusive lines with a full observation or gap-free excerpts of the same blob."""
+    intervals = []
+    for query, row in sources.items():
+        if not row.get("observed_sha256") or row.get("sha256") != sha256:
+            continue
+        part = row.get("excerpt")
+        if not part and query == path:
+            return True
+        if part and query.rsplit("#L", 1)[0] == path:
+            intervals.append((part["start"], part["end"]))
+    for start, end in sorted(intervals):
+        if start > first:
+            break
+        first = max(first, end + 1)
+        if first > last:
+            return True
+    return False
 
 
 def context_limit(task, limits, message):
@@ -95,8 +116,20 @@ def resolve_context(engine, task, phase):
                                   repository=engine.policy["publication"]["repository"])
     found = cursor["search_results"]
     excerpts = [row["matches"][0]["excerpt"] for row in found.values() if row["matches"]]
-    task.update(search_results=found, external_facts=observations,
-                requested_files=list(dict.fromkeys(output["requested_files"] + excerpts)))
+    requested = list(dict.fromkeys(output["requested_files"] + excerpts))
+    from .project_context import is_project, requested_windows
+    if requested and is_project(state):
+        required = len(set(task.get("context", [])))
+        requested, split, rejected = requested_windows(requested, engine.policy["limits"]["context_files"] - required)
+        if split or rejected:
+            task["context_activity"][-1].update(split=split, rejected=rejected)
+        if rejected:
+            task["context_activity"][-1]["kind"] = "context_protocol"
+            task.setdefault("feedback", []).append({
+                "phase": phase, "kind": "context_protocol",
+                "detail": f"Skipped {rejected} reversed or over-capacity ranges. Request smaller ordered "
+                          f"file#L1-L100 excerpts of at most {EXCERPT_LINES} lines each."})
+    task.update(search_results=found, external_facts=observations, requested_files=requested)
     task.pop("context_retrieval")
 
 

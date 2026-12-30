@@ -12,6 +12,10 @@ from .io import Closed, digest, run
 from .paths import LEGACY, may_write, valid_path
 
 
+EXCERPT_LINES = 400
+EXCERPT = re.compile(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)")
+
+
 class RejectedEdit(Closed):
     """A path-specific refusal before any write, suitable for bounded feedback."""
     def __init__(self, path, constraint):
@@ -106,11 +110,11 @@ class GitRepository:
         tree = self.tree(revision)
         result, used = {}, 0
         for query in paths:
-            match = re.fullmatch(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)", query)
+            match = EXCERPT.fullmatch(query)
             path = match[1] if match else query
             safe_path(path)
-            if match and not int(match[2]) <= int(match[3]) <= int(match[2]) + 399:
-                raise Closed("Requested excerpt must contain at most 400 ordered lines")
+            if match and not int(match[2]) <= int(match[3]) < int(match[2]) + EXCERPT_LINES:
+                raise Closed(f"Requested excerpt must contain at most {EXCERPT_LINES} ordered lines")
             if path not in tree:
                 result[query] = {"missing": True}
                 continue
@@ -128,6 +132,9 @@ class GitRepository:
                 if match:
                     lines = content.splitlines(keepends=True)
                     start, end = int(match[2]), int(match[3])
+                    if start > len(lines):
+                        result[query] = dict(info, omitted=True, reason="past_end", total_lines=len(lines))
+                        continue
                     content = "".join(lines[start - 1:end])
                     info["excerpt"] = {"start": start, "end": min(end, len(lines)), "total_lines": len(lines)}
                 if used + len(content.encode()) > maximum:

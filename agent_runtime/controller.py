@@ -191,7 +191,8 @@ class Controller:
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
         if project:
-            sources, omitted = read_sources(self.repo, task["head"], paths, omitted, maximum)
+            sources, omitted = read_sources(self.repo, task["head"], paths, omitted, maximum,
+                                            observed=previous.get("sources") if phase == "architect" else None)
         else:
             sources = self.repo.context(task["head"], paths, maximum)
         if indexed:
@@ -206,14 +207,27 @@ class Controller:
                                  **{key: self.policy[key] for key in
                                     ("allowed_paths", "test_paths", "protected_paths", "critical_paths")}},
                    "criteria": criteria(self.item()) if self.task else [], **(extra or {})}
-        if indexed and not previous and phase in {"discovery", "architect", "test_design", "tester"}:
+        inventory = indexed and not previous and phase in {"discovery", "architect", "test_design", "tester"}
+        planning = project and phase == "architect" and (not previous or any(s.get("missing") for s in sources.values()))
+        if inventory or planning:
             from .source_index import SourceIndex
-            payload["retrieval"]["inventory"] = SourceIndex(self.repo, task["head"]).inventory()
+            index = SourceIndex(self.repo, task["head"])
+            if inventory:
+                payload["retrieval"]["inventory"] = index.inventory()
+            if planning:
+                from .project_test_sources import planning_test_paths
+                examples = planning_test_paths(index.tree, self.policy, self.goal["objective"])
+                if examples:
+                    payload["retrieval"]["existing_test_paths"] = examples
         if self.policy["reasoning"].get("worker") is not None:
             from .worker import binding
             payload["worker_binding"] = binding(self, task, phase)
         if project:
             from .change_review import add_review_context
+            activity = task.get("context_activity")
+            if activity and ("split" in activity[-1] or "rejected" in activity[-1]):
+                payload["retrieval"]["excerpt_adjustments"] = {
+                    key: activity[-1].get(key, 0) for key in ("split", "rejected")}
             payload["memory"] = compact_memory(previous, sources)
             add_review_context(self, payload)
             protect_delivery(self, payload, previous)
@@ -229,21 +243,27 @@ class Controller:
             if discard:
                 discard()
         task["turn"] = task.get("turn", 0) + 1
+        final_plan = payload["retrieval"].get("final_architect_turn")
         if result.get("protocol_error"):
             charge_round(task, "protocol")
             task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
-            if payload["retrieval"].get("final_test_turn"):
+            if final_plan or payload["retrieval"].get("final_test_turn"):
                 raise exc
             self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="model", phase=phase)
             return None
         output = normalize_role_output(result["result"])
         # Validate here too: alternative in-process adapters have no privileged bypass.
         from control_plane_core.schema import validate_instance
-        if (payload["retrieval"].get("final_test_turn") and isinstance(output, dict)
-                and output.get("verdict") == "need_context"):
-            raise context_limit(task, limits, "The final test turn cannot request more context")
+        if isinstance(output, dict) and output.get("verdict") == "need_context":
+            if final_plan:
+                charge_round(task, "need_context")
+                message = ("Context request makes no progress" if payload["retrieval"].get("stalled")
+                           else "The final architect turn cannot request more context")
+                raise context_limit(task, limits, message)
+            if payload["retrieval"].get("final_test_turn"):
+                raise context_limit(task, limits, "The final test turn cannot request more context")
         validate_instance(output, response_schema(payload))
         if phase == "discovery":
             task["last_result"] = {key: output[key] for key in ("verdict", "summary", "selected_item")}
