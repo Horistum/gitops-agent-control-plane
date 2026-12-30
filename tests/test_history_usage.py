@@ -180,8 +180,37 @@ class HistoryUsageGaps(unittest.TestCase):
         intent["request"]["turn"] = 2
         self.reject(model_calls=1, pending=intent)
 
+    def test_unresolved_request_shape_is_checked_independently_of_its_id(self):
+        # Isolate each invalid field. A stale ID, a bad count or a damaged
+        # receipt would reject the input before reaching the intended guard.
+        for field in ("pending", "abandoned_effects"):
+            for change in ({"payload": ["PRIVATE_PAYLOAD"]}, {"payload": {"phase": ["PRIVATE_PHASE"]}},
+                           {"run_id": "b" * 32}, {"kind": "other"}, {"attempt": False}):
+                with self.subTest(field=field, change=change):
+                    intent = self.intent(1)
+                    intent["request"].update(change)
+                    intent["id"] = fingerprint(intent["request"])
+                    self.reject(model_calls=1, **{field: intent if field == "pending" else [intent]})
+
+    def test_valid_unresolved_request_and_legacy_absence_still_report(self):
+        expected = {**self.counts(0, None, True), "reserved_calls": 1, "unknown_outcomes": 1}
+        for field in ("pending", "abandoned_effects"):
+            for legacy in (False, True):
+                with self.subTest(field=field, legacy=legacy):
+                    intent = self.intent(1)
+                    if legacy:
+                        del intent["request"]
+                    self.save({**self.valid, "model_calls": 1,
+                               field: intent if field == "pending" else [intent]})
+                    result = json.loads(self.invoke("--json"))
+                    self.assertEqual(result["totals"], expected)
+                    self.assertEqual(len(result["runs"]), 1)
+                    self.assertEqual(self.invoke().splitlines()[-1], "Total - - 1 0 1 0 - (partial)")
+
     def test_invalid_dispatch_state(self):
-        self.reject(model_calls=1, pending={**self.intent(1), "dispatch_state": "invalid"})
+        for state in ("invalid", [], None):
+            with self.subTest(dispatch_state=state):
+                self.reject(model_calls=1, pending={**self.intent(1), "dispatch_state": state})
 
     def test_historical_started_or_absent_dispatch_remains_unknown(self):
         for dispatch in ("started", None):

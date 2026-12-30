@@ -1,0 +1,158 @@
+"""Protect potential repairs from speculative project reads. No authority or reservations."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+from . import project_checks
+from .change_review import REVIEW_ROLES
+from .io import Closed, canonical
+from .project_context import downstream_roles, reserve_request
+from .token_budget import admission_estimate
+
+
+@dataclass(frozen=True)
+class Capacity:
+    repairs: int
+    chief: bool
+    extra_calls: int
+    extra_tokens: int
+    protected_calls: int
+    protected_tokens: int
+    short_calls: int
+    short_tokens: int
+    short_roles: tuple[str, ...]
+    optional_calls: int
+    optional_tokens: int | None
+
+
+def _repair_work(state, roles):
+    """Quote corrections at the next review, preserving the already priced tail.
+
+    A medium-risk reviewer finding adds developer, supplemental tester and
+    reviewer. Architect acceptance is already in the normal route. A later
+    finding at acceptance also needs a fresh acceptance. Never count a test
+    module already frozen or currently being written as another free slot.
+    """
+    from .project_consult import CONSULT_BYTES, can_consult
+
+    policy = state["policy"]
+    task = state.get("task") or {}
+    if not task and state.get("carried_tests"):
+        key = state["goal"]["items"][0]["id"]
+        task = dict(state.get("carried_checks", {}).get(key, {}), frozen_tests=state["carried_tests"].get(key))
+    frozen = task.get("frozen_tests") or {}
+    available = len(policy["test_paths"]) - max(1, len(frozen.get("edits", []))) - bool(task.get("supplement"))
+    repairs = min(policy["limits"]["repairs"] - task.get("repairs", 0), available)
+    next_review = next((role for role, _ in roles if role in REVIEW_ROLES), None)
+    if repairs <= 0 or not next_review or task.get("revision_hunks"):
+        return 0, [], None
+    # This is a private quote. Never request coverage, change phase or
+    # reset role memory in the running controller.
+    projected = dict(task, memory={}, role_results={})
+    if frozen and not projected.get("supplement"):
+        if not project_checks.can_extend(policy, projected):
+            return 0, [], None
+        criteria = [r["id"] for r in state["goal"]["items"][0]["acceptance"] if r["kind"] == "behavior"]
+        project_checks.request_extension(policy, projected, "", criteria)
+        projected["supplement"]["unfixed_head"] = task.get("head") or "0" * 40
+    amended = dict(state, task=projected)
+    cycle = ["developer", *downstream_roles(amended, "developer")]
+    if next_review not in cycle:
+        raise Closed("Cannot price the review path against this project risk.")
+    steps = cycle[:cycle.index(next_review) + 1]
+    work = [(role, len(canonical(reserve_request(amended, role)))) for role in steps]
+    # One potential advice call is distinct from an obligatory chief_plan.
+    # An active consultation already has its own admission and return route.
+    advice = None
+    if can_consult(policy, task, next_review):
+        advisory = dict(state, task=dict(task, consultation={"role": next_review}))
+        size = len(canonical(reserve_request(advisory, "chief_plan", consultation=True)))
+        advice = ("chief_plan", size + min(CONSULT_BYTES, policy["limits"]["context_bytes"]))
+    return repairs, work, advice
+
+
+def recovery_estimate(minimum, row):
+    """Include unknown charges, exclude non-dispatches, never discount the floor."""
+    billed = row.get("reserved", 0) - row.get("not_dispatched", 0)
+    return max(minimum, (row["charged"] + billed - 1) // billed) if billed else minimum
+
+
+def capacity(state, budget, roles):
+    """Read-only optional headroom for (role, quote) pairs including this request.
+
+    Future repairs are estimates, never a hard barrier to completing a clean
+    route. Use observed mean charges when larger than a repair's minimum.
+    Recompute after each real observation, including owner budget changes.
+    """
+    from .project import TOKEN_ALLOWANCES
+
+    policy = state["policy"]
+    if (policy.get("project_workflow", {}).get("delivery_economy") != "v1"
+            or not roles or (state.get("task") or {}).get("consultation")):
+        return None
+    limits = policy["limits"]
+    settings = limits.get("tokens", TOKEN_ALLOWANCES)
+    overhead = budget["calibrated_overhead"] if budget else settings["overhead"]
+    balances = budget["by_role"] if budget else {}
+    remaining = budget["remaining"] if budget else settings.get("total")
+    calls = limits["model_calls"] - state.get("model_calls", 0) - len(roles)
+    repairs, work, advice = _repair_work(state, roles)
+    planned = Counter()
+    for role, cost in roles:
+        planned[role] += cost
+    caps = {role: (balances[role]["remaining"] if budget else cap)
+            for role, cap in settings.get("limits", {}).items()}
+
+    def quote(role, size):
+        cost = admission_estimate(size, overhead, settings["output_reserve"])
+        return recovery_estimate(cost, balances.get(role, {}))
+
+    cycle = {role: quote(role, size) for role, size in work}
+    advice_cost = quote(*advice) if advice else 0
+    normal = sum(planned.values())
+
+    def headroom(count, chief):
+        extra_calls = count * len(work) + int(chief)
+        extra_tokens = count * sum(cycle.values()) + (advice_cost if chief else 0)
+        room = None if remaining is None else remaining - normal - extra_tokens
+        head = {role: balance - planned[role] - count * cycle.get(role, 0)
+                for role, balance in caps.items()}
+        if chief and "chief_plan" in head:
+            head["chief_plan"] -= advice_cost
+        return extra_calls, extra_tokens, room, head
+
+    # If all contingencies cannot fit, keep as many whole evidence-bearing
+    # cycles as possible. Leave at most one lookup on this constrained turn.
+    # A hypothetical consultation alone cannot deliver a repair.
+    chief = bool(advice)
+    target_calls, target_tokens, room, cap_room = headroom(repairs, chief)
+    short_calls = max(0, target_calls - calls)
+    short_tokens = max(0, -(room or 0))
+    short_roles = tuple(sorted(role for role, balance in cap_room.items() if balance < 0))
+
+    def fits(quote, *, lookup=False):
+        requests, _, tokens, caps_left = quote
+        role, price = roles[0]
+        return (requests + int(lookup) <= calls and (tokens is None or tokens >= (price if lookup else 0))
+                and all(left >= (price if lookup and name == role else 0) for name, left in caps_left.items()))
+
+    for count in range(repairs, -1, -1):
+        protected = headroom(count, False)
+        if fits(protected):
+            break
+    if count and chief:
+        # Planning can need one dependency lookup before any correction is
+        # possible. A speculative referral must not consume its only slot.
+        first_read = (roles[0][0] == "architect" and not (state.get("task") or {}).get("context_rounds")
+                      and fits(protected, lookup=True))
+        with_advice = headroom(count, True)
+        if fits(with_advice, lookup=first_read):
+            protected = with_advice
+    protected_calls, protected_tokens, room, cap_room = protected
+    spare = max(0, calls - protected_calls)
+    if roles[0][0] in cap_room:
+        room = min(room, cap_room[roles[0][0]])
+    return Capacity(repairs, chief, target_calls, target_tokens, protected_calls, protected_tokens,
+                    short_calls, short_tokens, short_roles, min(1, spare) if protected_calls < target_calls else spare,
+                    None if room is None else max(0, room))

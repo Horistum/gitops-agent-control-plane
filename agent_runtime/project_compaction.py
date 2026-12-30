@@ -36,6 +36,16 @@ def _optional(engine, payload, previous):
         payload["retrieval"].pop("inventory", None)
     if not previous:
         return
+    if engine.policy["project_workflow"].get("delivery_economy") == "v1":
+        if phase == "architect":
+            from .project_navigation import planning_repeats
+            planning_repeats(engine, payload, previous)
+            # The first read established the placement of these edit targets.
+            # A planner needs the anchors again to bind its final proposal.
+            pinned.update(engine.policy["allowed_paths"])
+        elif phase in {"tester", "test_design"}:
+            # A fresh session still needs a working fixture alongside its lookup.
+            pinned.update(_file(q) for q in sources if _file(q).rsplit("/", 1)[-1].startswith("test_"))
     pinned.update(engine.policy["test_paths"])
     pinned.update(task.get("working_set", []))
     pinned.update(payload["retrieval"].get("change_review", {}).get("changed", []))
@@ -45,6 +55,8 @@ def _optional(engine, payload, previous):
         for q in removed:
             del sources[q]
         payload["omitted_paths"] = list(dict.fromkeys(payload.get("omitted_paths", []) + removed))
+        payload["memory"] = compact_memory(previous, sources)
+    elif "planning_excerpts" in payload["retrieval"]:
         payload["memory"] = compact_memory(previous, sources)
 
 

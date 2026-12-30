@@ -630,6 +630,12 @@
           "enum": [
             "v2"
           ]
+        },
+        "delivery_economy": {
+          "type": "string",
+          "enum": [
+            "v1"
+          ]
         }
       },
       "required": [

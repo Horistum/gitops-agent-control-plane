@@ -121,6 +121,9 @@ def _continuations(repo, task, sources, observed, budget):
 def shared_sources(engine, payload):
     """Return optional Git rows only. Scope, independent evidence and role memory stay separate."""
     task, policy = engine.task, engine.policy
+    if payload["phase"] in {"architect", "tester"}:
+        from .project_navigation import named_dependency
+        return named_dependency(engine, payload)
     result = task.get("role_results", {}).get("architect", {})
     sources = payload["sources"]
     followup = bool(task.get("context_rounds"))
@@ -233,6 +236,10 @@ def quality_handoff(engine, payload):
     task, role = engine.task, payload["phase"]
     if not task or role not in {"test_design", "developer", "tester", *REVIEW_ROLES}:
         return
+    economy = engine.policy["project_workflow"].get("delivery_economy") == "v1"
+    if economy and role == "developer" and task.get("supplement"):
+        from .project_checks import FAMILY_GUIDANCE
+        payload["retrieval"]["repair_scope"] = FAMILY_GUIDANCE
     # Keep the canonical goal intact for replay. Direct Codex can read the
     # authored text there once, while retaining the derived stage for each ID.
     # External peers have an existing contract for criteria[i].text.
@@ -249,6 +256,9 @@ def quality_handoff(engine, payload):
         return
     retrieval = payload["retrieval"]
     frozen = task.get("frozen_tests") or {}
+    if (economy and role in REVIEW_ROLES and retrieval.get("codex_profile") == PROJECT_PROFILE
+            and "passed_on_current_head" in facts):
+        _group_observations(task, payload["task"])
     previous = None
     if role == "tester":
         previous = (task.get("supplement") or {}).get("unfixed_head")
@@ -263,3 +273,46 @@ def quality_handoff(engine, payload):
         if locations:
             facts["repair_delta"] = locations
     retrieval["quality_handoff"] = facts
+
+
+def _group_observations(task, view):
+    """Share repeated receipt identities once, retaining every test and its criterion.
+
+    Only the direct Codex view can use this layout. A stale, incomplete or
+    unfamiliar observation keeps the original view, including every diagnostic.
+    """
+    from control_plane_core import fingerprint
+    from .io import canonical
+
+    suite = task.get("frozen_tests") or {}
+    old, new = task.get("independent_baseline") or {}, task.get("candidate_evidence") or {}
+    result = task.get("acceptance") or {}
+    bindings = suite.get("bindings")
+    if (not bindings or result.get("passed") is not True or not view.get("acceptance")
+            or suite.get("hash") != fingerprint(suite.get("edits"))
+            or new.get("passed") is not True or new.get("head") != task.get("head")
+            or not old.get("head") or not new.get("head")
+            or not all(task.get(k) and old.get(k) == new.get(k) == task[k] for k in ("base", "spec_hash"))
+            or result.get("baseline_receipt_hash") != fingerprint(old)
+            or result.get("candidate_receipt_hash") != fingerprint(new)
+            or view["acceptance"].get("evidence_hash") != fingerprint(result)):
+        return
+    rows = result.get("rows", [])
+    groups = {}
+    if len(rows) != len(bindings):
+        return
+    for row, binding in zip(rows, bindings):
+        if (row.get("passed") is not True or set(binding) != {"criterion_id", "mode", "test_id"}
+                or row != dict(binding, passed=True, baseline_head=old["head"], candidate_head=new["head"])):
+            return
+        groups.setdefault(binding["criterion_id"], {}).setdefault(binding["mode"], []).append(binding["test_id"])
+    accepted = {k: v for k, v in view["acceptance"].items() if k != "rows"}
+    accepted.update(baseline_head=old["head"], candidate_head=new["head"], frozen_hash=suite["hash"],
+                    passed_by_criterion_and_mode=groups)
+    updated = dict(view, acceptance=accepted)
+    proposal = view.get("proposed_tests", {})
+    if (proposal.get("proposal_hash") == fingerprint(suite)
+            and task.get("proposed_tests") == suite):
+        updated["proposed_tests"] = {k: v for k, v in proposal.items() if k != "bindings"}
+    if len(canonical(updated)) < len(canonical(view)):
+        view.update(updated)

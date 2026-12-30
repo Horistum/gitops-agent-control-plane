@@ -209,6 +209,10 @@ same path, Git blob and line positions within a role and an attempt. A full
 read after a partial read counts only previously unseen lines as new.
 Prepared bytes are not billed tokens. Repetition can be necessary because
 each request runs in a fresh session.
+The `Repeat %` column gives the repeated share of prepared source bytes.
+`Lookup tokens` sums reported input and output on calls that returned
+`need_context`. It excludes the cost of the later reply that did the work.
+Zero lookups cost zero. A missing counter on a lookup remains unknown.
 
 The summary lists chief consultations by attempt and turn. Use
 `agentctl context --role chief_plan` to see which role requested help,
@@ -256,8 +260,8 @@ The controller still runs and evaluates the tests before approval.
 ### How a blocked role gets help
 
 New local runs using the bundled unittest runner with direct Codex or a
-command/v2 peer enable `project_workflow.architect_consultation = "v1"`
-and `project_workflow.quality_control = "v2"`.
+command/v2 peer enable `project_workflow.architect_consultation = "v1"`,
+`project_workflow.quality_control = "v2"` and `project_workflow.delivery_economy = "v1"`.
 Normal work needs no extra call. In foreground and background mode a
 blocked planner, developer, tester or reviewer can ask the chief architect
 for a decision. A stalled context lookup can take the same route.
@@ -272,6 +276,16 @@ These optional consultations require room for another independent test.
 If the remaining calls or tokens cannot cover advice and a return route,
 the controller records `Advice skipped` and tries the ordinary repair path
 under the same limits. An explicitly blocked role still needs a decision.
+
+The first review can trigger `systemic_finding` for stored or external data.
+It requires at least two distinct medium correctness or security findings
+and a test or evidence gap. Repeating the same wording does not qualify.
+The chief considers the common invariant and related cases in one referral.
+High and critical findings retain their existing escalation rules.
+The tester should vary one property at a time. For nested evidence, keep
+the outer record internally consistent while exercising an invalid child.
+Pair it with a compatible positive case. A mismatched outer identity alone
+cannot establish that the nested value was checked.
 
 | Decision | Operational effect |
 | --- | --- |
@@ -342,7 +356,7 @@ These checks use existing role calls during a successful first pass.
 For scalar inputs, look for repeated calls and a distinct domain boundary
 where record identity or relationships do not apply. Repetition may be valid.
 
-The tester receives the full frozen suite and the outstanding checks. For
+The controller retains the full frozen suite and sends the outstanding checks. For
 a specific review gap, it adds a `revision` case for the reported failure
 and a `neighbor` case for a related input. When a concrete defect goes to the
 developer first, the controller also runs the added tests on a disposable
@@ -404,9 +418,7 @@ On ordinary low and medium risk work the tester and accepting architect
 may receive excerpts of large modified Python modules. The controller
 keeps changed functions, nearby lines, imports, local helpers referenced
 directly or through other helpers, and the complete patch to existing
-files. New test files stay intact. A lookup can request full files without
-reloading unrelated functions. Explicit reads and earlier full views at
-the same revision stay in the normal source selection.
+files. Explicit reads take priority. A lookup can request a full file.
 
 The first primary review and all challenge reviews use the normal source
 selection. After a repair, the primary reviewer may use excerpts only if
@@ -417,8 +429,26 @@ Critical work, truncated patches and unsupported syntax keep the normal
 source selection. Source limits apply throughout. Missing essential
 evidence still calls for a lookup or a block.
 
-If a request would exceed the available allowance, v2 can try one smaller
-input locally on eligible low or medium risk work. It may drop optional
+With delivery economy, direct Codex can receive a small sibling module
+imported by a supplied Python file when the objective names its API.
+This read is optional and cannot expand the writable plan. On an architect
+follow-up after a full read, the controller can reopen the named operations,
+callers and helpers. An explicit request for a file and the last planning
+turn keep the normal view. A repeated lookup over the same observed Git
+lines can end retrieval even when its selectors use different line ranges.
+
+The controller verifies all frozen test files before producing a smaller
+view. Repeated direct Codex reviews can omit the exact controller-generated
+assertion adapter, while retaining every authored test and the probe calls.
+A supplemental tester may also see an index of unrelated regression
+methods from an earlier module. Every omission names its range and
+requires an earlier full observation with matching content. The entire
+suite runs on every required revision. Verified passing observations may
+group test IDs by criterion and mode under common revision and receipt
+hashes. The full records remain in private state.
+
+Before dispatch the controller tries a smaller input locally on eligible
+low or medium risk work. It may drop optional
 repeated reads, redundant inventories or text already present in editable
 regions. A repeat reviewer can omit unchanged helper bodies used only by
 unrelated branches in a previously reviewed, identical file. Changed code,

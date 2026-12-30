@@ -11,8 +11,8 @@ still checks the local checkout and any requested draft.
 Both columns assume one successful pass at the displayed risk.
 
 * **Base** uses the actual goal, role instructions and response schema for
-  each role. Once independent tests are frozen, it includes the complete
-  saved tests for each review and for any supplemental tester. It omits
+  each role. Once independent tests are frozen, it includes the required
+  frozen test view for each review and for any supplemental tester. It omits
   future evidence and generally understates the cost of completing the route.
 * **With context** fills each role's source allowance. The first planning
   turns use the smaller seed limits. Discovery starts without source text
@@ -34,6 +34,40 @@ shorter. Inventories, task history, JSON escaping, test evidence, output,
 additional context, higher risk and repairs can push costs beyond the
 second column. The extra-turn example uses the largest full-window request
 on the remaining route. It does not predict how many turns will be needed.
+
+## Recovery capacity on new unittest projects
+
+The preview and `agentctl budget` show a separate recovery target.
+At medium risk a defect at review normally adds a developer, a supplemental
+tester and a new reviewer. Acceptance appears once in the main route.
+Two corrections and one possible chief consultation therefore add seven
+calls to a seven-call route. The remaining call allowance also pays for
+extra lookups. The controller recalculates the route, available test
+modules, remaining repair count and role balances before each normal call.
+It prices each potential correction using the larger of the current
+minimum and that role's measured mean charge. New tests, larger patches
+and extra reads can raise the actual cost.
+
+The recovery target is a planning estimate. The protected amount limits
+optional retrieval without charging the ledger. If the full target is
+out of reach, the controller protects whole affordable repair cycles
+first. An early architect lookup may take priority over optional advice.
+The hard floor still covers the actual request and downstream checks.
+Only the owner can raise a run cap. A role ceiling and the call limit
+remain fixed. A last review can still block, demand a fix or replan.
+
+For capped projects, a read-only `agentctl budget` can also compare up to
+three recent completed runs in the same checkout. It checks private project
+and run identities, authority and receipts. Eligible runs share the same
+reasoning configuration, challenge setting, risk ceiling and source scope.
+They must have complete token counters, no protocol errors, no outstanding
+calls and at least one observation for each remaining role. One forecast
+per eligible run sums the per-role mean cost rounded up for each remaining
+call. The display uses the lower median of these forecasts. It can miss
+model changes behind a provider default. Only aggregate values appear.
+Other runs never supply model input, change admission or carry approvals.
+This comparison is absent for a fresh checkout, a pending call, active
+consultation, a budget increase or no matching history.
 
 ## Track the remaining work
 
@@ -62,8 +96,8 @@ that route even if the run has 100,000 tokens left.
   required work, the controller can skip that call and take the ordinary
   repair path. The original findings and verification requirements remain.
   An explicitly blocked role cannot advance by skipping consultation.
-* When a regular request would exceed the available balance, the
-  controller can try a smaller input on eligible low or medium risk work.
+* New project runs proactively try smaller inputs on eligible low or medium
+  risk work. Older v2 profiles use this option only near a limit.
   It prices the full request again under the same downstream reserve and
   role limits. Preparing that alternative costs no model call.
 * `agentctl context --summary` shows how many requests were compacted

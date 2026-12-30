@@ -154,7 +154,7 @@ def _known(query, row, seen):
     return observed_lines(seen, name, row["sha256"], part["start"], part["end"])
 
 
-def lookup_stalled(task, previous, sources):
+def lookup_stalled(task, previous, sources, *, economy=False):
     """Compare actual bytes across the role's window, not the wording/order of requests."""
     activity = task.get("context_activity", [])
     if not previous or not activity:
@@ -165,6 +165,11 @@ def lookup_stalled(task, previous, sources):
     seen = previous["sources"]
     for query, row in sources.items():
         if row.get("content") and not _known(query, row, seen):
+            # A role can alternate a whole file with complementary excerpts.
+            # Require coverage of every real line of this exact Git blob.
+            if (economy and "excerpt" not in row
+                    and observed_lines(seen, query, row["sha256"], 1, len(row["content"].splitlines()))):
+                continue
             return False
     # Give the first rejected window one chance to be corrected. Alternating
     # invalid selectors must not buy further rounds without new evidence.
@@ -228,16 +233,20 @@ def reserve_request(state, role, *, consultation=False):
             retrieval["architect_consultation"] = dict(issue=issue, routes={"ready": issue["role"]})
         elif can_consult(state["policy"], task, role):
             retrieval["can_consult"] = True
+        if state["policy"]["project_workflow"].get("delivery_economy") == "v1" and not consultation:
+            retrieval["delivery_economy"] = "v1"
         if retrieval:
             payload["retrieval"] = retrieval
         add_contract(dict(state, task=task), payload)
         frozen = task.get("frozen_tests") or {}
         if ((role in REVIEW_ROLES and frozen.get("checks"))
                 or (role == "tester" and task.get("supplement"))):
-            # These bytes already exist and must be read in full. Charge
-            # their actual JSON representation in each role's minimum.
+            # Price the frozen suite as serialized for this role.
             payload["sources"] = {edit["path"]: {"content": edit["content"]}
                                   for edit in frozen.get("edits", []) if "content" in edit}
+            if state["policy"]["project_workflow"].get("delivery_economy") == "v1":
+                from .project_repeats import reserve_frozen
+                reserve_frozen(state, task, payload)
     return provider_request(payload)
 
 
@@ -252,6 +261,10 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     retrieval = payload["retrieval"]
     key = "context_followups_remaining"
     phase = payload["phase"]
+    workflow = engine.policy.get("project_workflow", {})
+    economy = workflow.get("delivery_economy") == "v1"
+    if economy:
+        retrieval["delivery_economy"] = "v1"
 
     def limit_followups(count):
         retrieval[key] = min(retrieval[key], max(0, count))
@@ -260,7 +273,9 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         elif phase == "architect":
             retrieval["final_architect_turn"] = retrieval[key] == 0
 
-    if (phase == "architect" or phase in TEST_ROLES) and lookup_stalled(engine.task, previous, payload["sources"]):
+    frame = engine.task or state.get("discovery") or {}
+    if ((economy or phase == "architect" or phase in TEST_ROLES)
+            and lookup_stalled(frame, previous, payload["sources"], economy=economy)):
         retrieval["stalled"] = True
         limit_followups(0)
     retrieval["guidance"] = (
@@ -270,7 +285,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     )
     limits = engine.policy["limits"]
     optional = {}
-    if phase == "developer" or (phase == "test_design" and not previous):
+    if (phase == "developer" or (phase == "test_design" and not previous)
+            or (economy and phase in {"architect", "tester"} and not previous)):
         from .project_handoff import shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
         optional = shared_sources(engine, payload)
@@ -285,11 +301,15 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         saved = original["retrieval"][key]
         if type(saved) is not int or not 0 <= saved <= retrieval[key]:
             raise Closed("Invalid follow-up limit in the pending model request")
-        payload["sources"].update((q, row) for q, row in optional.items() if q in original["sources"])
+        accepted = {q: row for q, row in optional.items() if q in original["sources"]}
+        if not economy:
+            payload["sources"].update(accepted)
         limit_followups(saved)
         if "delivery_compaction" in original["retrieval"]:
             from .project_compaction import restore
             restore(engine, payload, previous, original_sources, original["retrieval"]["delivery_compaction"])
+        if economy:
+            payload["sources"].update(accepted)
         return
     later = downstream_roles(state, phase)
     reserved = len(later)
@@ -299,7 +319,26 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
                      f"Need {1 + reserved}, remaining {limits['model_calls'] - state['model_calls']}.",
                      code="MODEL_BUDGET_EXHAUSTED")
     limit_followups(spare)
+    # A final planning turn must see complete edit targets. Decide the
+    # allowance first on planner follow-ups, both here and during replay.
     ledger = engine.store.token_budget
+    if economy:
+        from .project_capacity import capacity
+        if ledger is None:
+            room = capacity(state, None, [(role, 0) for role in [phase, *later]])
+            if room:
+                limit_followups(room.optional_calls)
+    deferred = economy and phase == "architect" and bool(previous) and ledger is not None
+    if economy and not deferred:
+        # Price the reduced envelope first. A cheaper deterministic view may
+        # preserve a needed lookup. Add speculative imports only afterwards.
+        from .project_compaction import compact
+        candidate = compact(engine, payload, previous, original_sources)
+        if candidate and len(canonical(provider_request(candidate))) < len(canonical(provider_request(payload))):
+            payload.update(candidate)
+            retrieval = payload["retrieval"]
+            slots = max(0, limits["context_files"] - len(payload["sources"]))
+            optional = dict(list(optional.items())[:slots])
     if ledger is None:
         payload["sources"].update(optional)
         return
@@ -312,26 +351,30 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     available = remaining - reserve
     if cap is not None:
         available = min(available, cap["remaining"])
+    # Discretionary context yields to an estimated correction and its
+    # independent checks. Only the actual route below can hold delivery.
+    discretionary = available
+    if economy:
+        room = capacity(state, report, [(phase, current), *floors])
+        if room:
+            limit_followups(room.optional_calls)
+            discretionary = min(discretionary, current + room.optional_tokens)
     # Never displace a required role or use up the last affordable lookup.
-    turns = 2 if retrieval[key] and 2 * current <= available else 1
+    turns = 2 if retrieval[key] and 2 * current <= discretionary else 1
     for query, source in optional.items():
         candidate = {**payload, "effect_id": "0" * 64, "sources": {**payload["sources"], query: source}}
         cost = ledger.estimate(provider_request(candidate))
-        if turns * cost > available:
+        if turns * cost > discretionary:
             break
         payload["sources"][query] = source
         current = cost
-    if cap is not None:
-        limit_followups(cap["remaining"] // current - 1)
-    limit_followups((remaining - reserve) // current - 1)
-    adaptive = engine.policy.get("project_workflow", {}).get("quality_control") == "v2"
+    limit_followups(discretionary // current - 1)
+    adaptive = workflow.get("quality_control") == "v2"
     if adaptive or retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
         # The final schema is narrower. Apply both guards to the actual request.
         current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
-    if adaptive and current > available:
-        # A capacity miss is not a request for another model turn. Try one
-        # deterministic view and price the entire final envelope again. Keep
-        # the same downstream floors, role caps and now-final lookup limit.
+    if adaptive and (deferred or (not economy and current > available)):
+        # Reprice the final envelope under the original floors and caps.
         from .project_compaction import compact
         candidate = compact(engine, payload, previous, original_sources)
         if candidate:

@@ -7,8 +7,9 @@ import warnings
 
 from control_plane_core import fingerprint
 
-from .git import EXCERPT, EXCERPT_LINES
+from .git import EXCERPT_LINES
 from .io import Closed, canonical, digest
+from .project_repeats import explicit, focus_frozen, reviewer_reads
 from .project_restore import line_hunks
 
 
@@ -72,7 +73,7 @@ def _helper_references(tree, hunks, lines):
     return references
 
 
-def _windows(text, hunks, *, targeted=False):
+def _windows(text, hunks, *, targeted=False, margin=3):
     """Omit only entire, unchanged functions. Never parse Git patch text as source."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -83,7 +84,7 @@ def _windows(text, hunks, *, targeted=False):
         return []
     keep = set()
     for change in hunks:
-        keep.update(range(max(0, change.new_start - 3), min(len(lines), change.new_end + 3)))
+        keep.update(range(max(0, change.new_start - margin), min(len(lines), change.new_end + margin)))
     functions = list(_functions(tree.body))
     # Keep enclosing functions and walk through local helpers, including
     # validators called indirectly. Resolve each name once, even in cycles or
@@ -196,7 +197,7 @@ def _eligible(task, phase, review, sources):
 
 
 def focus_sources(engine, payload, *, targeted=False):
-    """Never trim owner inputs, new files, primary first review or explicit reads."""
+    """Keep owner inputs, new files, primary first review and explicit reads intact."""
     task = engine.task
     review = payload["retrieval"].get("change_review", {})
     phase = payload["phase"]
@@ -206,20 +207,30 @@ def focus_sources(engine, payload, *, targeted=False):
             or task.get("risk") not in {"low", "medium"} or task.get("critical")
             or task.get("candidate_critical_paths")
             or not review.get("modified_patch") or review["truncated"]
-            or review["head"] != task["head"] or review["base"] != task["base"]
-            or not (supplement or _eligible(task, phase, review, sources))):
+            or review["head"] != task["head"] or review["base"] != task["base"]):
         return
-    required = set(engine.policy["test_paths"])
-    for query in task.get("context", []) + task.get("requested_files", []):
-        match = EXCERPT.fullmatch(query)
-        required.add(match[1] if match else query)
+    # Do not let a context request for one dependency cause a second
+    # complete review. Keep the first view intact, including on a repair
+    # that happened before the first review.
+    repeats = {}
+    if engine.policy.get("project_workflow", {}).get("delivery_economy") == "v1":
+        repeats = reviewer_reads(engine.state, task, phase)
+        if repeats and not supplement and not _verified_repair(task, review, sources):
+            repeats = {}
+    followup = (phase == "reviewer" and task.get("context_rounds") and repeats
+                and all(p in repeats and repeats[p] == sources[p].get("sha256")
+                        for p in review["modified_originals"]))
+    if not (followup or supplement or _eligible(task, phase, review, sources)):
+        return
+    required = set(engine.policy["test_paths"]) | explicit(task)
     if task.get("context_rounds"):
-        # An explicit lookup for another file does not require restoring
-        # unrelated code. Never shrink a previous full view on a follow-up.
+        # A reviewer may request another dependency after an initial full
+        # read. Preserve every explicit read and the earlier full view for
+        # any module without verified, revision-bound repeat eligibility.
         if not task.get("requested_files"):
             return
         prior = task.get("memory", {}).get(phase, {}).get("sources", {})
-        required.update(prior)
+        required.update(p for p in prior if not followup or p not in repeats)
     reduced = []
     seen = task.get("memory", {}).get("reviewer", {}).get("sources", {})
     for path in review["modified_originals"]:
@@ -229,7 +240,8 @@ def focus_sources(engine, payload, *, targeted=False):
         known = seen.get(path, {})
         repeat = (targeted and phase == "reviewer" and task.get("repairs")
                   and known.get("observed_sha256") == known.get("sha256") == sources[path].get("sha256"))
-        parts = _excerpts(engine, path, sources[path], targeted=repeat)
+        proactive = path in repeats and repeats[path] == sources[path].get("sha256")
+        parts = _excerpts(engine, path, sources[path], targeted=repeat or proactive)
         if (not parts or len(sources) + len(parts) - 1 > engine.policy["limits"]["context_files"]
                 or not parts.keys().isdisjoint(sources)
                 or len(canonical(parts)) + 1500 >= len(canonical(sources[path]))):
@@ -245,3 +257,4 @@ def focus_sources(engine, payload, *, targeted=False):
         review["source_note"] = ("Excerpts omit unchanged functions. The patch includes all changed originals. "
                                  "If a follow-up is available, request full paths for missing interactions. "
                                  "Otherwise report any essential missing evidence as blocked.")
+    focus_frozen(engine.policy, task, payload, repeats)

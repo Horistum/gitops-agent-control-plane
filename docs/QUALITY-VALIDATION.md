@@ -16,6 +16,7 @@ PYTHONPATH="$PWD:$PWD/tests" python3 -B -S -m unittest -v \
   test_project_quality_control test_project_quality_probes \
   test_project_supplement_contract test_project_checks test_project_consult \
   test_project_compaction test_project_delivery_reserve \
+  test_project_capacity test_project_economy test_project_repeats test_project_family_checks \
   test_project_context_report test_project_forecast test_history_usage
 ```
 
@@ -81,7 +82,8 @@ agentctl run "$goal" --accept "$accept" --keep "$keep" --dry-run
 ```
 
 Check the product path, revision, writable files, primary test, two
-reserved test paths, quality checks and forecast. Keep the product free of
+reserved test paths, quality checks and forecast. Look for `Economy`,
+`Recovery target` and `Protected from optional lookups`. Keep the product free of
 the controller's extra tests, previous candidates and previous model traces.
 
 ## 3. Start once and observe
@@ -110,6 +112,15 @@ taking any action. Keep the limits fixed for the benchmark. A token hold,
 unknown outcome or owner intervention during development counts separately
 from reaching the final approval gate unaided.
 
+For this fixed 450,000-token exercise use 200,000 at the first successful
+review, 280,000 after one correction or 350,000 after two as evaluation
+targets. They leave contingency for context and advice. They are neither
+enforced sublimits nor a claim about future consumption. A run that stops
+early, skips evidence or requires extra authority fails the autonomy check
+regardless of its cost. Compare lookup tokens, repeated bytes and complete
+reported input plus output at the same milestone. A prior run blocked
+before its second correction is a partial comparison only.
+
 ## 4. Review the actual result
 
 At `NEEDS_DECISION` check the stop reason and phase. Use `agentctl diff` to
@@ -117,6 +128,11 @@ inspect every source change, independent assertion and reproduction. Check
 that valid historical inputs succeed and invalid selected evidence is
 rejected without disclosure. Review the complete diff even after a focused
 repair. A test count by itself does not establish correctness.
+For the owner's offline review, include an unresolved model request with a
+valid matching ID but a wrong nested payload type. Independently vary
+request ownership and dispatch metadata. Check positive historical controls
+and both output modes. Keep these cases out of the model goal and product
+checkout so the experiment still measures independent discovery.
 
 Only the owner can approve the reviewed candidate with
 `agentctl approve --full`. This authorizes a merge in the private local

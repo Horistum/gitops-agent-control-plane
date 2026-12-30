@@ -69,6 +69,16 @@ def request(engine, role, reason, *, kind="blocked"):
                     rest.append(finding)
                 else:
                     first[finding["kind"]] = finding
+            if policy["project_workflow"].get("delivery_economy") == "v1":
+                # Repeated gap wording must not displace a second distinct defect.
+                known = {" ".join(f["description"].casefold().split()) for f in first.values()}
+                distinct = []
+                for finding in sorted(rest, key=lambda f: f["kind"] not in {"correctness", "security"}):
+                    key = " ".join(finding["description"].casefold().split())
+                    if key not in known:
+                        distinct.append(finding)
+                        known.add(key)
+                rest = distinct
             findings = [*first.values(), *rest]
             if not findings:
                 details = [r["evidence"][:300] for r in row.get("acceptance_evidence", [])
@@ -84,7 +94,7 @@ def request(engine, role, reason, *, kind="blocked"):
 
 
 def quality_referral(engine, role, output, blocking):
-    """Escalate repeated defects and unexplained gaps before choosing a repair.
+    """Escalate systemic or repeated defects and evidence gaps before repair.
 
     This referral is optional. The ordinary evidence-preserving repair remains
     available if paying for advice would displace a required role. An explicit
@@ -103,6 +113,8 @@ def quality_referral(engine, role, output, blocking):
         return False
     if (task["repairs"] and (kinds or gaps)):
         kind = "repeat_finding"
+    elif project_checks.systemic_finding(engine.policy, task, output, blocking):
+        kind = "systemic_finding"
     elif gaps and kinds <= {"evidence"} and output["verdict"] == "ready":
         kind = "coverage_gap"
     else:
@@ -114,7 +126,7 @@ def quality_referral(engine, role, output, blocking):
     if output["verdict"] == "replan":
         issue["requires_replan"] = True
     try:
-        _admit(engine, _payload(engine))
+        _admit(engine, _payload(engine), optional=True)
     except Closed as exc:
         if exc.code not in {"MODEL_BUDGET_EXHAUSTED", "TOKEN_BUDGET_EXHAUSTED"}:
             raise
@@ -147,7 +159,7 @@ def _return_state(state, action):
         amended["supplement"] = dict(current, criteria=current["criteria"] or criteria)
     else:
         summary = "\n".join([*issue.get("gap_details", []), issue["reason"]])
-        reason = project_checks.repair_reason(issue.get("findings", []), summary)
+        reason = project_checks.repair_reason(issue.get("findings", []), summary, policy=state["policy"])
         project_checks.request_extension(state["policy"], amended, reason, criteria)
     if action != "test":
         amended["supplement"]["unfixed_head"] = task["head"]
@@ -238,15 +250,21 @@ def _payload(engine):
     if policy.get("project_workflow", {}).get("quality_control") == "v2":
         from .project_handoff import quality_facts
         retrieval["quality_handoff"] = quality_facts(task)
+        if policy["project_workflow"].get("delivery_economy") == "v1" and issue.get("findings"):
+            retrieval["repair_scope"] = project_checks.FAMILY_GUIDANCE
     return dict(phase="chief_plan", goal=engine.goal, task=role_view(task, "chief_plan"),
                 sources=sources, retrieval=retrieval, omitted_paths=omitted,
                 authority={k: policy[k] for k in ("allowed_paths", "protected_paths", "test_paths", "path_syntax")})
 
 
-def _costs(ledger, state, steps, estimate):
+def _costs(ledger, state, steps, estimate, *, balances=None):
     required = {"chief_plan": estimate}
     for step in steps:
-        required[step] = required.get(step, 0) + ledger.estimate(reserve_request(state, step))
+        minimum = ledger.estimate(reserve_request(state, step))
+        if balances is not None:
+            from .project_capacity import recovery_estimate
+            minimum = recovery_estimate(minimum, balances.get(step, {}))
+        required[step] = required.get(step, 0) + minimum
     return required
 
 
@@ -266,7 +284,7 @@ def replacement_reserve(ledger, state, estimate, *, strict):
     return min(options)[1] if options else 0
 
 
-def _admit(engine, payload):
+def _admit(engine, payload, *, optional=False):
     """Protect the least expensive allowed return route. Each real step rechecks admission."""
     ledger = engine.store.token_budget
     if ledger is None or engine.state.get("pending"):
@@ -301,6 +319,21 @@ def _admit(engine, payload):
                              code="TOKEN_BUDGET_EXHAUSTED",
                              details=dict(scope="run", role="chief_plan", estimated=estimate + reserve,
                                           remaining=remaining, delivery_reserve=reserve))
+    if optional and engine.policy["project_workflow"].get("delivery_economy") == "v1":
+        # Only the initial decision to seek optional advice can yield to
+        # measured costs. Never remove an alternative from the actual chief
+        # decision, affect an explicit blocker, or change pending recovery.
+        balances = report["by_role"]
+        for action, _, returning, steps in recovery_routes(state):
+            if action not in routes:
+                continue
+            required = _costs(ledger, returning, steps, estimate, balances=balances)
+            if sum(required.values()) <= remaining and all(
+                    required.get(key, 0) <= balances[key]["remaining"]
+                    for key in engine.policy["limits"]["tokens"]["limits"]):
+                return
+        raise BudgetExceeded("No advisory return route fits the observed costs.",
+                             code="TOKEN_BUDGET_EXHAUSTED")
 
 
 def _reads(engine, requests):

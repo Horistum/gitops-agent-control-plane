@@ -20,6 +20,9 @@ VARIANTS = {"boundary": ("boundary",), "malformed": ("missing", "wrong_type", "i
             "revision": ("revision",)}
 GENERATED = "AgentctlNegativeControls"
 CHECK_ROLES = REVIEW_ROLES | {"architect", "test_design", "tester"}
+FAMILY_GUIDANCE = ("Trace related failures to the shared invariant across affected paths. "
+                   "Check outer links and nested values independently, including valid older inputs. "
+                   "Resolve supported cases together within scope.")
 
 
 def enabled(policy):
@@ -41,6 +44,25 @@ def _variants(policy, kind):
 def data_required(task):
     return (any(value in {"external", "stored"} for value in task.get("check_boundaries", {}).values())
             or any(row["kind"] == "malformed" for row in (task.get("frozen_tests") or {}).get("checks", [])))
+
+
+def systemic_finding(policy, task, output, blocking):
+    """Offer early advice only for multiple data defects with a coverage gap.
+
+    This is a routing signal, never proof of a shared cause. Classify from
+    the structured review and deduplicate descriptions without interpreting
+    arbitrary instructions or keywords in model text.
+    """
+    workflow = policy.get("project_workflow", {})
+    if (workflow.get("delivery_economy") != "v1" or task.get("repairs")
+            or any(row["severity"] != "medium" for row in blocking)
+            or not (data_required(task) or output.get("data_boundary") in {"stored", "external"})):
+        return False
+    defects = {" ".join(row["description"].casefold().split()) for row in blocking
+               if row["kind"] in {"correctness", "security"} and row["description"].strip()}
+    return len(defects) >= 2 and (
+        any(row["kind"] in {"testing", "evidence"} for row in blocking)
+        or any(row["status"] == "gap" for row in output.get("acceptance_evidence", [])))
 
 
 def _requirements(criteria, data):
@@ -125,6 +147,8 @@ def add_contract(state, payload):
     check = {"version": VERSION}
     if policy["project_workflow"].get("quality_control") == "v2":
         check["quality_control"] = "v2"
+        if policy["project_workflow"].get("delivery_economy") == "v1":
+            check["delivery_economy"] = "v1"
     payload.setdefault("retrieval", {})["independent_checks"] = check
     if phase == "tester":
         extra = task.get("supplement")
@@ -178,6 +202,7 @@ def add_contract(state, payload):
 def _tester_instructions(check):
     kinds = {row["kind"] for row in check.get("required", [])}
     strict = check.get("quality_control") == "v2"
+    economy = check.get("delivery_economy") == "v1"
     text = " Submit exactly one probe per retrieval.independent_checks.required entry."
     if "additional_if_data" in check:
         text += " Add exactly additional_if_data as well if your data_boundary is stored or external."
@@ -197,7 +222,15 @@ def _tester_instructions(check):
              "helpers out of bindings.")
     if "boundary" in kinds:
         text += " For boundary use variant='boundary' on a negative or limiting case."
-    if "malformed" in kinds and strict:
+    if "malformed" in kinds and economy:
+        text += (" In one malformed helper exercise all malformed_variants. Vary one condition per valid "
+                 "fixture. Test missing and same-type invalid_value separately, including printable invalid "
+                 "metadata where relevant. For wrong_type target a "
+                 "nested value where present, recomputing dependent IDs and totals so outer checks pass. "
+                 "For conflict use individually valid fields that disagree. For duplicate repeat an identity. "
+                 "On scalars use another domain edge and repeat use. For compatible assert success on a "
+                 "matching valid or historical input. Assert public results, including legal repetitions.")
+    elif "malformed" in kinds and strict:
         text += (" In ONE malformed helper branch on all malformed_variants. Start with valid input. "
                  "Test missing field and wrong type separately. For invalid_value keep the right type but "
                  "violate a real constraint, including printable invalid metadata where relevant. "
@@ -211,7 +244,10 @@ def _tester_instructions(check):
                  "including metadata.")
     if "revision" in kinds:
         text += " For revision reproduce the exact reported gap with variant='revision'."
-        if "neighbor" in check.get("revision_variants", ()):
+        if economy and "neighbor" in check.get("revision_variants", ()):
+            text += (" In the same helper use neighbor for a distinct adjacent failure mode. If applicable, "
+                     "keep identity and counts consistent while varying nested content. Pair with a valid control.")
+        elif "neighbor" in check.get("revision_variants", ()):
             text += (" In that same helper branch on variant='neighbor' to test a distinct adjacent case "
                      "that would catch a fix tailored to the example.")
         if "unfixed_head" in check and strict:
@@ -240,6 +276,7 @@ def instructions(payload):
             "data, external for incoming records, files or API data, internal otherwise. Consider malformed "
             "envelopes, metadata and nested values separately. Respect documented compatibility.")
     phase = payload["phase"]
+    economy = check.get("delivery_economy") == "v1"
     if phase == "tester":
         text += _tester_instructions(check)
     elif phase in REVIEW_ROLES:
@@ -247,7 +284,14 @@ def instructions(payload):
                  "Return checked_probes with every observed test_id once on ready. If a counterexample is "
                  "untested, report a medium testing finding, the affected criterion gap and how to reproduce it. "
                  "Distinguish an inherited defect from behavior introduced or newly exposed by the change.")
-        if check.get("quality_control") == "v2" and any(
+        if economy:
+            text += (" Group related counterexamples in this review. For stored or external data trace each "
+                     "changed path. Verify actual assertions for distinct duplicate, conflicting, well-typed "
+                     "invalid and valid historical inputs. For scalars check repeat use and a second edge. "
+                     "An earlier rejection for stale identity or totals "
+                     "cannot prove a nested check. Compare an internally consistent malformed input to its "
+                     "valid control. Flag vacuous assertions. Require only supported invariants.")
+        elif check.get("quality_control") == "v2" and any(
                 row.get("kind") == "malformed" for row in check.get("observed", [])):
             text += (" Verify distinct real inputs and public outcomes for same-type violations, duplicate "
                      "identities, inconsistent records and valid compatibility controls. For scalar APIs "
@@ -260,7 +304,10 @@ def instructions(payload):
             text += " Compare the reproduced assertion failures on unfixed_head to current observations."
     else:
         text += " Plan both ordinary and negative cases, including corrupt data for stored/external inputs."
-        if check.get("quality_control") == "v2":
+        if economy:
+            text += (" Map nested constraints, duplicate identities and cross-record consistency to their "
+                     "validation paths. Isolate each fault against a compatible control.")
+        elif check.get("quality_control") == "v2":
             text += (" Identify constraints on well-typed values, identity uniqueness, consistency across "
                      "records and valid prior representations where applicable.")
     return text
@@ -434,8 +481,25 @@ def reviewed(task, output):
     return len(checked) == len(expected) and set(checked) == expected
 
 
-def repair_reason(findings, summary):
+def _family_reason(findings, summary):
+    """Keep the start of every distinct counterexample, including siblings of the same kind."""
+    rows = list(dict.fromkeys([f["description"] for f in findings] + [summary]))
+    remaining = 2000 - (len(rows) - 1)
+    # Allocate short findings first and return their unused capacity to the
+    # longer ones. Keep review order in the final, newline-separated handoff.
+    order = sorted(range(len(rows)), key=lambda i: len(rows[i]))
+    for used, index in enumerate(order):
+        allowance = remaining // (len(rows) - used)
+        if len(rows[index]) > allowance:
+            rows[index] = rows[index][:allowance - 3] + "..."
+        remaining -= len(rows[index])
+    return "\n".join(rows)
+
+
+def repair_reason(findings, summary, *, policy=None):
     """Share the handoff across kinds so a long test request cannot hide a defect."""
+    if (policy or {}).get("project_workflow", {}).get("delivery_economy") == "v1":
+        return _family_reason(findings, summary)
     by_kind = {}
     for finding in findings:
         by_kind.setdefault(finding["kind"], []).append(finding["description"])
@@ -467,7 +531,7 @@ def route_gap(engine, output, blocking):
     affected = {r["id"] for r in criteria if r["id"] in gaps and r["kind"] in {"behavior", "compatibility"}}
     if not affected and (blocking or not missing):
         affected = {r["id"] for r in criteria if r["kind"] == "behavior"}
-    reason = repair_reason(blocking, output["summary"])
+    reason = repair_reason(blocking, output["summary"], policy=engine.policy)
     target = "developer" if (len(blocking) > len(gap_findings)
                              or (output["verdict"] == "fix" and not gap_findings)) else "tester"
     if task["repairs"] >= engine.policy["limits"]["repairs"]:

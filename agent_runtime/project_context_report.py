@@ -123,7 +123,8 @@ def _row(request, output, status, reasoning):
         origin = referral["issue"]["role"]
         trigger = referral["issue"]["kind"]
         target = referral["routes"].get(row["verdict"])
-        if (origin not in ROLE_SCHEMAS or trigger not in {"blocked", "stalled", "repeat_finding", "coverage_gap"}
+        if (origin not in ROLE_SCHEMAS or trigger not in {"blocked", "stalled", "repeat_finding",
+                                                         "systemic_finding", "coverage_gap"}
                 or (target is not None and target not in ROLE_SCHEMAS)):
             raise Closed("Invalid chief consultation context")
         row["consultation"] = dict(role=origin, trigger=trigger, target=target)
@@ -168,7 +169,7 @@ def context_report(store, role=None):
 def _summary(rows):
     """Aggregate observations within each attempt. Missing counters never become zero."""
     print("Attempt | Role | Reserved | Lookups | Unknown | Unsent | Source bytes | Input | Output | Cached input"
-          " | Unique bytes | Repeated bytes")
+          " | Unique bytes | Repeated bytes | Repeat % | Lookup tokens")
     groups = {}
     for row in rows:
         groups.setdefault((row["attempt"], row["role"]), []).append(row)
@@ -181,13 +182,23 @@ def _summary(rows):
                 return "-"
             return str(sum(values)) + ("*" if len(values) < len(observed) else "")
 
-        print(attempt or "-", role, len(calls), sum(r["verdict"] == "need_context" for r in calls),
+        size = sum(r["source_bytes"] for r in calls)
+        repeat = sum(r["repeated_source_bytes"] for r in calls)
+        # Charge a lookup to the turn that requested context. A successful
+        # follow-up also does useful work and is not intrinsically overhead.
+        lookups = [r["usage"] for r in observed if r["verdict"] == "need_context"]
+        keys = ("input_tokens", "output_tokens")
+        values = [usage[k] for usage in lookups for k in keys if k in usage]
+        tokens = str(sum(values)) + ("*" if len(values) < 2 * len(lookups) else "")
+        print(attempt or "-", role, len(calls), len(lookups),
               sum(r["status"] in {"abandoned_unknown", "pending_unknown"} for r in calls),
-              len(calls) - len(observed), sum(r["source_bytes"] for r in calls),
+              len(calls) - len(observed), size,
               counter("input_tokens"), counter("output_tokens"), counter("cached_input_tokens"),
-              sum(r["unique_source_bytes"] for r in calls), sum(r["repeated_source_bytes"] for r in calls), sep=" | ")
+              size - repeat, repeat, f"{100 * repeat / size:.1f}" if size else "-",
+              tokens if values or not lookups else "-", sep=" | ")
     print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
     print("Repeated bytes count identical source lines by path and blob within each role and attempt.")
+    print("Lookup tokens count reported input plus output on need_context replies only.")
     reduced = [r["compaction"] for r in rows if "compaction" in r]
     if reduced:
         print("Compacted requests", len(reduced), "| input bytes removed before label",

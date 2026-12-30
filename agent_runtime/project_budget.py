@@ -191,6 +191,9 @@ def budget_command(root, total=None):
         else:
             print(label, estimate, "| estimated total needed for this step", charged + estimate)
     planning_total = print_remaining_forecast(state, budget, estimate)
+    if total is None and state["policy"]["project_workflow"].get("delivery_economy") == "v1":
+        from .project_history_cost import print_sample
+        print_sample(state, budget["charged"])
     role = _role_hold(state)
     if state.get("pending"):
         phase = state["pending"]["request"]["payload"]["phase"]

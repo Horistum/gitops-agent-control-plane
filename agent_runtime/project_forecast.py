@@ -7,6 +7,7 @@ from .change_review import MAX_PATCH, REVIEW_ROLES
 from .contracts import ROLE_SCHEMAS
 from .io import canonical
 from .project import TOKEN_ALLOWANCES
+from .project_capacity import capacity
 from .project_consult import CONSULT_BYTES, recovery_routes
 from .project_context import PLAN_SEED_BYTES, downstream_roles, reserve_request
 from .project_test_sources import SEED_BYTES
@@ -48,7 +49,11 @@ def _context_bytes(state, role, *, followup=False):
         if role == "discovery" and not state["goal"]["items"][0]["context"]:
             size = 0
         elif role in {"architect", "chief_plan"}:
-            size = min(size, PLAN_SEED_BYTES)
+            extra = 0
+            if role == "architect" and policy["project_workflow"].get("delivery_economy") == "v1":
+                from .project_navigation import NAMED_BYTES
+                extra = NAMED_BYTES
+            size = min(size, PLAN_SEED_BYTES + extra)
         elif role == "test_design":
             size = min(size, PLAN_SEED_BYTES + SEED_BYTES)
     task = state.get("task") or {}
@@ -155,6 +160,21 @@ def status_forecast(state, budget):
     return [("Token forecast", line)]
 
 
+def _show_contingency(state, budget, rows, base, context):
+    """Keep discretionary headroom separate from the mandatory route and ledger."""
+    room = capacity(state, budget, [(row.role, row.base) for row in rows])
+    if not room or not room.repairs:
+        return
+    print("Recovery target | repairs", room.repairs, "| chief advice", int(room.chief),
+          "| additional calls", room.extra_calls, "| estimated additional tokens", room.extra_tokens)
+    print("With recovery | base", base + room.extra_tokens, "| context plus recovery", context + room.extra_tokens)
+    print("Protected from optional lookups at base | calls", room.protected_calls,
+          "| estimated tokens", room.protected_tokens, "| no charge or guarantee")
+    if room.short_tokens or room.short_calls or room.short_roles:
+        print("Full recovery target short at base | tokens", room.short_tokens, "| calls", room.short_calls,
+              "| role limits", ", ".join(room.short_roles) or "-")
+
+
 def _print_forecast(state, roles, budget=None, estimate=None):
     limits = state["policy"]["limits"]
     settings = limits.get("tokens", TOKEN_ALLOWANCES)
@@ -196,6 +216,7 @@ def _print_forecast(state, roles, budget=None, estimate=None):
         print("Estimated total including later role minimums", charged + minimum)
     total = charged + context
     print("Planning total with context", total, "| including charges so far", charged)
+    _show_contingency(state, budget, rows, charged + minimum, total)
     if limit is None:
         print("No token cap configured. Estimates use the project defaults.")
     elif total > limit:

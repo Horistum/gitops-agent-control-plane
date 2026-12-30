@@ -276,6 +276,8 @@ class Controller:
         result = self.dispatch_model(payload)
         task["turn"] = task.get("turn", 0) + 1
         final_plan = payload["retrieval"].get("final_architect_turn")
+        final_turn = (payload["retrieval"].get("delivery_economy") == "v1"
+                      and payload["retrieval"].get("context_followups_remaining") == 0)
         if result.get("protocol_error"):
             from .codex_events import enforce_item_policy
             from .prompts import PROJECT_PROFILE
@@ -285,7 +287,7 @@ class Controller:
             task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
-            if final_plan or payload["retrieval"].get("final_test_turn"):
+            if final_plan or final_turn or payload["retrieval"].get("final_test_turn"):
                 raise exc
             self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="model", phase=phase)
             return None
@@ -298,6 +300,9 @@ class Controller:
                 message = ("Context request makes no progress" if payload["retrieval"].get("stalled")
                            else "The final architect turn cannot request more context")
                 raise context_limit(task, limits, message)
+            if final_turn:
+                charge_round(task, "need_context")
+                raise context_limit(task, limits, f"The final {phase} turn cannot request more context")
             if payload["retrieval"].get("final_test_turn"):
                 raise context_limit(task, limits, "The final test turn cannot request more context")
         validate_instance(output, response_schema(payload))

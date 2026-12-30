@@ -102,9 +102,11 @@ def response_schema(payload):
                 "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), 32)
         elif phase not in {"architect", "test_design"}:
             fields["checked_probes"] = array(text(500, 1), 128)
-    if ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
-            or (phase == "architect" and retrieval.get("final_architect_turn"))):
-        fields["verdict"] = enum("ready", "blocked")
+    final = ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
+             or (phase == "architect" and retrieval.get("final_architect_turn")))
+    if final or (retrieval.get("delivery_economy") == "v1" and retrieval.get("context_followups_remaining") == 0):
+        # A final review must still be able to require a repair or replan.
+        fields["verdict"] = enum("ready", "blocked") if final else enum("ready", "fix", "replan", "blocked")
         for key in ("requested_files", "requested_searches", "requested_facts"):
             fields[key] = dict(fields[key], maxItems=0)
     return obj(fields)
@@ -164,6 +166,7 @@ PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
 PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
 PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
+PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -209,6 +212,8 @@ def validate_configuration(policy, goal):
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
     quality = workflow.get("quality_control") == "v2"
+    if "delivery_economy" in workflow and not quality:
+        raise Closed("Delivery economy requires quality control v2.")
     if quality and workflow.get("architect_consultation") != "v1":
         raise Closed("Quality control requires bounded chief consultation.")
     if workflow.get("architect_consultation") and not workflow.get("independent_checks"):

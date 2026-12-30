@@ -248,6 +248,8 @@ def _start(project, args):
         print("Recovery  Chief architect consultation for blocked roles within existing limits")
         if policy["project_workflow"].get("quality_control") == "v2":
             print("Quality   Data integrity probes, repeated repairs and budget-aware review")
+            if policy["project_workflow"].get("delivery_economy") == "v1":
+                print("Economy   Adaptive context with protected delivery and repair capacity")
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0

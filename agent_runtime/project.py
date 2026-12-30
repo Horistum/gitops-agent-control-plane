@@ -158,7 +158,7 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
         if scoped_provider(policy):
             policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1",
-                                              quality_control="v2")
+                                              quality_control="v2", delivery_economy="v1")
             # Bind every possible supplement to the original policy and test
             # command. A new review can never grant another write location.
             for _ in range(supplement_slots(policy)):
