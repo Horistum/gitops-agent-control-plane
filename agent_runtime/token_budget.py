@@ -293,7 +293,10 @@ class TokenBudget:
                 del entries[key]
         report = self._report(entries)
         needed = _input_size(entry["size"]) + report["calibrated_overhead"] + entry["output_reserve"]
-        for scope, row in (("run", report), ("role", report["by_role"].get(role))):
+        # Report the immutable role cap first if both limits would be hit.
+        # Uncapped roles only share the run total, including after an increase.
+        role_budget = report["by_role"][role] if role in self._policy["limits"] else None
+        for scope, row in (("role", role_budget), ("run", report)):
             if row is not None and needed > row["remaining"]:
                 raise BudgetExceeded(
                     f"Token limit for {scope} would be exceeded by {role}. "

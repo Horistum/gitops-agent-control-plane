@@ -1,0 +1,150 @@
+"""Public context inspection from retained snapshots. No provider, Git or checkout data."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from control_plane_core import fingerprint
+from agent_runtime.io import atomic_json
+from agent_runtime.project import Project
+from agent_runtime.project_cli import main
+from agent_runtime.store import Store
+
+
+class ContextReportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.product = self.root / "no Git"
+        self.product.mkdir()
+        self.enterContext(patch.dict(os.environ, XDG_STATE_HOME=str(self.root / "state")))
+        project = Project(self.product)
+        self.key = "a" * 32
+        run = project.home / "runs" / self.key
+        for directory in (project.home.parent, project.home, run.parent, run):
+            directory.mkdir(mode=0o700, parents=True)
+        atomic_json(project.settings, {"schema": 1})
+        atomic_json(project.current, {"run": self.key})
+        policy = {"product": str(self.product), "publication": {"kind": "local"},
+                  "execution": {"kind": "podman"}, "auto_merge_ceiling": "none",
+                  "path_syntax": "segments-v2", "limits": {"model_calls": 24}}
+        self.store = Store(run, dict(run_id=self.key, policy=policy, policy_hash="historical",
+                                     runtime_hash="old", effect_epoch=1, model_calls=0,
+                                     task=dict(id="TASK-1", attempt=1, turn=0, phase="tester")))
+        self.store.save()
+
+    def call(self, sources, *, turn=0, role="tester", verdict="need_context", ask=(),
+             omitted=(), retrieval=None, error=False):
+        task = self.store.state["task"]
+        task["turn"] = turn
+        payload = dict(phase=role, task=dict(task, context_rounds=turn), sources=sources,
+                       goal="PRIVATE GOAL", omitted_paths=list(omitted), retrieval=retrieval or {})
+        response = dict(verdict=verdict, requested_files=list(ask), requested_searches=["PRIVATE SEARCH"],
+                        summary="PRIVATE SUMMARY", edits=[] if verdict != "ready" else [{"content": "PRIVATE"}])
+        output = {"protocol_error": "PRIVATE ERROR"} if error else {"result": response, "provider": "PRIVATE"}
+        self.store.effect("model", payload, lambda _: output)
+        self.store.save()
+        return self.store.last_effect_id
+
+    def snapshot(self):
+        return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.root.rglob("*")}
+
+    def invoke(self, *args, expected=0):
+        before = self.snapshot()
+        with patch("subprocess.Popen", side_effect=AssertionError("external command")), \
+                patch("socket.socket", side_effect=AssertionError("network")), \
+                redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+            code = main(["context", "--product", str(self.product), *args])
+        text = out.getvalue() + err.getvalue()
+        self.assertEqual(code, expected, text)
+        self.assertNotIn("PRIVATE", text)
+        self.assertEqual(before, self.snapshot())
+        return text
+
+    def test_retained_attempts_show_only_paths_and_distinguish_input_from_next_request(self):
+        self.call({"old.py": {"content": "PRIVATE"}}, role="test_design", verdict="ready")
+        self.store.state["task"].update(attempt=2)
+        self.store.state["effect_epoch"] += 1
+        self.call({"fixture.py": {"content": "PRIVATE"}, "empty.py": {"content": ""},
+                   "big.py": {"omitted": True}, "none": {"missing": True}, "bin": {"binary": True}},
+                  ask=["fixture.py", "app.py#L1-L5"], omitted=["slot.py"])
+        self.store.state["task"]["search_results"] = {"PRIVATE SEARCH": {"matches": [{"path": "app.py"}]}}
+        self.call({"app.py#L1-L5": {"content": "č", "excerpt": {"start": 1, "end": 1}}},
+                  turn=1, verdict="blocked", retrieval={"context_followups_remaining": 0,
+                                                       "stalled": True, "final_test_turn": True})
+        self.store.state["task"] = None
+        self.store.save()
+        all_rows = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual([r["attempt"] for r in all_rows], [1, 2, 2])
+        args = ["--run-id", self.key, "--role", "tester"]
+        first, last = json.loads(self.invoke(*args, "--json"))["calls"]
+        self.assertEqual(first["full"], ["empty.py", "fixture.py"])
+        self.assertEqual(first["omitted"], ["big.py", "slot.py"])
+        self.assertEqual(first["missing"], ["none"])
+        self.assertEqual(first["binary"], ["bin"])
+        self.assertEqual(first["requested_files"], ["fixture.py", "app.py#L1-L5"])
+        self.assertEqual(first["requested_searches"], 1)
+        self.assertEqual(first["already_supplied"], ["fixture.py"])
+        self.assertEqual(last["dropped"], ["empty.py", "fixture.py"])
+        self.assertEqual(last["excerpts"], ["app.py#L1-L5"])
+        self.assertEqual(last["source_bytes"], len("č".encode()))
+        self.assertEqual(last["verdict"], "blocked")
+        self.assertEqual(last["followups_remaining"], 0)
+        text = self.invoke(*args)
+        for expected in ("fixture.py", "requested files", "searches with hits 1 of 1", "excerpts", "omitted", "stalled",
+                         "blocked", "final test turn", "proposed test edits 0"):
+            self.assertIn(expected, text)
+        self.assertNotIn("old.py", text)
+
+    def test_unsettled_replacement_and_saved_but_not_consumed_do_not_claim_success(self):
+        self.call({}, error=True)
+        state = self.store.state
+        def fail(_):
+            raise RuntimeError("fixture")
+        payload = dict(task=dict(state["task"]), phase="tester", sources={})
+        with self.assertRaises(RuntimeError):
+            self.store.effect("model", payload, fail)
+        state["abandoned_effects"] = [state.pop("pending")]
+        state["effect_epoch"] += 1
+        self.store.after_receipt = fail
+        with self.assertRaises(RuntimeError):
+            self.call({}, turn=1, verdict="ready")
+        rows = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual([row["status"] for row in rows], ["protocol_error", "abandoned_unknown", "saved"])
+        self.assertIsNone(rows[1]["edits"])
+        self.assertEqual(rows[2]["edits"], 1)
+        key = state["pending"]["id"]
+        (self.store.root / "receipts" / (key + ".json")).unlink()
+        self.assertIn("pending_unknown", self.invoke())
+        state["pending"]["dispatch_state"] = "not_started"
+        self.store.save()
+        self.assertIn("not_dispatched", self.invoke())
+
+    def test_control_characters_and_secret_values_are_not_rendered(self):
+        self.call({}, ask=["\x1b[2J", "danger\nPRIVATE", "AUTH_TOKEN=PRIVATE", "test\u202epy"])
+        row, = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual(row["requested_files"][0], "[invalid path]")
+        self.assertNotIn("\u202e", self.invoke())
+
+    def test_long_lists_are_abbreviated_only_in_the_terminal(self):
+        names = [f"file{i:02}.py" for i in range(24)]
+        self.call({name: {"content": ""} for name in names})
+        self.assertIn("use --json for more", self.invoke())
+        self.assertNotIn(names[-1], self.invoke())
+        row, = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual(row["full"], names)
+        self.assertEqual(json.loads(self.invoke("--role", "discovery", "--json"))["calls"], [])
+
+    def test_reject_rehashed_consumed_receipt_even_when_role_filtered_out(self):
+        identity = self.call({}, role="developer")
+        receipt = self.store.read_receipt(identity)
+        receipt["output"]["result"]["verdict"] = "ready"
+        receipt["output_hash"] = fingerprint(receipt["output"])
+        atomic_json(self.store.root / "receipts" / (identity + ".json"), receipt)
+        self.assertIn("Consumed receipt", self.invoke("--role", "tester", expected=2))

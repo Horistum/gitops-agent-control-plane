@@ -6,7 +6,7 @@ import json
 import shutil
 import tempfile
 from control_plane_core.schema import SchemaValidationError, validate_instance
-from .contracts import ROLE_SCHEMAS, PROVIDER_RESPONSE_SCHEMA, normalize_role_output, response_schema
+from .contracts import PROVIDER_RESPONSE_SCHEMA, normalize_role_output, response_schema
 from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
@@ -47,7 +47,9 @@ ROLE_INSTRUCTIONS = {
         "coverage in verification steps or findings instead of adding its file path."
     ),
     "test_design": ("Design independent executable scenarios for every test criterion before implementation. "
-                    "If retrieval.require_new_regression is true, include a neighboring behavior to preserve."),
+                    "If retrieval.require_new_regression is true, include a neighboring behavior to preserve. "
+                    "On final_test_turn return ready with scenarios or blocked naming the exact missing "
+                    "evidence and affected criterion. Leave all context requests empty."),
     "chief_plan": "Assess the plan, scope, test design and risks against the owner's goal. Reject gaps.",
     "developer": ("Implement the bounded plan using complete file edits and exact prior content hashes. "
                   "Keep unrelated code byte-for-byte unchanged. Never reconstruct omitted file contents. "
@@ -56,6 +58,10 @@ ROLE_INSTRUCTIONS = {
                   "When retrieval.owner_selected_hunks is present, change only its new_start:new_end "
                   "zero-based half-open line spans in the current revision."),
     "tester": (
+        "Use the supplied tests as examples of fixtures and public entry points. Derive independent "
+        "assertions from the owner criteria. If retrieval.final_test_turn is true, all requests must "
+        "be empty. Return ready with the complete proposal or blocked with the exact missing path, "
+        "symbol or contract, the affected criterion and why a safe test is impossible. "
         "Propose independent executable tests for the controller to run next. Return ready with complete "
         "new files under authority.test_paths and bindings when the proposal is ready to execute. "
         "Never edit production or existing tests. For direct JSON edits use expected_sha256='' and delete=false "
@@ -133,10 +139,11 @@ class Reasoning:
         from agent_worker import WorkerError
         phase = payload["phase"]
         try:
-            value = self.worker.execute(payload, ROLE_SCHEMAS[phase], ROLE_INSTRUCTIONS[phase], recover_only=True)
+            schema = response_schema(payload)
+            value = self.worker.execute(payload, schema, ROLE_INSTRUCTIONS[phase], recover_only=True)
             if value is not None:
                 value["result"] = normalize_role_output(value["result"])
-                validate_instance(value["result"], ROLE_SCHEMAS[phase])
+                validate_instance(value["result"], schema)
             return value
         except WorkerError as exc:
             raise Closed(str(exc)) from exc

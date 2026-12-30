@@ -8,6 +8,7 @@ import tempfile
 import uuid
 
 from . import unittest_runner
+from .contracts import ROLE_SCHEMAS
 from .controller import Controller
 from .io import Closed, atomic_json, digest, locked, read_json, run
 from .onboarding import _Checkout, _validate_scope, behavior_goal, local_policy
@@ -53,7 +54,30 @@ def _provider(args):
             "codex_home": str(home.expanduser().resolve()), "timeout": 1200}, image
 
 
+def _token_settings(total, entries):
+    if total is None:
+        if entries:
+            raise Closed("--role-tokens requires --tokens for the whole run.")
+        return None
+    settings = {"total": total, "limits": {}, "overhead": 10000, "output_reserve": 2000}
+    minimum = settings["overhead"] + settings["output_reserve"]
+    for entry in entries:
+        role, _, amount = entry.partition("=")
+        if role not in ROLE_SCHEMAS or not re.fullmatch(r"[0-9]{1,13}", amount):
+            raise Closed("Use --role-tokens ROLE=N with a decimal token count. Roles include "
+                         + ", ".join(sorted(ROLE_SCHEMAS)) + ".")
+        if role in settings["limits"]:
+            raise Closed(f"Supply --role-tokens only once for {role}.")
+        cap = int(amount)
+        if not minimum < cap <= total:
+            raise Closed(f"The {role} cap must exceed {minimum} for overhead and output reserve "
+                         "and cannot exceed --tokens.")
+        settings["limits"][role] = cap
+    return settings
+
+
 def _settings(args, checkout, head):
+    tokens = _token_settings(args.tokens, args.role_tokens)
     if not args.allow:
         print("Authorize a source directory, file or segment pattern (e.g. src/**).")
         args.allow = [input("Editable scope > ").strip()]
@@ -84,9 +108,8 @@ def _settings(args, checkout, head):
         policy["execution"]["commands"] = [unittest_runner.command(args.tests, REPORT, args.test_pattern)]
     policy["limits"]["context_rounds"] = 6
     policy["execution"]["timeout"] = args.timeout
-    if args.tokens is not None:
-        policy["limits"]["tokens"] = {"total": args.tokens, "limits": {}, "overhead": 10000,
-                                      "output_reserve": 2000}
+    if tokens is not None:
+        policy["limits"]["tokens"] = tokens
     return {"schema": 1, "policy": policy, "unittest": args.tests if builtin else None,
             "test_patterns": list(dict.fromkeys(args.test_pattern)),
             "related_tests": bool(args.test_pattern and not args.no_related_tests)}

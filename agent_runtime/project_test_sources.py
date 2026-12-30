@@ -1,0 +1,106 @@
+"""Choose bounded test references from the controller's immutable project snapshot."""
+from __future__ import annotations
+
+from fnmatch import fnmatchcase
+from pathlib import PurePosixPath
+import re
+
+from . import unittest_runner
+from .context import context_revision
+from .io import digest
+
+
+SEED_FILES = 4
+SEED_BYTES = 24_000
+
+
+def _words(text):
+    return set(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def _suite(commands, tree, working, terms):
+    """Recognize only the bundled runner. Custom argv has no discovery contract."""
+    if len(commands) != 1 or len(commands[0]) < 7:
+        return {}
+    argv, = commands
+    if argv[:3] != unittest_runner.command(".", "report.xml")[:3]:
+        return {}
+    directory, _, extra, *patterns = argv[3:]
+    # The first extra path is reserved for the new independent test, or ".".
+    related = set(extra.split("\n")[1:])
+    stems = {PurePosixPath(p).stem for p in working}
+    modules = _words(" ".join(stems))
+    ranks = {}
+    for path in unittest_runner.discoverable_files(directory, tree):
+        name = str(path)
+        if name not in related and not any(fnmatchcase(path.name, p) for p in patterns):
+            continue
+        stem = path.stem.removeprefix("test_")
+        words = _words(stem)
+        ranks[name] = (path.name in patterns, len(words & terms), stem in stems,
+                       len(words & modules), name in related)
+    # Avoid arbitrary examples from a large suite with no matching names.
+    return {p: rank for p, rank in ranks.items() if any(rank) or len(ranks) <= SEED_FILES}
+
+
+def _design_sources(task, policy_hash):
+    """Use only the controller's observations of a completed plan for this item."""
+    result = task.get("role_results", {}).get("test_design", {})
+    if (result.get("verdict") != "ready" or result.get("base") != task["base"]
+            or result.get("spec_hash") != task["spec_hash"]):
+        return {}
+    design = task.get("memory", {}).get("test_design", {})
+    if design.get("revision") != context_revision(dict(task, head=result["head"]), policy_hash):
+        return {}
+    return {path: row for path, row in design["sources"].items() if row.get("observed_sha256")
+            and row.get("observed_bytes") and row["observed_bytes"] <= SEED_BYTES}
+
+
+def test_sources(repo, policy, task, *, objective, policy_hash):
+    """Return paths only. The caller still applies normal source and request limits."""
+    head = task["head"]
+    tree = repo.tree(head)
+    excluded = set(task["working_set"]) | set(policy["test_paths"])
+    terms = _words(objective)
+    suite = _suite(policy["execution"]["commands"], tree, task["working_set"], terms)
+    seen = _design_sources(task, policy_hash)
+    available = tree.keys() - excluded
+    test_roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
+
+    def filename(path):
+        return path.rsplit("#L", 1)[0] if seen.get(path, {}).get("excerpt") else path
+
+    candidates = {p for p in suite.keys() | seen.keys() if filename(p) in available}
+
+    def rank(path):
+        source = filename(path)
+        name = PurePosixPath(source)
+        if path in suite:
+            literal, goal, exact, common, related = suite[path]
+        else:
+            literal, exact, common, related = False, False, 0, False
+            goal = len(_words(name.stem) & terms)
+        # Prefer observed launchers and fixture helpers to unrelated source reads.
+        launcher = tree[source][0] == "100755"
+        fixture = any(name.is_relative_to(root) for root in test_roots)
+        return (not literal, path not in seen, not launcher, not fixture,
+                -goal, not exact, -common, not related, path)
+
+    limits = policy["limits"]
+    count = min(SEED_FILES, limits["context_files"])
+    paths = sorted(candidates, key=rank)[:count * 2]
+    if not paths:
+        return []
+    # Reopen at the candidate. A design hash alone is never current content.
+    rows = repo.context(head, paths, min(SEED_BYTES, limits["context_bytes"]))
+    chosen = []
+    for path, row in rows.items():
+        if not row.get("content") or "\0" in row["content"]:
+            continue
+        if path not in suite:
+            observed = seen[path]
+            if (row["sha256"] != observed.get("sha256")
+                    or digest(row["content"].encode()) != observed["observed_sha256"]):
+                continue
+        chosen.append(path)
+    return chosen[:count]

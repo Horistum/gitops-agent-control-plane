@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 
 from .controller import Controller
+from .contracts import ROLE_SCHEMAS
 from .codex_limits import read_limits
 from .diagnostics import safe_text
 from .doctor import diagnose
@@ -64,6 +65,9 @@ def parser():
     init.add_argument("--min-tests", type=int, default=1)
     init.add_argument("--model-calls", type=int, default=24, help="Lifetime calls per goal (default 24)")
     init.add_argument("--tokens", type=int, help="Optional estimated token admission budget per goal")
+    init.add_argument("--role-tokens", action="append", default=[], metavar="ROLE=N",
+                      help="Set a fixed per-run cap, e.g. tester=80000. Requires --tokens. "
+                           "Repeat for other roles. Valid roles include " + ", ".join(sorted(ROLE_SCHEMAS)) + ".")
     init.add_argument("--risk", choices=("low", "medium", "high"), default="medium", help="Risk and ceiling")
     init.add_argument("--replace", action="store_true", help="Replace settings for future runs only")
     add("doctor", "Check credentials, isolation, budget and original tests without generation.")
@@ -89,6 +93,9 @@ def parser():
         if name == "status":
             sub.add_argument("--limits", action="store_true",
                              help="Also query current Codex account windows. May use the network, no generation.")
+    context = add("context", "Inspect requested and supplied sources without printing file contents.", historical=True)
+    context.add_argument("--role", choices=sorted(ROLE_SCHEMAS), help="Show only this role")
+    context.add_argument("--json", action="store_true", help="Print structured source coverage per turn")
     limits = add("limits", "Query the current run's Codex account windows without resuming or generating.")
     limits.add_argument("--json", action="store_true", help="Print the bounded account observation as JSON")
     history = add("history", "List local runs for this checkout, newest update first.")
@@ -97,7 +104,7 @@ def parser():
     history.add_argument("--json", action="store_true", help="Print JSON with unabridged objectives")
     budget = add("budget", "Inspect token admission or explicitly increase this run's total.")
     budget.add_argument("--tokens", type=_positive_integer, metavar="TOTAL",
-                        help="New total for this run, including charges already reserved")
+                        help="New total for this run, including existing reservations. Role caps stay fixed.")
     revise = add("revise", "Return the current candidate to the developer without merging.")
     revise.add_argument("feedback", help="Describe the requested correction within the original goal and scope")
     restore = add("restore", "List source changes or restore selected hunks locally without a model call.")
@@ -137,6 +144,9 @@ def _describe(policy, patterns=()):
     print("Image    ", policy["execution"]["image"])
     print("Limits   ", policy["limits"]["model_calls"], "model calls |",
           policy["limits"].get("tokens", {}).get("total", "no separate"), "token budget")
+    caps = policy["limits"].get("tokens", {}).get("limits", {})
+    if caps:
+        print("Role caps", ", ".join(f"{role}={cap}" for role, cap in sorted(caps.items())))
     print("Local Git only. Owner approval is required before merge.")
 
 
@@ -261,6 +271,9 @@ def _execute(project, args):
         print_history(project.history(status=args.status, limit=args.limit), json_output=args.json)
         return 0
     root = project.root(getattr(args, "run_id", None))
+    if op == "context":
+        from .project_context_report import print_context
+        return print_context(root, role=args.role, json_output=args.json)
     if op == "budget":
         from .project_budget import budget_command
         return budget_command(root, args.tokens)

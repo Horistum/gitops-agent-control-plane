@@ -34,6 +34,17 @@ class _Review:
                             self.estimate, self.reserve])
 
 
+def _role_hold(state):
+    diagnostic = state.get("diagnostic") or {}
+    details = diagnostic.get("details", {})
+    if diagnostic.get("code") == "TOKEN_BUDGET_EXHAUSTED" and details.get("scope") == "role":
+        role = details.get("role")
+        if not isinstance(role, str) or role not in state["policy"]["limits"]["tokens"]["limits"]:
+            raise Closed("Cannot establish the blocked role limit.")
+        return role
+    return None
+
+
 def _blocked_estimate(state):
     """Only a run-level admission failure may be lifted by an increase."""
     diagnostic = state.get("diagnostic") or {}
@@ -77,7 +88,8 @@ def _snapshot(root):
     if budget != usage["token_budget"]:
         raise Closed("Reconcile pending reservations before changing the token limit.")
     pending = state.get("pending")
-    estimate = _blocked_estimate(state)
+    # Allow inspection of a role hold while keeping _increase fail-closed.
+    estimate = None if _role_hold(state) else _blocked_estimate(state)
     reserve = 0
     if pending:
         if (state["status"] != "BLOCKED_POLICY" or pending["kind"] != "model"
@@ -131,12 +143,30 @@ def budget_command(root, total=None):
     maximum = state["policy"]["limits"]["model_calls"]
     print("Model calls", state["model_calls"], "/", maximum,
           "| unknown outcomes", budget["unknown"])
+    caps = state["policy"]["limits"]["tokens"]["limits"]
+    for role in sorted(caps):
+        row = budget["by_role"][role]
+        print("Role", role, "| charged", row["charged"], "/", row["limit"],
+              "| remaining", row["remaining"], "| estimated portion", row["estimated_tokens"])
     if estimate is not None:
         label = "Estimated replacement" if state.get("pending") else "Estimated next admission"
         print(label, estimate, "| estimated total needed", charged + estimate)
         if review.reserve:
             print("Estimated total including later role minimums", charged + estimate + review.reserve,
                   "| more context or repairs can cost more")
+    role = _role_hold(state)
+    if state.get("pending"):
+        phase = state["pending"]["request"]["payload"]["phase"]
+        if phase in caps and estimate > budget["by_role"][phase]["remaining"]:
+            role = phase
+    if role:
+        message = (f"The next {role} request exceeds its role limit. Increasing the run total cannot change it. "
+                   "Inspect agentctl diff before cancelling. Use agentctl init --replace with all settings "
+                   f"and a larger --role-tokens {role}=N for a new run.")
+        if total is not None:
+            raise Closed(message)
+        print(message)
+        return 0
     if state["model_calls"] >= maximum:
         message = "The model call limit has already been reached. Raising tokens cannot change it."
         if total is not None:

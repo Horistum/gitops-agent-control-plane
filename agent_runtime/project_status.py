@@ -99,6 +99,9 @@ def _next(state, decision, actions, root):
         options = ["agentctl resume", restore, revision, "agentctl cancel" if "cancel" in enabled else None]
         return "  |  ".join(filter(None, options))
     commands = []
+    phase = (state.get("task") or {}).get("resume_phase")
+    if phase in {"test_design", "tester"}:
+        commands.append("agentctl context --role " + phase)
     if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
         commands.append("agentctl budget")
     if enabled.intersection({"reconcile-effect", "retry-effect", "reverify", "reconcile", "continue"}):

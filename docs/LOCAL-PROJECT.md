@@ -122,6 +122,39 @@ step. Check `agentctl status` and use `agentctl resume` when ready. A second
 Ctrl+C forces an interruption and can leave an unknown provider outcome.
 There is no automatic retry. At confirmation prompts Ctrl+C cancels the prompt.
 
+### Inspect test context
+
+```bash
+agentctl context --role test_design
+agentctl context --role tester
+agentctl context --role tester --run-id "$old_run_id" --json
+```
+
+These read-only views work on retained runs, including those created by an
+earlier controller. Each row describes the inputs prepared for one request
+and what its response asked for next. Check the dispatch status before
+interpreting a row. A saved response can still be awaiting reconciliation.
+`dropped` compares consecutive inputs, while `omitted`, `missing` and
+`binary` explain why a selector supplied no text. A full file can replace
+an earlier excerpt. Byte counts cover source text only. Paths can be private.
+The report leaves out file contents, search terms, model prose and test code.
+
+Each test turn has its own context. The controller prioritizes required
+and explicitly requested sources, then fits relevant tests, planned code
+and recent reads within the file and byte limits. The built-in unittest
+runner's selectors guide the choice of examples. The tester can also
+reopen unchanged references observed during test design, such as a fixture
+helper or an entry point. The controller checks the design revision and
+observed content and reads from the current Git snapshot. Automatic test
+references are limited to four files and 24,000 bytes combined. They grant
+no write access and cannot replace independent tests.
+
+If a lookup cycles back to known content, or the remaining allowance
+permits no more lookups, the controller requests a final decision. Test
+design must supply scenarios and the tester must supply new tests with
+bindings, or identify the missing evidence and affected criterion.
+The controller still runs and evaluates the tests before approval.
+
 ### Planned edits
 
 The preview shows the active source edit mode. Direct Codex and command/v2
@@ -351,9 +384,11 @@ considering any upgrade. Never rewrite a runtime hash or edit a receipt.
 | Temporary dependency failure | Restore the dependency and resume after the displayed deadline. A proven unsent call keeps its original reservation. |
 | Unknown model outcome | Use `agentctl retry` to inspect the available recovery. A present receipt requires reconciliation. A replacement needs explicit `retry-effect` consent and may incur another charge. |
 | Provider rate limit | Wait until the displayed local retry time. This does not guarantee quota renewal. Check provider availability before authorizing a replacement. |
+| `TEST_PROPOSAL_BLOCKED` | Inspect `agentctl context --role tester` or `--role test_design` and the reason in `agentctl status`. No new tests were accepted at this step. Verify the configured suite before replanning or reusing the draft. |
 | Failed verification or exhausted technical retries | Resolve the cause and use `agentctl retry` if offered. It shows the exact action before asking for confirmation. Then resume. |
 | Unrelated edit or incomplete fix | Inspect `agentctl diff`. Use `agentctl revise "correction"` when offered and resume after confirming. |
 | Run token limit reached | Inspect `agentctl budget`. You can explicitly raise the total for this run. |
+| Role token limit reached | Inspect `agentctl budget` and the diff. Role limits are fixed for the run. Review the draft recovery procedure below before retiring work. |
 | No calls or repairs left | Review the patch before cancelling eligible work. A new run can use a retained draft. Cancellation never refunds an unknown call. |
 | Changed controller | Keep the original installation for the active run or follow the [upgrade procedure](OPERATIONS.md). |
 
@@ -371,6 +406,21 @@ dependencies while keeping planned files when they fit. Repeated lookups
 without progress stop early. Extra context requests leave calls for the
 remaining route and, when configured, an estimated token allowance for those
 roles. Larger contexts, risk escalation and repairs may need more.
+
+For a new project you can also cap individual roles within the shared total.
+
+```bash
+agentctl init --allow src --tokens 320000 \
+  --role-tokens test_design=85000 --role-tokens tester=110000
+```
+
+Each role can appear once. Its limit must exceed the 12,000-token overhead
+and output reserve and stay within the run total. These are admission
+ceilings across attempts, including estimates for unknown outcomes. They
+do not set aside tokens for any role or change provider quotas. Leave them
+out to share the run total without additional restrictions. For an existing
+project use `init --replace` with **all** desired settings for future runs.
+Check current charges and remaining allowances before increasing the total.
 
 ```bash
 agentctl budget
@@ -403,7 +453,7 @@ agentctl history --status BLOCKED_POLICY --limit 3 --json
 History filters by exact status before limiting, newest update first, then
 ascending run ID. Its private JSON array includes only `run_id`, `updated_at`,
 `status` and the full `objective`. Text previews use the first 160 characters.
-Add `--run-id ID` to `status`, `usage`,
+Add `--run-id ID` to `status`, `usage`, `context`,
 `diff` or `export` to select an earlier run. The state directory defaults to
 `~/.local/state/agentctl/`, keyed by the absolute checkout path. Keep
 `XDG_STATE_HOME` and the checkout path stable. The directory includes source

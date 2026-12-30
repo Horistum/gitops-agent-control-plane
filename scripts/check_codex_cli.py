@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_runtime.codex_limits import read_limits
-from agent_runtime.contracts import ROLE_SCHEMAS, SCOPED_SCHEMAS
+from agent_runtime.contracts import ROLE_SCHEMAS, SCOPED_SCHEMAS, response_schema
 from agent_runtime.io import Unavailable, canonical, isolated_environment, run
 from agent_runtime.reasoning import Reasoning
 from agent_worker.capabilities import inspect_cli
@@ -26,6 +26,8 @@ READY = {"verdict": "ready", "summary": "Local response", "risk": "low",
          "requested_files": [], "requested_searches": [], "requested_facts": [], "findings": [],
          "acceptance_evidence": []}
 LEGACY = {"phase": "developer", "goal": "local-test-input"}
+FINAL_TEST = {"phase": "tester", "goal": "local-test-input",
+              "retrieval": {"final_test_turn": True, "context_followups_remaining": 0}}
 REGION = {"id": "0123456789abcdef", "path": "app.py", "content": "value = 1\n",
           "first_line": 1, "line_count": 1, "new_file": False, "whole_file": False}
 # Exercise both contracts through the actual CLI. The final request must fail
@@ -41,6 +43,8 @@ CASES = (
       "retrieval": {"edit_protocol": "regions/v1", "editable_regions": [REGION]}},
      SCOPED_SCHEMAS["developer"],
      {**READY, "replacements": [{"id": REGION["id"], "content": "value = 2\n", "delete_file": False}]}),
+    (FINAL_TEST, response_schema(FINAL_TEST),
+     {**READY, "verdict": "blocked", "summary": "Missing AC-1 fixture", "edits": [], "bindings": []}),
     (LEGACY, ROLE_SCHEMAS["developer"], None),
 )
 
@@ -137,7 +141,7 @@ def main():
                 server.shutdown()
                 worker.join()
         print(f"Codex {version} passed. App-server schema, permissions, login required, "
-              "loopback legacy and scoped architect/developer exec, usage and HTTP 429. "
+              "loopback legacy, scoped architect/developer and final tester exec, usage and HTTP 429. "
               "No hosted model or account used.")
 
 

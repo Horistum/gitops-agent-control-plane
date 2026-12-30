@@ -73,6 +73,11 @@ def response_schema(payload):
     phase = payload["phase"]
     if payload.get("retrieval", {}).get("edit_protocol") == "regions/v1":
         return SCOPED_SCHEMAS[phase]
+    if phase in {"test_design", "tester"} and payload.get("retrieval", {}).get("final_test_turn"):
+        fields = dict(ROLE_SCHEMAS[phase]["properties"], verdict=enum("ready", "blocked"))
+        for key in ("requested_files", "requested_searches", "requested_facts"):
+            fields[key] = dict(fields[key], maxItems=0)
+        return obj(fields)
     return ROLE_SCHEMAS[phase]
 
 

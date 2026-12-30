@@ -183,7 +183,9 @@ class Controller:
         maximum = limits["context_bytes"]
         edit_context = {}
         if project:
-            retained, maximum = project_seeds(self.policy, task, phase, previous, retained)
+            retained, maximum = project_seeds(self.policy, task, phase, previous, retained,
+                                              repo=self.repo, objective=self.goal["objective"],
+                                              policy_hash=self.state["policy_hash"])
             from .project_edits import edit_context_for
             edit_context, retained, maximum = edit_context_for(self, phase, retained, maximum)
         paths, omitted = context_files(required, task.get("requested_files", []),
@@ -214,7 +216,7 @@ class Controller:
             from .change_review import add_review_context
             payload["memory"] = compact_memory(previous, sources)
             add_review_context(self, payload)
-            protect_delivery(self, payload)
+            protect_delivery(self, payload, previous)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")
         try:
@@ -232,11 +234,16 @@ class Controller:
             task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
+            if payload["retrieval"].get("final_test_turn"):
+                raise exc
             self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="model", phase=phase)
             return None
         output = normalize_role_output(result["result"])
         # Validate here too: alternative in-process adapters have no privileged bypass.
         from control_plane_core.schema import validate_instance
+        if (payload["retrieval"].get("final_test_turn") and isinstance(output, dict)
+                and output.get("verdict") == "need_context"):
+            raise context_limit(task, limits, "The final test turn cannot request more context")
         validate_instance(output, response_schema(payload))
         if phase == "discovery":
             task["last_result"] = {key: output[key] for key in ("verdict", "summary", "selected_item")}

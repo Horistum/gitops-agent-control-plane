@@ -91,7 +91,10 @@ def role_step(engine):
                      code="RISK_CEILING")
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     if output["verdict"] == "blocked":
-        engine.hold(output["summary"], kind="FAILED")
+        blocker = None
+        if phase in {"test_design", "tester"} and is_project(engine.state):
+            blocker = Closed(output["summary"], code="TEST_PROPOSAL_BLOCKED")
+        engine.hold(output["summary"], kind="FAILED", exc=blocker)
         return
     if output["verdict"] in {"fix", "replan"} or blocking:
         target = repair_target(phase, output["verdict"], output["findings"])

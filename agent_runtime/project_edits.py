@@ -172,7 +172,7 @@ def edit_context_for(engine, phase, retained, maximum):
             extra["editable_regions"] = regions
             maximum -= sum(len(row["content"].encode()) for row in regions)
         # Additional explicit reads still take precedence over speculative excerpts.
-        retained = region_sources(spans)
+        retained = region_sources(spans) + (retained if phase == "test_design" else [])
     return extra, retained, maximum
 
 
