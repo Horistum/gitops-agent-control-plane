@@ -90,8 +90,10 @@ jobs:
             test_recovery_operations test_owner_operations test_recovery_certification test_prompt_layout test_registry \
             test_discovery_recovery test_anthropic_adapter test_runtime_diagnostics test_operator_explain \
             test_agent_worker test_worker_adapter test_reverification control_plane_core.execution_conformance -v
-      - name: Check the actual Codex CLI contract without model credentials
+      - name: Verify both pinned Codex CLIs against a loopback Responses fixture
         run: |
-          npm install --global @openai/codex@0.153.4
-          python -S -c 'from agent_runtime.reasoning import Reasoning; print(Reasoning({"kind":"codex", "argv":["codex"]}).preflight())'
-          python -S -m agent_worker.capabilities --codex codex --expected-version 'codex-cli 0.153.4'
+          for version in 0.153.4 0.180.0; do
+            prefix="$RUNNER_TEMP/codex-$version"
+            npm install --prefix "$prefix" --ignore-scripts --no-fund --no-audit "@openai/codex@$version"
+            PATH="$prefix/node_modules/.bin:$PATH" python -S scripts/check_codex_cli.py "$version"
+          done

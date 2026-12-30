@@ -17,9 +17,11 @@ Usage: scripts/agentctl <command> [args...]
   doctor                 Check the provider and run original tests without generation
   run "goal"             Deliver a bounded change in a private local repository
   status | usage | history    Inspect runs, costs and next steps
+  limits | status --limits    Query current Codex limits without generation
   diff | approve | reject     Review and decide in the terminal
   resume | retry | replan | cancel    Continue or recover a run
        approve --full | retry --full   Include the full patch before confirmation
+       retry --wait            Wait for a local cooldown, then ask for consent
   export NEW_BRANCH      Bring a verified result into the product without switching
   run <start|resume|status|doctor|...>  Advanced controller with explicit inputs
   tour                   See one verified merge and one blocked edit offline
@@ -82,7 +84,7 @@ main() {
         *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
       esac
       ;;
-    status|usage|history|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
+    status|usage|limits|history|diff|approve|reject|resume|retry|replan|cancel|doctor|export)
       exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)

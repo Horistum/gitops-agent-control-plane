@@ -8,14 +8,16 @@ from pathlib import Path
 import sys
 
 from .controller import Controller
+from .codex_limits import read_limits
 from .diagnostics import safe_text
 from .doctor import diagnose
+from .formatting import table
 from .io import Closed
 from .planning import plan_table
 from .project import Project, export_result
-from .project_status import print_status, usage_table
+from .project_status import limit_rows, print_status, usage_table
 from .service import RunService
-from .store import Store
+from .store import Store, validate_authority
 from .terminal_review import decide, show_diff
 from .verification import Verification
 
@@ -64,6 +66,11 @@ def parser():
         sub = add(name, "Show state and next actions." if name == "status" else "Inspect model consumption.",
                   historical=True)
         sub.add_argument("--json", action="store_true", help="Print the original structured runtime projection")
+        if name == "status":
+            sub.add_argument("--limits", action="store_true",
+                             help="Also query current Codex account windows. May use the network, no generation.")
+    limits = add("limits", "Query the current run's Codex account windows without resuming or generating.")
+    limits.add_argument("--json", action="store_true", help="Print the bounded account observation as JSON")
     add("history", "List local runs for this checkout.")
     add("diff", "Show plan, findings, verification and candidate patch.", historical=True)
     for name, description in (
@@ -77,6 +84,9 @@ def parser():
         if name in {"approve", "retry"}:
             sub.add_argument("--full", action="store_true",
                              help="Include model summaries and the full candidate patch before confirmation.")
+        if name == "retry":
+            sub.add_argument("--wait", action="store_true",
+                             help="Wait for the local Codex cooldown before asking for explicit consent.")
     export = add("export", "Create a new local branch at a verified merge. Does not switch or push.",
                  historical=True)
     export.add_argument("branch", help="New local branch name")
@@ -172,11 +182,25 @@ def _execute(project, args):
             print(path.name, state["updated_at"], state["status"], repr(state["goal"]["objective"][:160]))
         return 0
     root = project.root(getattr(args, "run_id", None))
+    limits = None
+    if op == "limits" or (op == "status" and args.limits):
+        state = Store(root).state
+        validate_authority(state)
+        reasoning = state["policy"]["reasoning"]
+        if reasoning["kind"] == "codex" and Path(reasoning["codex_home"]).resolve().is_relative_to(project.product):
+            raise Closed("Codex account checks require a home outside the product checkout.")
+        limits = read_limits(reasoning)
+        if op == "limits":
+            print(json.dumps(limits) if args.json else table(limit_rows(limits)))
+            return 0 if limits["status"] == "available" else 2
     if op == "status":
         if args.json:
-            print(json.dumps(RunService(root).status()))
+            status = RunService(root).status()
+            if limits is not None:
+                status["codex_limits"] = limits
+            print(json.dumps(status))
         else:
-            print_status(root, historical=bool(args.run_id))
+            print_status(root, historical=bool(args.run_id), limits=limits)
     elif op == "usage":
         value = RunService(root).usage()
         print(json.dumps(value) if args.json else usage_table(value))
@@ -189,7 +213,7 @@ def _execute(project, args):
         print("Created local branch", args.branch, "at verified merge", merge)
         print("Working tree and current branch unchanged. Nothing pushed.")
     else:
-        return decide(root, op, full=getattr(args, "full", False))
+        return decide(root, op, full=getattr(args, "full", False), wait=getattr(args, "wait", False))
     return 0
 
 

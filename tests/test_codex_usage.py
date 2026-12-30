@@ -64,6 +64,29 @@ class CodexUsageTests(unittest.TestCase):
             self.assertEqual(Controller.resume(engine.root).tick()["phase"], "architect")
             self.assertEqual(dispatch.call_count, 1)
 
+    def test_recovered_stream_preserves_final_usage_and_inert_warning(self):
+        engine = self.start()
+        def reconnect(argv, **kwargs):
+            final = completed(argv, **kwargs)
+            final.stdout = (b'{"type":"error","message":"HTTP 429"}\n'
+                            b'{"type":"item.completed","item":{"type":"error","severity":"warning"}}\n'
+                            + final.stdout)
+            return final
+        with patch("agent_runtime.reasoning.run", side_effect=reconnect) as dispatch:
+            self.assertEqual(engine.tick()["phase"], "baseline")
+        dispatch.assert_called_once()
+        self.assertEqual(RunService(engine.root).usage()["reported_tokens"], PORTABLE)
+
+    def test_new_and_unknown_tool_families_stop_a_data_only_session(self):
+        client = Reasoning({"kind": "codex", "argv": ["codex"], "model": "",
+                            "codex_home": "/unused", "timeout": 30})
+        for name in ("tool_call", "image_generation", "unreviewed_item"):
+            item = {"type": "item.started", "item": {"type": name}}
+            with self.subTest(item=name), patch("agent_runtime.reasoning.run",
+                    return_value=subprocess.CompletedProcess([], 0, canonical(item), b"")):
+                with self.assertRaisesRegex(Closed, "Unexpected effect/tool"):
+                    client.execute({"phase": "discovery"})
+
     def test_legacy_receipt_survives_inspection_backup_and_restore_without_rewrite(self):
         engine = self.start()
         def legacy(payload):

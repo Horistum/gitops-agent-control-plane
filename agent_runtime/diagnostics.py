@@ -80,6 +80,9 @@ def recovery_steps(code, state):
     if code == "AUTHORITY_CHANGED":
         return ["Restore the exact authorized policy and goal snapshot, or prepare a separately authorized run. Do not rewrite its hash."]
     if code == "RUNTIME_CHANGED":
+        if pending:
+            return ["Use the original controller to inspect and resolve this pending effect. "
+                    "An upgrade is unavailable until it is resolved."]
         steps = ["Pause this run with the installed controller; pause does not accept the new runtime."] if not state.get("paused") else []
         return steps + ["Resolve pending effects using the original runtime, if present. Then use upgrade at a quiescent boundary.",
                         "Upgrade requires no active task, or --suspend for an eligible unchanged held attempt. Continue only after the upgrade succeeds."]
@@ -196,15 +199,21 @@ def record(root, state, **kwargs):
     return value
 
 
+def runtime_mismatch(state, current_hash):
+    message = ("Runtime changed. Use the original controller to resolve the pending effect before any upgrade."
+               if state.get("pending") else "Runtime changed. Pause before an explicit quiescent upgrade.")
+    return Closed(message, code="RUNTIME_CHANGED",
+                  details={"saved_runtime_hash": state.get("runtime_hash"), "current_runtime_hash": current_hash})
+
+
 def current_diagnostic(state):
     """Read-only observation, including drift before Controller can be built."""
     from .store import authority_hash, runtime_fingerprint
     if state.get("policy_hash") != authority_hash(state.get("policy"), state.get("goal"),
                                                   state.get("external_budget", False)):
         exc = Closed("Saved authority snapshot changed", code="AUTHORITY_CHANGED")
-    elif state.get("runtime_hash") != runtime_fingerprint():
-        exc = Closed("Runtime changed; pause, then use the explicit quiescent upgrade command", code="RUNTIME_CHANGED",
-                     details={"saved_runtime_hash": state.get("runtime_hash"), "current_runtime_hash": runtime_fingerprint()})
+    elif state.get("runtime_hash") != (current_hash := runtime_fingerprint()):
+        exc = runtime_mismatch(state, current_hash)
     else:
         return state.get("diagnostic")
     value = describe(state, exc=exc, operation="observe")

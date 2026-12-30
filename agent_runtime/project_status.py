@@ -72,6 +72,8 @@ def _next(state, decision, actions, root):
     if state["status"] == "CANCELLED":
         return "agentctl run 'new goal'"
     code = (decision["diagnostic"] or {}).get("code")
+    if code == "RUNTIME_CHANGED" and decision["pending_effect"]:
+        return "Use the original agentctl status and review the pending effect there."
     if code in {"AUTHORITY_CHANGED", "RUNTIME_CHANGED"}:
         return "agent-control explain --state " + shlex.quote(str(root))
     if state["paused"] and "continue" in enabled:
@@ -85,7 +87,7 @@ def _next(state, decision, actions, root):
     if enabled.intersection({"reconcile-effect", "retry-effect", "reverify", "reconcile", "continue"}):
         commands.append("agentctl retry")
     elif any(a["id"] == "retry-effect" and "cooldown" in a["condition"] for a in actions):
-        commands.append("agentctl retry after cooldown (possible additional charge)")
+        commands.append("agentctl retry --wait (explicit consent, possible additional charge)")
     if "replan" in enabled and code != "TOKEN_BUDGET_EXHAUSTED":
         from .planning import replan_minimum
         if state["model_calls"] + replan_minimum(state) <= state["policy"]["limits"]["model_calls"]:
@@ -95,7 +97,53 @@ def _next(state, decision, actions, root):
     return "  |  ".join(commands) or "Inspect this run with agent-control explain --state <run-directory>"
 
 
-def print_status(root, *, historical=False):
+def _local_time(timestamp):
+    try:
+        return datetime.fromtimestamp(timestamp, timezone.utc).astimezone().isoformat(timespec="seconds")
+    except (ValueError, OverflowError, OSError):
+        return "unavailable"
+
+
+def limit_rows(limits):
+    """Current account observations are independent of run admission and past failures."""
+    status = limits["status"]
+    if status != "available":
+        return [("Codex limits", f"{status}. Check /status in Codex CLI with the same account.")]
+    rows = [("Codex account", "Current observation. Request success is not guaranteed.")]
+    allowed = limits["ordinary_usage_allowed"]
+    rows.append(("Ordinary usage allowed", "unknown" if allowed is None else allowed))
+    for window in limits["windows"]:
+        minutes = window["window_minutes"]
+        duration = {300: "5h", 10080: "7d"}.get(minutes, f"{minutes} min" if minutes else "duration unknown")
+        reset = window["resets_at"]
+        when = _local_time(reset) if reset is not None else "unknown"
+        rows.append((f"Codex {window['name']} ({duration})",
+                     f"{100 - window['used_percent']}% left | reset {when}"))
+    if limits["reached"]:
+        rows.append(("Limit reported", limits["reached"]))
+    return rows
+
+
+def _provider_rows(details):
+    rows = []
+    if details.get("source") and details.get("evidence"):
+        evidence = {"structured": "structured field", "http_message": "HTTP in CLI message",
+                    "inferred": "text inference", "none": "cause unknown"}.get(details["evidence"], "unknown")
+        rows.append(("Codex diagnostic", f"{details['source']} | {evidence}"))
+        if details.get("http_status"):
+            rows.append(("Reported HTTP status", details["http_status"]))
+        if details.get("provider_code"):
+            rows.append(("Provider code", details["provider_code"]))
+        if details.get("retry_hint_seconds"):
+            rows.append(("Bounded retry hint", f"{details['retry_hint_seconds']} seconds"))
+    if details.get("category") == "RATE_LIMIT":
+        reason = {"quota": "Usage or quota limit indicated.", "rate": "Request rate limit indicated."}
+        rows.append(("Provider", reason.get(details.get("limit_kind"), "Limit type unknown.") +
+                     " Check agentctl limits. Local cooldown expiry does not establish quota renewal."))
+    return rows
+
+
+def print_status(root, *, historical=False, limits=None):
     store = Store(root)
     state = store.state
     decision = decision_document(state)
@@ -113,13 +161,19 @@ def print_status(root, *, historical=False):
     if diagnostic or state.get("reason"):
         rows.append(("Stop", diagnostic.get("code")))
         rows.append(("Reason", diagnostic.get("message") or state.get("reason")))
-    if diagnostic.get("details", {}).get("category") == "RATE_LIMIT":
-        rows.append(("Provider", "Rate limited. The retry time is a local minimum, quota is unknown."))
-    for name, value in (("Provider", diagnostic.get("details", {})),
+    if diagnostic.get("code") == "RUNTIME_CHANGED" and decision["pending_effect"]:
+        # Report the saved hold separately. It cannot authorize action by this runtime.
+        diagnostic = state.get("diagnostic") or {}
+        rows.append(("Saved stop", diagnostic.get("code")))
+        rows.append(("Saved reason", diagnostic.get("message") or state.get("reason")))
+    details = diagnostic.get("details", {})
+    if state["policy"]["reasoning"]["kind"] == "codex":
+        rows.extend(_provider_rows(details))
+    for name, value in (("Local", details),
                         ("Recovery", state.get("technical_recovery") or {})):
         deadline = value.get("retry_at") or value.get("next_attempt")
         if type(deadline) in (float, int):
-            rows.append((name + " retry after", datetime.fromtimestamp(deadline, timezone.utc).astimezone()))
+            rows.append((name + " retry after", _local_time(deadline)))
     try:
         report = usage_report(store)
         rows.extend(_accounting(report))
@@ -128,6 +182,8 @@ def print_status(root, *, historical=False):
             rows.append(("Token admission", f"{budget['charged']} / {budget['limit']}"))
     except (Closed, ValueError, OSError) as exc:
         rows.append(("Usage unavailable", exc))
+    if limits is not None:
+        rows.extend(limit_rows(limits))
     print(table(rows))
     if historical:
         print("Retained run. Use --run-id", root.name, "when inspecting or exporting this result.")

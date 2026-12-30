@@ -25,7 +25,9 @@ class CodexDiagnosticTests(unittest.TestCase):
                 event["debug"] = "PRIVATE_PAYLOAD"
                 data = b"not-json\n" + json.dumps(event).encode()
                 result = codex_failure(data, b"PRIVATE_STDERR\nRetry-After: 11")
-                self.assertEqual(result, {"category": "RATE_LIMIT", "retry_after": 84})
+                self.assertEqual((result["category"], result["retry_after"]), ("RATE_LIMIT", 84))
+                self.assertEqual(result["source"], event["type"])
+                self.assertNotIn("PRIVATE", json.dumps(result))
 
     def test_stderr_and_bounded_retry_after(self):
         for text, expected in (("4", 4), ("0", None), ("00" * 5000 + "8", 8),
@@ -40,17 +42,66 @@ class CodexDiagnosticTests(unittest.TestCase):
                 b'{"type":"item.completed","item":{"text":"HTTP 429 Retry-After: 55"}}\n'
                 b'{"type":"turn.failed","error":{"metadata":{"message":"rate limited"}}}\n'
                 + b"[" * 2000 + b"\n" + b"8" * 6000)
-        self.assertEqual(codex_failure(data, b"\xff"), {"category": "UNKNOWN"})
+        self.assertEqual(codex_failure(data, b"\xff"),
+                         {"category": "UNKNOWN", "source": "turn.failed", "evidence": "none"})
 
     def test_distinct_failures_do_not_imply_rate_limit(self):
         self.assertEqual(codex_failure(b"", b"HTTP 503\nRetry-After: 429"),
-                         {"category": "SERVER", "retry_after": 429})
+                         {"category": "SERVER", "retry_after": 429, "source": "stderr",
+                          "http_status": 503, "evidence": "http_message"})
         for message, category in ((b"HTTP 401", "AUTH"), (b"dns error", "NETWORK"),
                                   (b"timed out", "TIMEOUT"), (b"HTTP 503", "SERVER"),
                                   (b"context_length_exceeded", "CONTEXT_LIMIT"),
                                   (b"unrecognized", "UNKNOWN")):
             with self.subTest(message=message):
-                self.assertEqual(codex_failure(b"", message), {"category": category})
+                result = codex_failure(b"", message)
+                self.assertEqual(result["category"], category)
+                self.assertEqual(result["source"], "stderr")
+                self.assertNotIn("limit_kind", result)
+                self.assertNotIn("retry_after", result)
+                if message.startswith(b"HTTP"):
+                    self.assertEqual(result["http_status"], int(message.split()[1]))
+                    self.assertEqual(result["evidence"], "http_message")
+                else:
+                    self.assertEqual(result["evidence"], "none" if category == "UNKNOWN" else "inferred")
+
+    def test_explicit_http_does_not_identify_which_limit_was_hit(self):
+        prefix = "exceeded retry limit, last status: 429 Too Many Requests"
+        for suffix in ("", ". Try again later. If this keeps happening, check your provider's rate limits."):
+            message = prefix + suffix
+            data = json.dumps({"type": "turn.failed", "error": {"message": message}}).encode()
+            self.assertEqual(codex_failure(data, b"warning: rate_limit_exceeded"),
+                             {"source": "turn.failed", "category": "RATE_LIMIT", "http_status": 429,
+                              "limit_kind": "unspecified", "evidence": "http_message"})
+
+    def test_machine_fields_outrank_messages_and_generic_error_types(self):
+        for key in ("status", "status_code", "statusCode", "http_status"):
+            error = {key: "429", "code": "insufficient_quota", "type": "rate_limit_exceeded",
+                     "message": "PRIVATE. HTTP 401", "headers": {"Authorization": "PRIVATE"}}
+            result = codex_failure(json.dumps({"type": "turn.failed", "error": error}).encode(), b"")
+            self.assertEqual(result, {"category": "RATE_LIMIT", "source": "turn.failed",
+                                      "provider_code": "insufficient_quota", "limit_kind": "quota",
+                                      "http_status": 429, "evidence": "structured"})
+        for code, expected in (("rate_limit_exceeded", "rate"), ("usage_limit_reached", "quota")):
+            data = json.dumps({"type": "error", "code": code, "message": "PRIVATE"}).encode()
+            self.assertEqual(codex_failure(data, b"")["limit_kind"], expected)
+        self.assertEqual(codex_failure(b'{"type":"error","status":429,"message":"quota exhausted"}',
+                                       b"")["limit_kind"], "unspecified")
+        self.assertEqual(codex_failure(b"", b"You've hit your usage limit."),
+                         {"source": "stderr", "category": "RATE_LIMIT", "limit_kind": "quota",
+                          "evidence": "inferred"})
+
+    def test_reconnect_errors_and_informational_numbers_cannot_override_the_final_result(self):
+        early = b'{"type":"error","message":"HTTP 429 Retry-After: 500"}\n'
+        end = b'{"type":"turn.failed","error":{"status_code":401,"message":"quota exceeded"}}'
+        self.assertEqual(codex_failure(early + end, b"rate_limit_exceeded"),
+                         {"source": "turn.failed", "evidence": "structured", "category": "AUTH",
+                          "http_status": 401})
+        self.assertEqual(codex_failure(early + b'{"type":"turn.completed"}', b"")["category"], "UNKNOWN")
+        for text in (b"review rate limits at https://example.invalid", b"429 records", b"line 429",
+                     b"usage limit: 500", b"HTTP 400: unknown field rate_limit_exceeded"):
+            with self.subTest(message=text):
+                self.assertEqual(codex_failure(b"", text)["category"], "UNKNOWN")
 
 
 class CooldownTests(unittest.TestCase):
@@ -77,6 +128,7 @@ class CooldownTests(unittest.TestCase):
                     client.execute({"phase": "discovery"})
                 diagnostic = describe(exc=caught.exception)
                 self.assertEqual(diagnostic["details"]["category"], "RATE_LIMIT")
+                self.assertEqual(diagnostic["details"]["retry_hint_seconds"], 122)
                 self.assertEqual(caught.exception.retry_after, 122)
                 self.assertNotIn("PRIVATE_", json.dumps(diagnostic))
                 with self.assertRaises(Closed):

@@ -237,7 +237,8 @@ class Reasoning:
                     "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only", "--json",
                     "--output-schema", str(schema_path), "--output-last-message", str(output_path),
                     "-c", 'forced_login_method="chatgpt"', "-c", 'model_provider="openai"',
-                    "-c", 'approval_policy="never"', "-c", "features.shell_tool=false",
+                    "-c", 'approval_policy="never"', "-c", "project_doc_max_bytes=0",
+                    "-c", "features.shell_tool=false",
                     "-c", "features.unified_exec=false", "-c", "features.multi_agent=false",
                     "-c", 'web_search="disabled"', "-c", "hide_agent_reasoning=true"]
                 if self.config["model"]:
@@ -246,16 +247,29 @@ class Reasoning:
                              timeout=self.config["timeout"], check=False)
                 if result.returncode:
                     raise self._codex_failure(result)
-                complete, usage = False, {}
+                complete, error, usage = False, False, {}
                 for line in result.stdout.splitlines():
                     event = loads(line)
-                    kind = event.get("item", {}).get("type")
-                    if kind in {"command_execution", "file_change", "mcp_tool_call", "web_search", "collab_tool_call"}:
-                        raise Closed("Unexpected effect/tool in data-only Codex session")
-                    if event.get("type") in {"error", "turn.failed"}:
+                    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                        raise Closed("Malformed Codex event")
+                    if "item" in event or event["type"].startswith("item."):
+                        item = event.get("item")
+                        # Both supported CLIs use error items for non-fatal warnings.
+                        # Unknown tool families must not silently become data.
+                        if not isinstance(item, dict) or item.get("type") not in (
+                                "agent_message", "reasoning", "todo_list", "error"):
+                            raise Closed("Unexpected effect/tool in data-only Codex session")
+                    if event["type"] == "turn.failed":
                         raise self._codex_failure(result)
-                    if event.get("type") == "turn.completed":
+                    if event["type"] == "error":
+                        error = True
+                    if event["type"] == "turn.completed":
+                        if complete:
+                            raise Closed("Multiple completed turns in a single Codex request")
                         complete, usage = True, event.get("usage", {})
+                        error = False  # A reconnect can precede a successful turn.
+                if error:
+                    raise self._codex_failure(result)
                 if not complete or not output_path.is_file():
                     raise Closed("Codex produced no completed structured turn")
                 try:
@@ -279,9 +293,13 @@ class Reasoning:
         # Error events often carry the only useful hint. Neither raw stream
         # belongs in durable diagnostics, even for an unknown failure.
         hint = codex_failure(result.stdout, result.stderr)
+        if "retry_after" in hint:
+            hint["retry_hint_seconds"] = hint["retry_after"]
         delay = self.cooldown.failed(hint) if self.cooldown is not None else hint.get("retry_after", 0)
         if self.cooldown is not None and delay:
-            hint.update(self.cooldown.active() or {})
+            timer = self.cooldown.active()
+            if timer:
+                hint.update(retry_after=timer["retry_after"], retry_at=timer["retry_at"])
         return Unavailable(f"Codex failed (exit {result.returncode}, {hint['category']})",
                            code="PROVIDER_COMMAND_FAILED", retry_after=delay,
                            details=dict(hint, exit_code=result.returncode))

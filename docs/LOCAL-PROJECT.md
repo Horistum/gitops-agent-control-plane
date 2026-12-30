@@ -166,6 +166,64 @@ Use `--provider-policy /path/to/profile.json` instead of the Codex and image
 flags for an [adapter profile](PROJECT-SETUP.md) with a readiness handshake.
 Only the reasoning settings and pinned image are imported.
 
+## Check a Codex limit
+
+`agentctl status` and `agentctl usage` stay local. For the direct Codex adapter
+choose one of the following from the product directory.
+
+```bash
+agentctl limits
+agentctl status --limits
+agentctl status --limits --json
+```
+
+These explicit checks can contact the provider through the installed Codex
+app-server using the run's saved Codex home. They issue `account/rateLimits/read`
+without a thread, a model turn or product context. They never write the run,
+reserve a call, change the cooldown or authorize a retry. The CLI may maintain
+its own authentication state and caches. A historical run uses its saved
+home and reports the **current** account there. The observation cannot identify
+the cause of a past failure.
+
+- Each supplied window shows the percentage left, duration if known and local
+  reset time if known. JSON includes used percentages and Unix reset seconds.
+  The ordinary-usage flag is unknown unless the provider supplies it explicitly.
+  Even a high remaining percentage cannot guarantee that the next request will pass.
+- `agentctl limits --json` returns the observation alone. Exit 0 means an
+  observation was available, even if it reports a restriction. Exit 2 means
+  unavailable. With `status --limits` an unavailable observation leaves local
+  status usable. Only the opt-in JSON view adds `codex_limits`.
+- Use the default `codex` command on a trusted PATH and an owner-controlled
+  Codex home outside the product. Custom commands and workers are unsupported.
+  Unreviewed configuration such as hooks, alternate providers or MCP servers
+  stops the check. For `unsafe_home`, keep the safeguards in place and use
+  `/status` in the trusted interactive CLI for that account. For
+  `login_required`, check `codex login status` with the same `CODEX_HOME`.
+
+On failure the direct adapter reports the terminal event, the last unresolved
+error or a stderr classification. It labels structured fields, HTTP status
+in a CLI message and weaker text inferences separately. A bare HTTP 429 leaves
+the type of limit unknown. Only recognized provider codes, numeric status,
+bounded delay and fixed diagnostic labels are retained from error output.
+The local retry time uses the run's backoff and any supported retry hint,
+bounded to one hour. This time is independent of account reset times.
+
+For an uncertain dispatched call, inspect the pending effect and budget.
+`agentctl retry --wait` can wait through the local cooldown, recheck the
+decision and ask for confirmation. Ctrl+C during the wait or Enter at the
+prompt leaves the run alone. A changed decision stops the command. A saved
+receipt calls for `reconcile-effect`. Without it, `retry-effect` retires the
+uncertain request and permits a potentially billable replacement. The old
+reservation remains charged. Only a separate `agentctl resume --one` advances
+one step. Stop and inspect the new status before continuing.
+
+If an earlier controller owns a pending effect, keep using that controller
+for all decisions and execution. From the product directory you may run
+`/path/to/new/controller/scripts/agentctl limits` to check the account.
+Seeing `RUNTIME_CHANGED` in a newer status view does not change the stored
+hold. Resolve the pending effect with the original controller before
+considering any upgrade. Never rewrite a runtime hash or edit a receipt.
+
 ## Recover and continue
 
 | What you see | Owner action |

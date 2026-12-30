@@ -13,6 +13,7 @@ from unittest.mock import patch
 from agent_runtime.io import atomic_json, read_json
 from agent_runtime.project import Project
 from agent_runtime.project_cli import main
+from agent_runtime.service import RunService
 from agent_runtime.store import Store
 from agent_runtime.verification import Verification
 from runtime_support import ROOT, build_product, policy
@@ -76,6 +77,117 @@ class ProjectTests(unittest.TestCase):
             mock = patch.object(Verification, name, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    def blocked_codex(self):
+        self.isolated_test_peer()
+        home = self.root / "codex"
+        home.mkdir(mode=0o700)
+        # Exercise the normal executable check even when CI has no Codex installed.
+        (self.root / "codex-bin").mkdir()
+        (self.root / "codex-bin" / "codex").symlink_to(sys.executable)
+        self.enterContext(patch.dict(os.environ, PATH=str(self.root / "codex-bin") + os.pathsep + os.environ["PATH"]))
+        self.invoke("init", "--allow", "app.py", "--image", IMAGE, "--codex-home", str(home),
+                    "--tokens", "320000")
+        _, head, config, goal, _ = self.project.inputs("Return two")
+        with patch("agent_runtime.reasoning.Reasoning.preflight"):
+            engine = self.project.start(config, goal, head)
+        error = {"status_code": 429, "message": "PRIVATE_CLI_BODY", "retry_after": 240}
+        event = json.dumps({"type": "turn.failed", "error": error}).encode()
+        with patch("agent_runtime.reasoning.run", return_value=subprocess.CompletedProcess(
+                [], 1, event, b"PRIVATE_CLI_STDERR")) as provider:
+            self.assertEqual(engine.tick()["status"], "BLOCKED_POLICY")
+            provider.assert_called_once()
+        return self.project.root()
+
+    def test_limit_observation_is_opt_in_separate_from_local_admission_and_private(self):
+        root = self.blocked_codex()
+
+        def snapshot():
+            return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        self.assertFalse(any(b"PRIVATE_CLI" in data for data in before.values()))
+        observation = {"status": "available", "ordinary_usage_allowed": None, "reached": None,
+                       "windows": [{"name": "secondary", "used_percent": 10, "window_minutes": 10080,
+                                    "resets_at": 1800000000}]}
+        with patch("agent_runtime.project_cli.read_limits", return_value=observation) as query, \
+                patch("agent_runtime.reasoning.run") as provider:
+            local = json.loads(self.invoke("status", "--json"))
+            self.assertNotIn("codex_limits", local)
+            text = self.invoke("status")
+            for part in ("turn.failed | structured field", "429", "Limit type unknown", "Local retry after",
+                         "Bounded retry hint", "240 seconds", "retry --wait"):
+                self.assertIn(part, text)
+            self.assertNotIn("PRIVATE_CLI", text)
+            self.assertIn("Unknown outcomes", self.invoke("usage"))
+            query.assert_not_called()
+            self.assertEqual(json.loads(self.invoke("status", "--limits", "--json")),
+                             dict(local, codex_limits=observation))
+            text = self.invoke("status", "--limits")
+            self.assertIn("Codex secondary (7d)", text)
+            self.assertIn("90% left", text)
+            self.assertIn("Token admission", text)
+            self.assertIn("Limit type unknown", text)
+            self.assertEqual(json.loads(self.invoke("limits", "--json")), observation)
+            query.return_value = {"status": "timeout"}
+            self.assertIn("timeout", self.invoke("limits", expected=2))
+            self.assertIn("BLOCKED_POLICY", self.invoke("status", "--limits"))
+            provider.assert_not_called()
+        self.assertEqual(snapshot(), before)
+
+    def test_limits_observes_older_runs_but_rejects_changed_authority(self):
+        root = self.blocked_codex()
+        path = root / "state.json"
+        state = read_json(path)
+        state["runtime_hash"] = "0" * 64
+        atomic_json(path, state)
+        before = path.read_bytes()
+        text = self.invoke("status")
+        for part in ("RUNTIME_CHANGED", "Saved stop", "MODEL_OUTCOME_UNKNOWN", "Local retry after",
+                     "original agentctl status"):
+            self.assertIn(part, text)
+        self.assertNotIn("retry --wait", text)
+        self.assertIsNone(RunService(root).explain()["next_action"])
+        with patch("agent_runtime.project_cli.read_limits", return_value={"status": "login_required"}) as query:
+            self.assertIn("login_required", self.invoke("limits", expected=2))
+            self.assertEqual(path.read_bytes(), before)
+            state["policy"]["reasoning"]["codex_home"] += "-changed"
+            atomic_json(path, state)
+            self.assertIn("authority", self.invoke("limits", expected=2).lower())
+            query.assert_called_once()
+
+    def test_wait_rechecks_the_decision_and_never_automatically_replaces_a_call(self):
+        from agent_runtime.cooldown import COOLDOWN_FILE
+        root = self.blocked_codex()
+        state = (root / "state.json").read_bytes()
+
+        def elapsed(seconds):
+            self.assertTrue(0 < seconds <= 240)
+            atomic_json(root / COOLDOWN_FILE, {"retry_at": 0, "strikes": 1})
+
+        with patch("agent_runtime.terminal_review.time.sleep") as sleep, patch("agent_runtime.reasoning.run") as call:
+            self.assertIn("cooldown", self.invoke("retry", expected=2))
+            sleep.assert_not_called()
+            sleep.side_effect = KeyboardInterrupt
+            self.assertIn("Stopped", self.invoke("retry", "--wait", expected=130))
+            self.assertEqual((root / "state.json").read_bytes(), state)
+            sleep.side_effect = elapsed
+            self.assertIn("No action taken", self.invoke("retry", "--wait"))
+            self.assertEqual((root / "state.json").read_bytes(), state)
+            self.assertIn("Recorded retry-effect", self.invoke("retry", "--wait", answer="retry-effect"))
+            self.assertEqual(sleep.call_count, 2)
+            call.assert_not_called()
+        self.assertEqual(json.loads(self.invoke("usage", "--json"))["unknown_outcomes"], 1)
+
+    def test_wait_stops_on_concurrent_owner_action(self):
+        from agent_runtime.actions import action
+        root = self.blocked_codex()
+        with patch("agent_runtime.terminal_review.time.sleep", side_effect=lambda _: action(root, "pause")), \
+                patch("agent_runtime.reasoning.run") as dispatch:
+            text = self.invoke("retry", "--wait", answer="retry-effect", expected=2)
+            self.assertIn("Decision changed", text)
+            self.assertTrue(Store(root).state["paused"])
+            dispatch.assert_not_called()
 
     def test_end_to_end_and_historical_export_with_unchanged_source(self):
         self.isolated_test_peer()

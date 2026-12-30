@@ -11,14 +11,34 @@ from .io import Closed, atomic_json, loads, read_json
 
 COOLDOWN_FILE = "codex-cooldown.json"
 _MAX_WAIT = 3600
-# Match error diagnostics only. A model can write arbitrary text in its reply.
+# Only values in these maps may be copied from an error into a diagnostic.
+_CODES = {
+    "insufficient_quota": "RATE_LIMIT", "usage_limit_reached": "RATE_LIMIT",
+    "quota_exceeded": "RATE_LIMIT", "billing_hard_limit_reached": "RATE_LIMIT",
+    "rate_limit_exceeded": "RATE_LIMIT", "rate_limit_reached": "RATE_LIMIT",
+    "too_many_requests": "RATE_LIMIT", "rate_limited": "RATE_LIMIT",
+    "invalid_api_key": "AUTH", "authentication_error": "AUTH", "unauthorized": "AUTH",
+    "forbidden": "AUTH", "context_length_exceeded": "CONTEXT_LIMIT",
+    "request_timeout": "TIMEOUT", "timeout": "TIMEOUT",
+    "server_error": "SERVER", "internal_server_error": "SERVER",
+}
+_QUOTA_CODES = {"insufficient_quota", "usage_limit_reached", "quota_exceeded", "billing_hard_limit_reached"}
+_STATUS = {401: "AUTH", 403: "AUTH", 408: "TIMEOUT", 429: "RATE_LIMIT",
+           500: "SERVER", 502: "SERVER", 503: "SERVER", 504: "SERVER"}
+# exec --json often supplies only a message, even inside turn.failed.
+# Do not match incidental numbers, help text or a reminder to check limits.
+_HTTP = re.compile(r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?: error)?|(?:last |http )?status(?: code)?)"
+                   r"\s*[:=]?\s*(\d{3})\b|\b(429)\s+too many requests\b", re.I)
+_QUOTA = re.compile(r"\b(?:insufficient_quota|quota_exceeded|usage_limit_reached|"
+                    r"(?:hit|reached|exceeded) (?:your |the )?(?:usage limit|quota)|"
+                    r"(?:usage limit|quota) (?:reached|exceeded|exhausted))\b", re.I)
+_RATE = re.compile(r"\b(?:too many requests|rate[ _-]?limit(?:ed|ing|[ _-](?:exceeded|reached|hit)))\b", re.I)
 _SIGNALS = (
-    ("RATE_LIMIT", r"429|too many requests|(?:rate|usage)[ _-]?limits?(?:[ _-]?(?:exceeded|reached|hit|ed|ing))?|insufficient_quota"),
-    ("AUTH", r"401|403|unauthorized|forbidden|authentication(?:_error)?|invalid_api_key|not logged in"),
+    ("AUTH", r"unauthorized|forbidden|authentication(?:_error)?|invalid_api_key|not logged in"),
     ("CONTEXT_LIMIT", r"context_length_exceeded|context (?:window|length) exceeded"),
     ("TIMEOUT", r"timeout|timed out|deadline exceeded"),
     ("NETWORK", r"connection (?:refused|reset|closed)|network is unreachable|dns error"),
-    ("SERVER", r"50[0234]|service unavailable|internal server error"),
+    ("SERVER", r"service unavailable|internal server error"),
 )
 _PATTERNS = [(name, re.compile(r"\b(?:" + pattern + r")\b", re.I)) for name, pattern in _SIGNALS]
 _RETRY = re.compile(r"""\bretry[-_]after["']?\s*[:=]\s*["']?([0-9]+)(?=["'\s,;}]|$)""", re.I)
@@ -32,38 +52,96 @@ def _delay(value):
     return 0
 
 
-def _error_fields(error, depth=0):
-    """Support flat error events and nested turn.failed errors and headers."""
-    if isinstance(error, str):
-        yield error
-    elif isinstance(error, dict) and depth < 4:
-        for key, value in error.items():
-            name = key.lower().replace("-", "_")
-            if name in {"error", "headers"}:
-                yield from _error_fields(value, depth + 1)
-            elif name in {"message", "code", "status", "status_code", "type"} and type(value) in (str, int):
-                yield str(value)
-            elif name == "retry_after":
-                yield f"retry-after: {_delay(value)}"
+def _fields(error):
+    """Inspect only the error chain. Ignore telemetry, IDs, URLs and tool output."""
+    status = code = error_type = None
+    delay = 0
+    messages = []
+    for _ in range(4):
+        if isinstance(error, str):
+            messages.append(error)
+            break
+        if not isinstance(error, dict):
+            break
+        for key in ("type", "code", "status", "status-code", "statusCode", "status_code",
+                    "httpStatus", "http_status", "http_status_code"):
+            value = error.get(key)
+            if key in ("code", "type") and isinstance(value, str) and value.lower() in _CODES:
+                if key == "code":
+                    code = value.lower()
+                else:
+                    error_type = value.lower()
+            elif key != "type" and type(value) in (str, int) and re.fullmatch("[45][0-9]{2}", str(value)):
+                status = int(value)
+        if isinstance(error.get("message"), str):
+            messages.append(error["message"])
+        headers = error.get("headers")
+        for fields in (error, headers if isinstance(headers, dict) else {}):
+            for key, value in fields.items():
+                if key.lower().replace("-", "_") in ("retry_after", "retry_after_seconds"):
+                    delay = max(delay, _delay(value))
+        error = error.get("error")
+
+    message = "\n".join(messages)
+    for match in _RETRY.finditer(message):
+        delay = max(delay, _delay(match[1]))
+    return status, code or error_type, delay, _RETRY.sub("", message)
+
+
+def _classify(source, error):
+    """Use machine fields first, then explicit HTTP text, then a qualified hint."""
+    status, code, delay, message = _fields(error)
+    detail = {"source": source, "evidence": "structured"}
+    if status is not None:
+        detail["http_status"] = status
+    if code and (status not in _STATUS or _STATUS[status] == _CODES[code]):
+        detail["provider_code"] = code
+        category = _CODES[code]
+    elif status is not None:
+        category = _STATUS.get(status, "UNKNOWN")
+    else:
+        http = _HTTP.search(message)
+        if http and 400 <= int(http[1] or http[2]) <= 599:
+            status = int(http[1] or http[2])
+            detail.update(http_status=status, evidence="http_message")
+            category = _STATUS.get(status, "UNKNOWN")
+        else:
+            category = next((name for name, pattern in _PATTERNS if pattern.search(message)), "UNKNOWN")
+            if category == "UNKNOWN" and (_QUOTA.search(message) or _RATE.search(message)):
+                category = "RATE_LIMIT"
+            detail["evidence"] = "inferred" if category != "UNKNOWN" else "none"
+    if category == "RATE_LIMIT":
+        # HTTP 429 by itself says nothing about weekly plan usage.
+        kind = "unspecified"
+        if detail.get("provider_code") in _QUOTA_CODES or (detail["evidence"] == "inferred" and _QUOTA.search(message)):
+            kind = "quota"
+        elif detail.get("provider_code") in ("rate_limit_exceeded", "rate_limit_reached", "rate_limited"):
+            kind = "rate"
+        detail["limit_kind"] = kind
+    if delay:
+        detail["retry_after"] = delay
+    return dict(detail, category=category)
 
 
 def codex_failure(stdout: bytes, stderr: bytes) -> dict:
-    """Reduce bounded CLI output to a fixed category and optional delay in seconds."""
-    messages = [stderr.decode("utf-8", "replace")]
+    """Never use model content or a stale reconnect error as the final diagnosis."""
+    terminal = last_error = None
     for line in stdout.splitlines():
         try:
             event = loads(line)
         except (ValueError, RecursionError, Closed):
             continue
-        if isinstance(event, dict) and event.get("type") in ("error", "turn.failed"):
-            messages.extend(_error_fields(event))
-    text = "\n".join(messages)
-    # A numeric Retry-After (for example 429 seconds after HTTP 503) is
-    # independent of the status. Classify the error without header values.
-    message = _RETRY.sub("", text)
-    category = next((name for name, pattern in _PATTERNS if pattern.search(message)), "UNKNOWN")
-    delay = max((_delay(match[1]) for match in _RETRY.finditer(text)), default=0)
-    return {"category": category, **({"retry_after": delay} if delay else {})}
+        if isinstance(event, dict):
+            if event.get("type") == "turn.failed":
+                terminal = event
+            elif event.get("type") == "error":
+                last_error = event
+            elif event.get("type") == "turn.completed":
+                last_error = None
+    event = terminal or last_error
+    if event:
+        return _classify(event["type"], event)
+    return _classify("stderr" if stderr else "none", stderr.decode("utf-8", "replace"))
 
 
 class CooldownActive(Closed):

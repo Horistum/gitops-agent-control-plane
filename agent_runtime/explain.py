@@ -212,7 +212,8 @@ def action_guidance(store, decision):
 
     preferred = None
     if code == "RUNTIME_CHANGED":
-        preferred = "upgrade" if state["paused"] else "pause"
+        if not pending:
+            preferred = "upgrade" if state["paused"] else "pause"
     elif state["status"] not in TERMINAL and code != "AUTHORITY_CHANGED":
         if technical_continue:
             preferred = "continue"

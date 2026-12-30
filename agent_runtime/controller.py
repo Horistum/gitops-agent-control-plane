@@ -20,7 +20,7 @@ from .io import Closed, ExternalPending, Unavailable, canonical, locked, read_js
 from .reasoning import Reasoning
 from .store import Store, authority_hash, runtime_fingerprint, validate_authority
 from .token_budget import TokenBudget
-from .diagnostics import record, safe_text
+from .diagnostics import record, runtime_mismatch, safe_text
 from .verification import ObservationRejected, Verification
 
 
@@ -44,9 +44,9 @@ class Controller:
         self.store = Store(self.root)
         self.policy, self.goal = self.store.state["policy"], self.store.state["goal"]
         validate_authority(self.store.state)
-        if self.store.state["runtime_hash"] != runtime_fingerprint():
-            raise Closed("Runtime changed; use the explicit quiescent upgrade command", code="RUNTIME_CHANGED",
-                         details={"saved_runtime_hash": self.state["runtime_hash"], "current_runtime_hash": runtime_fingerprint()})
+        current_hash = runtime_fingerprint()
+        if self.store.state["runtime_hash"] != current_hash:
+            raise runtime_mismatch(self.store.state, current_hash)
         self.external_budget = self.state.get("external_budget", False)
         self.store.token_budget = TokenBudget.for_run(self.root, self.state)
         self.repo = GitRepository(self.root / "product.git", self.policy["base_branch"])

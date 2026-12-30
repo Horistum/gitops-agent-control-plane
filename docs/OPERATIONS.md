@@ -27,7 +27,9 @@ entrypoint are available; neither requires a hosted service.
    checks executable availability, not model authentication or quota.
    For Codex, copy `policy.codex.example.json` instead and configure a dedicated
    authenticated `codex_home`. That optional transport retains its existing
-   ChatGPT login contract and capability checks against Codex 0.153.4.
+   ChatGPT login contract. CI exercises Codex CLI 0.153.4 and 0.180.0 using
+   a loopback Responses fixture and empty homes. See [account observations and
+   recovery](LOCAL-PROJECT.md#check-a-codex-limit) for an interrupted local run.
 4. Prepare the product's build image and dependencies before the run. Pin the
    image by a locally available repository digest. Execution never pulls images
    or enables the container network. For a Python-only experiment, for example:

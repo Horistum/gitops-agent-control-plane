@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 
+from .cooldown import COOLDOWN_FILE, Cooldown
 from .decisions import decision_document
 from .diagnostics import safe_text
 from .explain import action_guidance, evidence_summary
@@ -160,10 +162,37 @@ def _choice(store, decision, command):
     return choices[name], bindings.get(name)
 
 
-def decide(root: Path, command: str, *, full=False) -> int:
+def _wait_for_retry(service, store, decision):
+    """Wait for one eligible pending effect. Never hold the run lock or auto-confirm."""
+    state = store.state
+    if ("retry-effect" not in decision["actions"] or decision["paused"]
+            or state["policy"]["reasoning"]["kind"] != "codex" or state.get("external_budget")
+            or state["policy"]["reasoning"].get("worker") is not None):
+        return store, decision
+    receipt = service.root / "receipts" / (decision["pending_effect"] + ".json")
+    if receipt.exists():
+        return store, decision
+    timer = Cooldown(service.root / COOLDOWN_FILE).active()
+    if not timer:
+        return store, decision
+    seconds = timer["retry_after"]
+    if seconds > 3601:
+        raise Closed("Unusually long Codex cooldown. Check agentctl status before retrying.")
+    print(f"Waiting {seconds}s for the local cooldown. Quota unknown. Ctrl+C leaves the run unchanged.",
+          flush=True)
+    time.sleep(seconds)
+    current, refreshed = _snapshot(service)
+    if refreshed["decision_hash"] != decision["decision_hash"]:
+        raise Closed("Decision changed while waiting. Review agentctl status.")
+    return current, refreshed
+
+
+def decide(root: Path, command: str, *, full=False, wait=False) -> int:
     """Confirm one exact owner action without holding the writer lock during input."""
     service = RunService(root)
     store, decision = _snapshot(service)
+    if command == "retry" and wait:
+        store, decision = _wait_for_retry(service, store, decision)
     choice, binding = _choice(store, decision, command)
     name = choice["id"]
     full = full or command not in {"approve", "retry"} or name == "approve-work"
