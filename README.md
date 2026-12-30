@@ -4,6 +4,8 @@
 
 Choose a model, limit which files it can edit and require an independent
 test to fail on the original code, pass on the fix and pass again on the merge.
+Use your own project for live work or [try deterministic fixtures](#try-it-locally)
+offline without a provider.
 
 [**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
