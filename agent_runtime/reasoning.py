@@ -136,6 +136,13 @@ def provider_request(payload):
     elif payload.get("retrieval", {}).get("can_consult"):
         role += (" If genuinely blocked, describe the exact obstacle, evidence and decision needed in "
                  "the blocked summary for the chief architect. Use normal retrieval for simple reads.")
+    handoff = payload.get("retrieval", {}).get("quality_handoff", {})
+    if "repair_delta" in handoff:
+        role += (" Use repair_delta [first line, added count, removed count] to check the correction and "
+                 "its callers for regressions. Independently check the full change against all criteria.")
+    if handoff and "architect_consultation" in payload["retrieval"]:
+        role += (" For a repeated defect explain which assumption failed and how to verify the correction. "
+                 "Prior passing checks do not resolve a new finding. Use the narrowest sufficient route.")
     return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + role + instructions(payload),
             "input": payload, "output_schema": response_schema(payload)}
 

@@ -624,6 +624,12 @@
           "enum": [
             "v1"
           ]
+        },
+        "quality_control": {
+          "type": "string",
+          "enum": [
+            "v2"
+          ]
         }
       },
       "required": [

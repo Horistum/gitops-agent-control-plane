@@ -35,6 +35,42 @@ additional context, higher risk and repairs can push costs beyond the
 second column. The extra-turn example uses the largest full-window request
 on the remaining route. It does not predict how many turns will be needed.
 
+## Track the remaining work
+
+On a capped v2 project, `agentctl status` shows a one-pass forecast during
+eligible work and at a token hold. It compares remaining base and context
+estimates with the available balance. During a consultation it shows the
+lowest base estimate and the largest context estimate across possible
+return routes. Those figures can describe different routes. A pending
+request suppresses this forecast to avoid counting the reservation twice.
+
+Use `agentctl budget` for the breakdown. During a consultation, each
+`Chief route` line estimates one alternative, including the consultation,
+its return role, any required supplemental testing and the later reviews.
+Compare the alternatives individually. The detailed table uses the one
+with the lowest base estimate. The controller checks the actual request,
+remaining call count and role balances before offering any route.
+
+A consultation and a later mandatory plan review share the `chief_plan`
+allowance. For example, two calls estimated at 15,000 and 18,000 tokens
+need 33,000 available for that role. A balance of 30,000 would rule out
+that route even if the run has 100,000 tokens left.
+
+## How v2 protects delivery
+
+* If optional advice on a repeated finding or coverage gap would displace
+  required work, the controller can skip that call and take the ordinary
+  repair path. The original findings and verification requirements remain.
+  An explicitly blocked role cannot advance by skipping consultation.
+* When a regular request would exceed the available balance, the
+  controller can try a smaller input on eligible low or medium risk work.
+  It prices the full request again under the same downstream reserve and
+  role limits. Preparing that alternative costs no model call.
+* `agentctl context --summary` shows how many requests were compacted
+  and how many serialized input bytes were removed before adding the
+  compaction label. These byte counts cannot establish billed savings.
+  A pending request must reproduce its original input before recovery.
+
 ## When a run stops
 
 Check `agentctl budget` on an active run with a token cap. **Remaining**
@@ -46,10 +82,9 @@ the existing charge once. Compare this total with the current run limit.
   for later required roles fit. A hold creates no reservation. The admission
   estimate shows the request and the delivery reserve separately. The
   forecast counts the reserve once.
-* When a role asks for help, the forecast includes one chief architect
-  consultation and the return to that role. A later mandatory plan review
-  remains on the route. Both calls share the `chief_plan` role allowance.
-  A decision to repair or replan can change the route.
+* If no permitted consultation route remains, check the frozen tests and
+  remaining repair and call limits. Raising the token cap cannot grant
+  another test path, authorize edits or replace a missing check.
 * An unknown dispatch stays charged. The estimate assumes one separately
   authorized replacement, then the remaining roles. A recovered receipt
   could avoid that replacement. `agentctl retry --wait` checks the

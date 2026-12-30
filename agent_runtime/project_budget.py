@@ -90,14 +90,23 @@ def _replacement_cost(state, ledger):
     return ledger.estimate(provider_request({**payload, "effect_id": pending["id"]}))
 
 
+def _replacement_reserve(ledger, state, estimate, *, strict):
+    if not is_project(state):
+        return 0
+    phase = state["pending"]["request"]["payload"]["phase"]
+    if phase == "chief_plan" and (state.get("task") or {}).get("consultation"):
+        from .project_consult import replacement_reserve
+        return replacement_reserve(ledger, state, estimate, strict=strict)
+    return reserve_tokens(ledger, state, phase)
+
+
 def replacement_budget(store):
     """Read-only retry preview. The unknown reservation stays in the charge."""
     ledger, budget = _checked_budget(store)
     if ledger is None:
         return None, None, 0
-    phase = store.state["pending"]["request"]["payload"]["phase"]
-    reserve = reserve_tokens(ledger, store.state, phase) if is_project(store.state) else 0
-    return _replacement_cost(store.state, ledger), budget, reserve
+    cost = _replacement_cost(store.state, ledger)
+    return cost, budget, _replacement_reserve(ledger, store.state, cost, strict=True)
 
 
 def _snapshot(root):
@@ -124,7 +133,7 @@ def _snapshot(root):
                 or (state.get("diagnostic") or {}).get("code") != "MODEL_OUTCOME_UNKNOWN"):
             raise Closed("Resolve the pending effect before changing the token limit.")
         estimate = _replacement_cost(state, ledger)
-        reserve = reserve_tokens(ledger, state, pending["request"]["payload"]["phase"])
+        reserve = _replacement_reserve(ledger, state, estimate, strict=False)
     return _Review(store, budget, decision_document(state)["decision_hash"], estimate, reserve)
 
 

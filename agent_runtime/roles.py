@@ -70,7 +70,7 @@ def _reuse_frozen(engine):
             return False
         engine.advance()
     elif all(actual is None for actual, _ in entries):
-        # A new attempt restores the primary file before asking for the supplement.
+        # A new attempt restores the full frozen prefix before requesting a supplement.
         task["proposal"] = dict(frozen, restore_primary=True) if extending else frozen
         task["phase"] = "apply_tester"
     else:
@@ -134,6 +134,8 @@ def role_step(engine):
     if guarded and phase in project_checks.CHECK_ROLES:
         if (phase in REVIEW_ROLES and (project_consult.enabled(policy)
                 or (routed["phase"] == phase and output["verdict"] != "replan"))):
+            if project_consult.quality_referral(engine, phase, output, blocking):
+                return
             target = project_checks.route_gap(engine, output, blocking)
             if target:
                 repair(engine, target, {"phase": phase, "kind": "coverage", "summary": output["summary"],

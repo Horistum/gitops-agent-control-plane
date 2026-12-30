@@ -221,12 +221,19 @@ def print_status(root, *, historical=False, limits=None):
         last = task["consultations"][-1]
         rows.append(("Chief decisions", f"{len(task['consultations'])} | last {last['role']} -> "
                      f"{last['target'] or 'owner'}"))
+    if task and task.get("consultation_skips"):
+        rows.append(("Advice skipped", f"{len(task['consultation_skips'])} | reserved capacity for required work"))
     if task and task.get("supplement"):
         rows.append(("Coverage", "Additional independent tests required. Frozen tests retained."))
     elif task and (task.get("frozen_tests") or {}).get("checks"):
         controls = task["frozen_tests"]["checks"]
-        rows.append(("Frozen checks", f"{len(controls)} independent cases | "
-                     f"{sum(row['kind'] == 'malformed' for row in controls)} malformed inputs"))
+        count = sum(row["kind"] == "malformed" for row in controls)
+        valid = sum(row.get("variant") == "compatible" for row in controls if row["kind"] == "malformed")
+        rows.append(("Frozen checks", f"{len(controls)} independent cases | {count - valid} malformed inputs"
+                     + (f" | {valid} valid controls" if valid else "")))
+        proofs = task["frozen_tests"].get("repair_proofs")
+        if proofs:
+            rows.append(("Reproduced fixes", len(proofs)))
     diagnostic = decision["diagnostic"] or {}
     if diagnostic or state.get("reason"):
         rows.append(("Stop", diagnostic.get("code")))
@@ -252,6 +259,8 @@ def print_status(root, *, historical=False, limits=None):
         if budget:
             rows.append(("Token admission", f"{budget['charged']} / {budget['limit']}"))
             rows.append(("Remaining tokens", budget["remaining"]))
+            from .project_forecast import status_forecast
+            rows.extend(status_forecast(state, budget))
     except (Closed, ValueError, OSError) as exc:
         rows.append(("Usage unavailable", exc))
     if limits is not None:

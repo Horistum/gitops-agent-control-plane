@@ -154,6 +154,9 @@ class HistoryUsageGaps(unittest.TestCase):
     def test_reviewer_newline(self):
         self.reject(status="RUNNING\nTotal PRIVATE_MARKER")
 
+    def test_printable_column_injection(self):
+        self.reject(status="RUNNING | PRIVATE_MARKER")
+
     def test_reviewer_bad_timestamp(self):
         self.reject(updated_at="PRIVATE_MARKER")
 
@@ -179,6 +182,19 @@ class HistoryUsageGaps(unittest.TestCase):
 
     def test_invalid_dispatch_state(self):
         self.reject(model_calls=1, pending={**self.intent(1), "dispatch_state": "invalid"})
+
+    def test_historical_started_or_absent_dispatch_remains_unknown(self):
+        for dispatch in ("started", None):
+            with self.subTest(dispatch=dispatch):
+                intent = self.intent(1)
+                if dispatch is None:
+                    del intent["dispatch_state"]
+                else:
+                    intent["dispatch_state"] = dispatch
+                self.save({**self.valid, "model_calls": 1, "pending": intent})
+                expected = {**self.counts(0, None, True), "reserved_calls": 1, "unknown_outcomes": 1}
+                self.assertEqual(json.loads(self.invoke("--json"))["totals"], expected)
+                self.assertEqual(self.invoke().splitlines()[-1], "Total - - 1 0 1 0 - (partial)")
 
     def test_all_or_nothing_after_limit(self):
         self.save({**self.valid, "run_id": "b" * 32, "updated_at": "2026-04-01T10:00:00+00:00",

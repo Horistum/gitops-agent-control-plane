@@ -149,8 +149,8 @@ def _describe(policy, patterns=()):
     if patterns:
         print("Test patterns", ", ".join(dict.fromkeys(patterns)))
     print("New test ", policy["test_paths"][0])
-    if len(policy["test_paths"]) > 1:
-        print("Extra test", policy["test_paths"][1], "| reserved for independent regression checks")
+    for path in policy["test_paths"][1:]:
+        print("Extra test", path, "| reserved for independent regression checks")
     print("Provider ", reasoning["kind"], reasoning["model"] or "(default)", "|", reasoning["argv"][0])
     print("Image    ", policy["execution"]["image"])
     print("Limits   ", policy["limits"]["model_calls"], "model calls |",
@@ -246,6 +246,8 @@ def _start(project, args):
     print("Source edits", "planned regions" if scoped_provider(policy) else "whole files (legacy adapter)")
     if policy["project_workflow"].get("architect_consultation"):
         print("Recovery  Chief architect consultation for blocked roles within existing limits")
+        if policy["project_workflow"].get("quality_control") == "v2":
+            print("Quality   Data integrity probes, repeated repairs and budget-aware review")
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0

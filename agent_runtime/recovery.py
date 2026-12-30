@@ -31,7 +31,7 @@ def pending_model_frame(state, binding):
     goal = state["goal"]
     if phase == "tester" and task.get("supplement"):
         from .project_checks import supplement_goal
-        goal = supplement_goal(state["policy"], goal)
+        goal = supplement_goal(state["policy"], goal, task)
     if phase not in ROLE_SCHEMAS or payload.get("goal") != goal:
         raise Closed("Pending model request phase or goal differs")
     holder = state["task"] if state["task"] is not None else state.get("discovery")

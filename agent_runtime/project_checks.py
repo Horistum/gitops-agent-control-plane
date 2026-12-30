@@ -13,7 +13,7 @@ from control_plane_core import fingerprint
 
 from .change_review import REVIEW_ROLES
 from .io import Closed
-from .project_probe_runner import PREAMBLE
+from .project_probe_runner import preamble
 
 VERSION = "unittest/v1"
 VARIANTS = {"boundary": ("boundary",), "malformed": ("missing", "wrong_type", "invalid_value"),
@@ -28,8 +28,13 @@ def enabled(policy):
 
 def _variants(policy, kind):
     # Old runs may already contain a frozen revision with just one identity.
-    if kind == "revision" and policy.get("project_workflow", {}).get("architect_consultation") == "v1":
+    workflow = policy.get("project_workflow", {})
+    if kind == "revision" and workflow.get("architect_consultation") == "v1":
         return ("revision", "neighbor")
+    if kind == "malformed" and workflow.get("quality_control") == "v2":
+        # Include a valid control. A reader rejecting every historical input
+        # must not earn credit for the damaged records alone.
+        return (*VARIANTS[kind], "duplicate", "conflict", "compatible")
     return VARIANTS[kind]
 
 
@@ -47,17 +52,40 @@ def probe_keys(tests):
     return {(row["criterion_id"], row["kind"]) for row in tests.get("checks", [])}
 
 
-def can_extend(policy, task):
+def _next_path(policy, frozen):
+    paths = policy["test_paths"]
+    prefix = [e["path"] for e in (frozen or {}).get("edits", [])]
+    if not prefix or len(prefix) >= len(paths) or prefix != paths[:len(prefix)]:
+        return None
+    if len(prefix) > 1 and policy["project_workflow"].get("quality_control") != "v2":
+        return None
+    return paths[len(prefix)]
+
+
+def test_path(policy, task):
+    """Grant a single exact path, never a wildcard or a previously used module."""
+    if not task.get("supplement"):
+        return policy["test_paths"][0]
     frozen = task.get("frozen_tests")
-    return (enabled(policy) and bool(frozen) and not task.get("supplement")
-            and [e["path"] for e in frozen["edits"]] == policy["test_paths"][:1])
+    path = _next_path(policy, frozen)
+    if not path:
+        raise Closed("No independent test path follows the frozen test suite.")
+    if (policy["project_workflow"].get("quality_control") == "v2"
+            and fingerprint(frozen) != task["supplement"].get("frozen_hash")):
+        raise Closed("The frozen independent tests changed before the supplement.")
+    return path
+
+
+def can_extend(policy, task):
+    return (enabled(policy) and not task.get("supplement")
+            and _next_path(policy, task.get("frozen_tests")) is not None)
 
 
 def request_extension(policy, task, reason, criteria):
     if not can_extend(policy, task):
         raise Closed("Independent coverage gap remains. Frozen tests cannot be replaced.")
-    # No test, approval or review transfers to a different candidate. Only
-    # the exact first module and its bindings are reused, then rerun together.
+    # Every old module and binding must survive. No passing result transfers
+    # to the next candidate, where the entire suite executes again.
     task["supplement"] = {"frozen_hash": fingerprint(task["frozen_tests"]),
                           "reason": reason[:2000], "criteria": sorted(set(criteria))}
     task.get("memory", {}).pop("tester", None)
@@ -75,9 +103,10 @@ def requirements(task, criteria, *, data=None):
     return required
 
 
-def supplement_goal(policy, goal):
+def supplement_goal(policy, goal, task=None):
     """Redirect only the generated instructions. Keep the owner's goal immutable."""
-    original, path = policy["test_paths"]
+    original = policy["test_paths"][0]
+    path = test_path(policy, task) if task is not None else policy["test_paths"][1]
     item, = goal["items"]
     before, separator, generated = item["description"].rpartition("\nIndependent tests use ")
     if not separator:
@@ -94,10 +123,12 @@ def add_contract(state, payload):
     task = state.get("task") or {}
     criteria = state["goal"]["items"][0]["acceptance"]
     check = {"version": VERSION}
+    if policy["project_workflow"].get("quality_control") == "v2":
+        check["quality_control"] = "v2"
     payload.setdefault("retrieval", {})["independent_checks"] = check
     if phase == "tester":
         extra = task.get("supplement")
-        path = policy["test_paths"][int(bool(extra))]
+        path = test_path(policy, task)
         if "authority" in payload:
             payload["authority"]["test_paths"] = [path]
         required = requirements(task, criteria)
@@ -105,13 +136,18 @@ def add_contract(state, payload):
         if_data = requirements(task, criteria, data=True) - required
         if if_data:
             check["additional_if_data"] = [dict(criterion_id=c, kind=k) for c, k in sorted(if_data)]
+        if "quality_control" in check and any(k == "malformed" for _, k in required | if_data):
+            check["malformed_variants"] = list(_variants(policy, "malformed"))
         if extra:
-            check.update(supplement=extra["reason"], frozen=task["frozen_tests"]["edits"][0]["path"])
+            paths = [e["path"] for e in task["frozen_tests"]["edits"]]
+            check.update(supplement=extra["reason"], frozen=paths[0])
+            if len(paths) > 1:
+                check["frozen_paths"] = paths
             if any(k == "revision" for _, k in required):
                 check["revision_variants"] = list(_variants(policy, "revision"))
             if "unfixed_head" in extra:
                 check["unfixed_head"] = extra["unfixed_head"]
-            payload["goal"] = supplement_goal(policy, payload["goal"])
+            payload["goal"] = supplement_goal(policy, payload["goal"], task)
             payload["retrieval"]["require_new_regression"] = False
     elif phase in REVIEW_ROLES:
         frozen = task.get("frozen_tests") or {}
@@ -121,18 +157,27 @@ def add_contract(state, payload):
                                         != edit["content"] for edit in frozen.get("edits", [])):
             raise Closed("Independent review needs the complete frozen tests.", code="CONTEXT_LIMIT")
         check["observed"] = frozen.get("checks", [])
-        proof = task.get("repair_proof")
-        if proof and proof["test_hash"] == frozen.get("hash"):
-            # Include only IDs already bound in the suite under review. Do
-            # not transfer the former reviewer's conclusions or runner logs.
+        proofs = frozen.get("repair_proofs", [])
+        if not proofs and task.get("repair_proof"):
+            proofs = [task["repair_proof"]]
+        # Include only IDs already bound in the suite under review. Do
+        # not transfer the former reviewer's conclusions or runner logs.
+        previous = []
+        for proof in proofs:
             failed = set(proof["failed"])
             ids = [row["test_id"] for row in check["observed"] if row["test_id"] in failed]
-            check["reproduced"] = dict(unfixed_head=proof["unfixed_head"], failed=ids[:8],
-                                       omitted=max(0, len(ids) - 8))
+            summary = dict(unfixed_head=proof["unfixed_head"], failed=ids[:8], omitted=max(0, len(ids) - 8))
+            if proof["test_hash"] == frozen.get("hash"):
+                check["reproduced"] = summary
+            elif ids and frozen.get("repair_proofs"):
+                previous.append(summary)
+        if previous:
+            check["earlier_reproductions"] = previous
 
 
 def _tester_instructions(check):
     kinds = {row["kind"] for row in check.get("required", [])}
+    strict = check.get("quality_control") == "v2"
     text = " Submit exactly one probe per retrieval.independent_checks.required entry."
     if "additional_if_data" in check:
         text += " Add exactly additional_if_data as well if your data_boundary is stored or external."
@@ -152,7 +197,16 @@ def _tester_instructions(check):
              "helpers out of bindings.")
     if "boundary" in kinds:
         text += " For boundary use variant='boundary' on a negative or limiting case."
-    if "malformed" in kinds:
+    if "malformed" in kinds and strict:
+        text += (" In ONE malformed helper branch on all malformed_variants. Start with valid input. "
+                 "Test missing field and wrong type separately. For invalid_value keep the right type but "
+                 "violate a real constraint, including printable invalid metadata where relevant. "
+                 "For duplicate repeat an identity. For conflict use individually valid records or fields "
+                 "that disagree. For a single value instead test repeat use and a distinct domain edge. "
+                 "For compatible exercise valid historical or alternative input. Assert each documented "
+                 "outcome, including allowed repetitions. Do not invent restrictions or assert on variant "
+                 "names instead of results.")
+    elif "malformed" in kinds:
         text += (" For malformed branch on 'missing', 'wrong_type', 'invalid_value' to corrupt real inputs "
                  "including metadata.")
     if "revision" in kinds:
@@ -160,14 +214,22 @@ def _tester_instructions(check):
         if "neighbor" in check.get("revision_variants", ()):
             text += (" In that same helper branch on variant='neighbor' to test a distinct adjacent case "
                      "that would catch a fix tailored to the example.")
-        if "unfixed_head" in check:
+        if "unfixed_head" in check and strict:
+            text += (" Each new revision probe must fail by assertion on unfixed_head. A neighbor may pass. "
+                     "Only new probes may fail there. All must pass on the repaired candidate.")
+        elif "unfixed_head" in check:
             text += (" On unfixed_head at least one revision case must fail by assertion before the fix. "
                      "Only new probes may fail there. All must pass on the repaired candidate.")
-    return text + (" Assert safe output and errors. For CLI tests capture SystemExit and distinguish unsupported "
-                   "options from product errors. In base_failures list only variants expected to fail by "
-                   "assertion on the original project base, even when a feature was absent. Other variants "
-                   "must pass on both base and candidate. Compatibility requires base_failures=[]. "
-                   "On context requests return empty probes, bindings and edits.")
+    text += (" Assert safe output and errors. For CLI tests capture SystemExit and distinguish unsupported "
+             "options from product errors. In base_failures list only variants expected to fail by "
+             "assertion on the original project base, even when a feature was absent. Other variants "
+             "must pass on both base and candidate.")
+    if strict:
+        text += (" Only compatibility criteria require base_failures=[] by definition. A compatible "
+                 "input tested through a new feature can fail on the base.")
+    else:
+        text += " Compatibility requires base_failures=[]."
+    return text + " On context requests return empty probes, bindings and edits."
 
 
 def instructions(payload):
@@ -185,6 +247,12 @@ def instructions(payload):
                  "Return checked_probes with every observed test_id once on ready. If a counterexample is "
                  "untested, report a medium testing finding, the affected criterion gap and how to reproduce it. "
                  "Distinguish an inherited defect from behavior introduced or newly exposed by the change.")
+        if check.get("quality_control") == "v2" and any(
+                row.get("kind") == "malformed" for row in check.get("observed", [])):
+            text += (" Verify distinct real inputs and public outcomes for same-type violations, duplicate "
+                     "identities, inconsistent records and valid compatibility controls. For scalar APIs "
+                     "check repeat use and another edge. Flag vacuous assertions, reused cases and untested "
+                     "metadata or identity invariants.")
         if any(row.get("variant") == "neighbor" for row in check.get("observed", [])):
             text += (" Verify revision and neighbor exercise distinct inputs against the reported flaw. "
                      "Missing features on the original base alone cannot demonstrate a later repair.")
@@ -192,10 +260,13 @@ def instructions(payload):
             text += " Compare the reproduced assertion failures on unfixed_head to current observations."
     else:
         text += " Plan both ordinary and negative cases, including corrupt data for stored/external inputs."
+        if check.get("quality_control") == "v2":
+            text += (" Identify constraints on well-typed values, identity uniqueness, consistency across "
+                     "records and valid prior representations where applicable.")
     return text
 
 
-def _validate_helper(tree, name, variants):
+def _validate_helper(tree, name, variants, *, strict=False):
     matches = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == name]
     if not re.fullmatch(r"check_[A-Za-z0-9_]+", name) or len(matches) != 1:
         raise Closed("Each probe needs its own top-level check_* function.")
@@ -205,11 +276,20 @@ def _validate_helper(tree, name, variants):
             or [a.arg for a in args.posonlyargs + args.args] != ["case", "variant"]):
         raise Closed("Use an undecorated def check_name(case, variant) for each probe.")
     nodes = list(ast.walk(node))
-    if (any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes)
-            or not any(isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
-                       and isinstance(n.func.value, ast.Name) and n.func.value.id == "case"
-                       and n.func.attr.startswith("assert") for n in nodes)):
+    calls = [n for n in nodes if isinstance(n, ast.Call)]
+    assertions = [n for n in calls if isinstance(n.func, ast.Attribute)
+                  and isinstance(n.func.value, ast.Name) and n.func.value.id == "case"
+                  and n.func.attr.startswith("assert")]
+    if not assertions or any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in nodes):
         raise Closed("Each check must directly assert the public outcome with case.assert*.")
+    if strict:
+        # Reject obvious label/constant-only checks. A fixture passed the case
+        # may perform assertions of its own. Actual semantics still need review.
+        forwarded = any(isinstance(arg, ast.Name) and arg.id == "case" for call in calls
+                        for arg in [*call.args, *(k.value for k in call.keywords)])
+        if not forwarded and not any(isinstance(n, ast.Name) and n.id not in {"case", "variant"}
+                                     for call in assertions for n in ast.walk(call)):
+            raise Closed("Check the public result instead of only constants or variant labels.")
     if len(variants) > 1 and not any(isinstance(n, ast.Name) and n.id == "variant"
                                      and isinstance(n.ctx, ast.Load) for n in nodes):
         raise Closed("Exercise distinct inputs according to variant: " + ", ".join(variants))
@@ -218,7 +298,7 @@ def _validate_helper(tree, name, variants):
 def assemble(policy, task, criteria, output):
     """Compile a tester proposal without evaluating any proposed Python."""
     extra = task.get("supplement")
-    path = policy["test_paths"][int(bool(extra))]
+    path = test_path(policy, task)
     edits = output["edits"]
     if (len(edits) != 1 or edits[0]["path"] != path or edits[0]["delete"] or edits[0]["expected_sha256"]):
         raise Closed("Create exactly the current independent test file " + path)
@@ -246,7 +326,7 @@ def assemble(policy, task, criteria, output):
                 raise Closed("Bind a separate positive new_behavior test for " + row["id"])
     checks = list(old.get("checks", []))
     helpers, keys = set(), set()
-    lines = ["", "", PREAMBLE]
+    lines = ["", "", preamble(policy)]
     for index, probe in enumerate(output["probes"], 1):
         key = probe["criterion_id"], probe["kind"]
         name = probe["helper"]
@@ -255,7 +335,7 @@ def assemble(policy, task, criteria, output):
         keys.add(key)
         helpers.add(name)
         variants = _variants(policy, probe["kind"])
-        _validate_helper(tree, name, variants)
+        _validate_helper(tree, name, variants, strict=policy.get("project_workflow", {}).get("quality_control") == "v2")
         failures = set(probe["base_failures"])
         if not failures.issubset(variants) or len(failures) != len(probe["base_failures"]):
             raise Closed("List only distinct variants expected to fail by assertion on the base.")
@@ -266,7 +346,11 @@ def assemble(policy, task, criteria, output):
             mode = "new_behavior" if variant in failures else "regression"
             binding = dict(criterion_id=key[0], mode=mode, test_id=identity)
             bindings.append(binding)
-            checks.append(dict(binding, kind=key[1], variant=variant))
+            row = dict(binding, kind=key[1], variant=variant)
+            if (variant == "revision" and extra and extra.get("unfixed_head")
+                    and policy["project_workflow"].get("quality_control") == "v2"):
+                row["unfixed_head"] = extra["unfixed_head"]
+            checks.append(row)
     required = requirements(task, criteria)
     if any(kind == "malformed" for _, kind in keys):
         required.update(_requirements(criteria, True) - probe_keys(old))
@@ -281,14 +365,52 @@ def assemble(policy, task, criteria, output):
     return dict(output, edits=[dict(edits[0], content=content)], bindings=bindings, checks=checks)
 
 
+def _validate_reproductions(policy, tests):
+    """Bind each red observation to the exact module and immutable suite prefix it exercised."""
+    edits = tests["edits"]
+    paths = [edit["path"] for edit in edits]
+    if not paths or paths != policy["test_paths"][:len(paths)] or tests.get("hash") != fingerprint(edits):
+        raise Closed("The frozen test prefix differs from the authorized suite.")
+    modules = {PurePosixPath(path).stem: [] for path in paths}
+    for row in tests["checks"]:
+        module = row["test_id"].partition(".")[0]
+        if module not in modules or (row["kind"] == "revision" and module == PurePosixPath(paths[0]).stem):
+            raise Closed("Independent check is not bound to an authorized test module.")
+        modules[module].append(row)
+    proofs = iter(tests.get("repair_proofs", []))
+    for count, rows in enumerate(modules.values(), 1):
+        if not rows:
+            raise Closed("An independent module has no generated checks.")
+        required = {r["test_id"]: r["unfixed_head"] for r in rows if "unfixed_head" in r}
+        if not required:
+            continue
+        proof = next(proofs, {})
+        failed = set(proof.get("failed", []))
+        if (proof.get("test_hash") != fingerprint(edits[:count])
+                or set(required.values()) != {proof.get("unfixed_head")}
+                or not required.keys() <= failed <= {r["test_id"] for r in rows}
+                or not proof.get("receipt")):
+            raise Closed("Missing or stale reproduction for an independent repair.")
+    if next(proofs, None) is not None:
+        raise Closed("A reproduction belongs to a different suite.")
+
+
 def check_observations(task, criteria, receipt, *, policy=None):
     """Validate generated identities against runner observations, never a model's summary."""
     tests = task["frozen_tests"]
     checks = tests.get("checks", [])
     if not _requirements(criteria, data_required(task)) <= probe_keys(tests):
         raise Closed("Required independent negative controls are absent.")
-    actual = {(r["criterion_id"], r["kind"], r["variant"]) for r in checks}
-    expected = {(c, k, v) for c, k in probe_keys(tests) for v in _variants(policy or {}, k)}
+    multiple = (policy or {}).get("project_workflow", {}).get("quality_control") == "v2"
+    if multiple:
+        _validate_reproductions(policy, tests)
+    # Distinct later repairs may legitimately target the same criterion.
+    # Never allow one module's neighbor to complete another one's pair.
+    groups = [(r["criterion_id"], r["kind"],
+               r["test_id"].partition(".")[0] if multiple and r["kind"] == "revision" else "")
+              for r in checks]
+    actual = {(group, row["variant"]) for group, row in zip(groups, checks)}
+    expected = {(group, variant) for group in set(groups) for variant in _variants(policy or {}, group[1])}
     if actual != expected or len(checks) != len(expected):
         raise Closed("Incomplete or duplicate independent negative controls.")
     bound = {b["test_id"]: (b["criterion_id"], b["mode"]) for b in tests["bindings"]}
@@ -312,6 +434,19 @@ def reviewed(task, output):
     return len(checked) == len(expected) and set(checked) == expected
 
 
+def repair_reason(findings, summary):
+    """Share the handoff across kinds so a long test request cannot hide a defect."""
+    by_kind = {}
+    for finding in findings:
+        by_kind.setdefault(finding["kind"], []).append(finding["description"])
+    details = [" ".join(rows) for rows in by_kind.values()] + [summary]
+    reason = "\n".join(details)
+    if len(reason) > 2000:
+        share = 2000 // len(details) - 1
+        reason = "\n".join(row[:share - 3] + "..." if len(row) > share else row for row in details)
+    return reason
+
+
 def route_gap(engine, output, blocking):
     """Route missing tests to their author, not through an unnecessary production edit."""
     task = engine.task
@@ -332,16 +467,7 @@ def route_gap(engine, output, blocking):
     affected = {r["id"] for r in criteria if r["id"] in gaps and r["kind"] in {"behavior", "compatibility"}}
     if not affected and (blocking or not missing):
         affected = {r["id"] for r in criteria if r["kind"] == "behavior"}
-    # Keep both the defect and the requested test even if the first finding
-    # alone would have consumed the entire handoff.
-    by_kind = {}
-    for finding in blocking:
-        by_kind.setdefault(finding["kind"], []).append(finding["description"])
-    details = [" ".join(rows) for rows in by_kind.values()] + [output["summary"]]
-    reason = "\n".join(details)
-    if len(reason) > 2000:
-        share = 2000 // len(details) - 1
-        reason = "\n".join(row[:share - 3] + "..." if len(row) > share else row for row in details)
+    reason = repair_reason(blocking, output["summary"])
     target = "developer" if (len(blocking) > len(gap_findings)
                              or (output["verdict"] == "fix" and not gap_findings)) else "tester"
     if task["repairs"] >= engine.policy["limits"]["repairs"]:

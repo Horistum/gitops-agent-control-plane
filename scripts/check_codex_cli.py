@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_runtime.codex_limits import read_limits
 from agent_runtime.contracts import ROLE_SCHEMAS, SCOPED_SCHEMAS, response_schema
 from agent_runtime.io import Unavailable, canonical, isolated_environment, run
+from agent_runtime.project_checks import add_contract
 from agent_runtime.prompts import PROJECT_PROFILE
 from agent_runtime.reasoning import Reasoning, provider_request
 from agent_worker.capabilities import inspect_cli
@@ -38,6 +39,11 @@ GUARDED_TEST = {**FINAL_TEST, "retrieval": {**FINAL_TEST["retrieval"],
 GUARDED_REVIEW = {"phase": "reviewer", "goal": "local-test-input",
                   "retrieval": {"independent_checks": {"version": "unittest/v1", "observed": []},
                                 "codex_profile": PROJECT_PROFILE}}
+DATA_TEST = {**FINAL_TEST, "retrieval": {**FINAL_TEST["retrieval"], "codex_profile": PROJECT_PROFILE}}
+add_contract({"policy": {"project_workflow": {"independent_checks": "unittest/v1", "quality_control": "v2"},
+                         "test_paths": ["tests/test_data.py"]},
+              "goal": {"items": [{"acceptance": [{"id": "AC-1", "kind": "behavior"}]}]},
+              "task": {"check_boundaries": {"architect": "stored"}}}, DATA_TEST)
 REGION = {"id": "0123456789abcdef", "path": "app.py", "content": "value = 1\n",
           "first_line": 1, "line_count": 1, "new_file": False, "whole_file": False}
 # Exercise both contracts through the actual CLI. The final request must fail
@@ -61,6 +67,12 @@ CASES = (
      {**READY, "data_boundary": "stored", "edits": [], "bindings": [],
       "probes": [{"criterion_id": "AC-1", "kind": "malformed", "helper": "check_fixture",
                   "base_failures": ["wrong_type", "invalid_value"]}]}),
+    (DATA_TEST, response_schema(DATA_TEST),
+     {**READY, "data_boundary": "stored", "edits": [], "bindings": [],
+      "probes": [{"criterion_id": "AC-1", "kind": "boundary", "helper": "check_limit", "base_failures": []},
+                 {"criterion_id": "AC-1", "kind": "malformed", "helper": "check_records",
+                  "base_failures": ["missing", "wrong_type", "invalid_value", "duplicate",
+                                    "conflict", "compatible"]}]}),
     (GUARDED_REVIEW, response_schema(GUARDED_REVIEW),
      {**READY, "data_boundary": "stored", "checked_probes": []}),
     ({**LEGACY, "retrieval": {"codex_profile": PROJECT_PROFILE}},
@@ -215,7 +227,8 @@ def main():
                 server.shutdown()
                 worker.join()
         print(f"Codex {version} passed. App-server schema, permissions, login required, "
-              "loopback legacy, scoped edits, final architect and tester exec, tool attempts, usage and HTTP 429. "
+              "loopback legacy, scoped edits, final architect and tester exec, data probes, tool attempts, "
+              "usage and HTTP 429. "
               "No hosted model or account used.")
 
 

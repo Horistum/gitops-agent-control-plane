@@ -182,3 +182,84 @@ def shared_sources(engine, payload):
             if len(chosen) < slots:
                 chosen[name] = row
     return chosen
+
+
+def quality_facts(task):
+    """Controller observations only. Do not copy model summaries or hidden fixture data."""
+    from collections import Counter
+
+    frozen = task.get("frozen_tests") or {}
+    proofs = frozen.get("repair_proofs") or ([task["repair_proof"]] if task.get("repair_proof") else [])
+    facts = dict(boundaries=sorted({boundary for role, boundary in task.get("check_boundaries", {}).items()
+                                    if role in {"architect", "test_design", "tester"}}),
+                 frozen_modules=len(frozen.get("edits", [])), reproduced_repairs=len(proofs))
+    if frozen.get("bindings"):
+        facts["bound_cases"] = dict(sorted(Counter(
+            r["criterion_id"] for r in frozen["bindings"]).items())[:16])
+    evidence = task.get("candidate_evidence") or {}
+    if (evidence and all(task.get(k) and evidence.get(k) == task[k] for k in ("head", "base", "spec_hash"))
+            and evidence.get("passed") is True):
+        facts["passed_on_current_head"] = len(evidence["junit"]["executed_identities"])
+    return facts
+
+
+def _repair_locations(repo, task, previous):
+    """An index into the full change review, never a substitute for its patch."""
+    from .io import Closed, canonical
+    from .project_restore import line_hunks
+
+    head = task["head"]
+    paths = sorted(set(repo.changed(previous, head)).intersection(task["working_set"]))
+    index = {}
+    for path in paths:
+        before, after = repo.read(previous, path), repo.read(head, path)
+        if max(len(before or b""), len(after or b"")) > 100_000:
+            return None
+        try:
+            spans = line_hunks(path, None if before is None else before.decode(),
+                               None if after is None else after.decode())
+        except (UnicodeError, Closed):
+            return None
+        index[path] = [[h.new_start + 1, h.new_end - h.new_start, h.old_end - h.old_start] for h in spans]
+        if len(canonical(index)) > 1500:
+            return None
+    return dict(since=previous, first_line_added_removed=index) if index else None
+
+
+def quality_handoff(engine, payload):
+    """Guide the next role to repaired lines, preserving separation of independent reviews."""
+    from .change_review import REVIEW_ROLES
+
+    task, role = engine.task, payload["phase"]
+    if not task or role not in {"test_design", "developer", "tester", *REVIEW_ROLES}:
+        return
+    # Keep the canonical goal intact for replay. Direct Codex can read the
+    # authored text there once, while retaining the derived stage for each ID.
+    # External peers have an existing contract for criteria[i].text.
+    from .prompts import PROJECT_PROFILE
+    if payload["retrieval"].get("codex_profile") == PROJECT_PROFILE and payload.get("criteria"):
+        authored = payload["goal"]["items"][0]["acceptance"]
+        rows = payload["criteria"]
+        if (len(rows) == len(authored) and sum(len(r["text"]) for r in rows) > 160
+                and all(r["id"] == a["id"] and r["text"] == a["text"] for r, a in zip(rows, authored))):
+            payload["criteria"] = [{k: v for k, v in r.items() if k != "text"} for r in rows]
+            payload["retrieval"]["criterion_text"] = "goal.items[0].acceptance by id"
+    facts = quality_facts(task)
+    if not facts["boundaries"] and not facts["frozen_modules"]:
+        return
+    retrieval = payload["retrieval"]
+    frozen = task.get("frozen_tests") or {}
+    previous = None
+    if role == "tester":
+        previous = (task.get("supplement") or {}).get("unfixed_head")
+    elif role in REVIEW_ROLES and "passed_on_current_head" in facts:
+        proof = (frozen.get("repair_proofs") or [task.get("repair_proof") or {}])[-1]
+        if proof and proof["test_hash"] == frozen.get("hash"):
+            previous = proof["unfixed_head"]
+    review = retrieval.get("change_review", {})
+    if (previous and previous != task["head"] and review.get("head") == task["head"]
+            and review.get("base") == task["base"] and not review.get("truncated")):
+        locations = _repair_locations(engine.repo, task, previous)
+        if locations:
+            facts["repair_delta"] = locations
+    retrieval["quality_handoff"] = facts

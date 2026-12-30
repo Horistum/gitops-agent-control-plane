@@ -104,6 +104,30 @@ class ContextReportTests(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn("old.py", text)
 
+    def test_summary_lists_only_structured_chief_routes_and_measured_bytes(self):
+        issue = dict(role="reviewer", kind="repeat_finding", reason="PRIVATE")
+        self.call({}, role="chief_plan", verdict="fix", retrieval=dict(
+            architect_consultation=dict(issue=issue, routes={"fix": "developer"})))
+        self.call({}, role="reviewer", turn=1, verdict="ready", retrieval=dict(
+            delivery_compaction=dict(level="repair", saved_bytes=6520, raw="PRIVATE")))
+        decision, review = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual(decision["consultation"], dict(role="reviewer", trigger="repeat_finding",
+                                                       target="developer"))
+        self.assertEqual(review["compaction"], dict(level="repair", saved_bytes=6520))
+        summary = self.invoke("--summary")
+        self.assertIn("repeat_finding | recorded fix -> developer", summary)
+        self.assertIn("6520 | token savings unmeasured", summary)
+
+    def test_invalid_compaction_and_chief_action_cannot_inject_diagnostic_text(self):
+        self.call({}, role="chief_plan", verdict="PRIVATE", retrieval=dict(
+            architect_consultation=dict(issue=dict(role="tester", kind="blocked"),
+                                         routes={"PRIVATE": "tester"})))
+        self.assertIn("Invalid chief consultation", self.invoke("--json", expected=2))
+
+    def test_invalid_compaction_does_not_print_untrusted_byte_counts(self):
+        self.call({}, role="tester", retrieval=dict(delivery_compaction=dict(level="repair", saved_bytes=True)))
+        self.assertIn("Invalid delivery compaction", self.invoke("--summary", expected=2))
+
     def test_architect_final_turn_shows_only_adjustment_counts_and_original_request(self):
         self.call({"app.py": {"content": "PRIVATE"}}, role="architect", ask=["app.py#L1-L500"])
         self.call({"app.py": {"content": "PRIVATE"}}, role="architect", turn=1, verdict="ready",

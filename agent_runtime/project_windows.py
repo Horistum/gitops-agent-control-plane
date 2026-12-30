@@ -2,6 +2,22 @@
 from __future__ import annotations
 
 
+def prefer_requested_windows(task, phase, retained, previous):
+    """Do not promote a narrow follow-up back to the full file through optional retention."""
+    from .git import EXCERPT
+    if (phase not in {"architect", "test_design", "tester"} or not previous
+            or task.get("critical") or task.get("candidate_critical_paths")
+            or task.get("risk") not in {"low", "medium"}):
+        return retained
+    # Only replace an *already observed* full read, never a planned production
+    # window, a first read, an explicit full request or a required owner seed.
+    seen = previous["sources"]
+    narrowed = {m[1] for query in task.get("requested_files", [])
+                if (m := EXCERPT.fullmatch(query)) and seen.get(m[1], {}).get("observed_sha256")}
+    narrowed.difference_update(task.get("working_set", []))
+    return [q for q in retained if q not in narrowed]
+
+
 def _slice(query, row, first, last):
     part = row["excerpt"]
     start = part["start"]
@@ -11,6 +27,30 @@ def _slice(query, row, first, last):
     name = f"{query.rsplit('#L', 1)[0]}#L{first}-L{last}"
     return name, dict(row, content="".join(lines[first - start:last - start + 1]),
                       excerpt=dict(part, start=first, end=last))
+
+
+def remove_region_echoes(sources, regions, pinned, limit):
+    """Keep the neighbors of a large developer edit. Its exact bytes already travel with its ID."""
+    for region in regions:
+        path, text = region["path"], region["content"]
+        if (path in pinned or region["whole_file"] or region["new_file"]
+                or not region["line_count"] or len(text.encode()) < 512):
+            continue
+        first = region["first_line"]
+        last = first + region["line_count"] - 1
+        for query, source in list(sources.items()):
+            part = source.get("excerpt")
+            if (not part or "content" not in source or query.rsplit("#L", 1)[0] != path
+                    or not part["start"] <= first <= last <= part["end"]):
+                continue
+            if _slice(query, source, first, last)[1]["content"] != text:
+                continue
+            retained = dict(_slice(query, source, a, b) for a, b in (
+                (part["start"], first - 1), (last + 1, part["end"])) if a <= b)
+            if len(sources) - 1 + len(retained) <= limit and retained.keys().isdisjoint(sources):
+                del sources[query]
+                sources.update(retained)
+            break
 
 
 def _compact(sources):

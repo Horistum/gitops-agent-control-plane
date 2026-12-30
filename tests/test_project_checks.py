@@ -40,9 +40,10 @@ class ProjectChecks(unittest.TestCase):
         out = self.invoke(*self.args, answer="run", expected=2)
         self.assertIn("NEEDS_DECISION", out)
         state = self.state()
-        primary, extra = state["policy"]["test_paths"]
-        self.assertNotEqual(primary, extra)
-        for path in (primary, extra):
+        paths = state["policy"]["test_paths"]
+        self.assertEqual(len(paths), 3)
+        self.assertEqual(len(set(paths)), len(paths))
+        for path in paths:
             self.assertRegex(path, r"^tests/test_history_[0-9a-f]{12}\.py$")
         self.assertEqual(state["model_calls"], 8)  # Normal medium-risk route + architect context lookup.
         self.assertEqual(state["task"]["repairs"], 0)
@@ -84,6 +85,7 @@ class ProjectChecks(unittest.TestCase):
                           requested_files=[], requested_facts=[], requested_searches=[], findings=[],
                           acceptance_evidence=[], replacements=[dict(id=region["id"], delete_file=False,
                           content="    if record is None:\n        return 2\n    n = record.get('n')\n"
+                                  "    if record.get('total', n) != n:\n        return None\n"
                                   f"    return n if {guard} and n >= 0 else None\n")])
         else:
             result = answer(payload, regions=True)
@@ -105,14 +107,21 @@ class ProjectChecks(unittest.TestCase):
             result["probes"] = []
             for entry in check["required"]:
                 kind = entry["kind"]
-                variants = check["revision_variants"] if kind == "revision" else checks.VARIANTS[kind]
+                variants = check.get(kind + "_variants", checks.VARIANTS[kind])
                 result["probes"].append(dict(entry, helper="check_" + kind, base_failures=list(variants)))
                 source += f"\ndef check_{kind}(case, variant):\n"
                 if kind == "boundary":
                     source += "    case.assertEqual(value({'n': 0}), 0)\n"
                 elif kind == "malformed":
-                    source += ("    record = {'missing': {}, 'wrong_type': {'n': '1'}, "
-                               "'invalid_value': {'n': -2}}[variant]\n    case.assertIsNone(value(record))\n")
+                    source += ("    if variant == 'duplicate':\n"
+                               "        case.assertEqual([value({'n': 3}) for _ in range(2)], [3, 3])\n"
+                               "        return\n"
+                               "    if variant == 'compatible':\n"
+                               "        case.assertEqual(value({'n': 4}), 4)\n"
+                               "        return\n"
+                               "    record = {'missing': {}, 'wrong_type': {'n': '1'}, "
+                               "'conflict': {'n': 2, 'total': 4}, 'invalid_value': {'n': -2}}[variant]\n"
+                               "    case.assertIsNone(value(record))\n")
                 elif self.wrong_revision:
                     # The unrelated negative passes both candidate implementations.
                     # Only the neighbor still fails on the unfixed candidate.
@@ -134,8 +143,9 @@ class ProjectChecks(unittest.TestCase):
             proof = check["reproduced"]
             self.assertEqual(proof["unfixed_head"], self.review_head)
             self.assertEqual(proof["omitted"], 0)
-            self.assertCountEqual(proof["failed"], [row["test_id"] for row in check["observed"]
-                                                   if row["kind"] == "revision"])
+            prior = [identity for old in check.get("earlier_reproductions", []) for identity in old["failed"]]
+            self.assertCountEqual([*prior, *proof["failed"]], [row["test_id"] for row in check["observed"]
+                                                              if row["kind"] == "revision"])
         return dict(result=result, usage=dict(input_tokens=500, output_tokens=100))
 
     def test_review_gap_generates_new_test_exposes_bug_and_auto_repairs_once(self):
@@ -151,7 +161,8 @@ class ProjectChecks(unittest.TestCase):
         self.assertIn("independent_verify", [row["phase"] for row in task["feedback"]])
         self.assertEqual(task["frozen_tests"]["edits"][0]["content"], self.primary)
         self.assertEqual(len(task["frozen_tests"]["edits"]), 2)
-        variants = ["boundary", "missing", "wrong_type", "invalid_value", "revision", "neighbor"]
+        variants = ["boundary", "missing", "wrong_type", "invalid_value", "duplicate", "conflict",
+                    "compatible", "revision", "neighbor"]
         self.assertEqual([r["variant"] for r in task["frozen_tests"]["checks"]], variants)
         self.assertEqual(len(task["independent_baseline"]["junit"]["failed_identities"]), len(variants) + 1)
         self.assertEqual(len(task["candidate_evidence"]["junit"]["executed_identities"]), len(variants) + 3)
@@ -184,7 +195,7 @@ class ProjectChecks(unittest.TestCase):
         revision = [row for row in tests["checks"] if row["kind"] == "revision"]
         self.assertEqual([row["variant"] for row in revision], ["revision", "neighbor"])
         self.assertEqual([row["variant"] for row in tests["checks"] if row["kind"] == "malformed"],
-                         ["missing", "wrong_type", "invalid_value"])
+                         ["missing", "wrong_type", "invalid_value", "duplicate", "conflict", "compatible"])
         self.assertCountEqual(proof["failed"], [row["test_id"] for row in revision])
         self.assertEqual(tests["edits"][0]["content"], self.primary)
         self.assertEqual(task["candidate_evidence"]["junit"]["failed_identities"], [])
@@ -209,27 +220,92 @@ class ProjectChecks(unittest.TestCase):
         self.assertFalse(task.get("repair_proof"))
         self.assertFalse(task.get("merge_sha"))
 
-    def test_second_defect_cannot_reuse_proof_for_the_first_repair(self):
+    def repeated_review(self, *, reuse=False):
         self.records(review_bug=True)
+        heads = []
 
         def another_defect(payload):
+            phase = payload["phase"]
+            if phase == "chief_plan":
+                referral = payload["retrieval"]["architect_consultation"]
+                self.assertEqual(referral["issue"]["kind"], "repeat_finding")
+                self.assertEqual(referral["routes"]["fix"], "developer")
+                return dict(result=dict(verdict="fix", summary="Respect the byte limit.",
+                            requested_files=[], risk="low"), usage=dict(input_tokens=200, output_tokens=30))
             reply = self.reply(payload)
-            if payload["phase"] == "reviewer" and self.observed.count("reviewer") == 2:
+            if phase == "reviewer" and self.observed.count("reviewer") == 1:
+                heads.append(self.review_head)
+            if phase == "reviewer" and self.observed.count("reviewer") == 2:
+                self.review_head = payload["task"]["head"]
+                heads.append(self.review_head)
                 reply["result"].update(verdict="fix", findings=[dict(kind="correctness", severity="medium",
-                    description="A list instead of a record raises AttributeError.")])
+                    description="Counts above 255 must be rejected.")])
                 reply["result"]["acceptance_evidence"][0]["status"] = "gap"
+            if phase == "developer" and self.observed.count("developer") == 3:
+                region, = reply["result"]["replacements"]
+                region["content"] = region["content"].replace("n >= 0", "0 <= n <= 255")
+            if phase == "tester" and self.observed.count("tester") == 3:
+                check = payload["retrieval"]["independent_checks"]
+                self.assertEqual(len(check["frozen_paths"]), 2)
+                self.assertTrue(all(payload["sources"][path]["content"] for path in check["frozen_paths"]))
+                edit, = reply["result"]["edits"]
+                self.assertNotIn(edit["path"], check["frozen_paths"])
+                if not reuse:
+                    edit["content"] = edit["content"].replace("variant == 'revision'",
+                                                              "256 if variant == 'revision' else 257")
             return reply
 
         with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=another_defect):
             self.invoke(*self.args, answer="run", expected=2)
+        self.assertEqual(len(heads), 2)
+        self.assertNotEqual(*heads)
+        return heads
+
+    def test_second_defect_cannot_reuse_proof_for_the_first_repair(self):
+        heads = self.repeated_review(reuse=True)
         state = self.state()
         task = state["task"]
         self.assertEqual(len(task["frozen_tests"]["edits"]), 2)
-        self.assertNotEqual(task["head"], self.review_head)
+        self.assertEqual(task["repair_proof"]["unfixed_head"], heads[0])
         self.assertEqual(self.observed.count("reviewer"), 2)
-        self.assertEqual(self.observed.count("developer"), 2)
+        self.assertEqual(self.observed.count("developer"), 3)
+        self.assertEqual(self.observed.count("tester"), 3)
         self.assertEqual(state["status"], "BLOCKED_POLICY")
         self.assertNotIn("approval_required", task)
+
+    def test_two_repairs_same_criterion_reproduce_and_retain_both_proofs(self):
+        heads = self.repeated_review()
+        state = self.state()
+        task, policy = state["task"], state["policy"]
+        self.assertEqual(state["status"], "NEEDS_DECISION", state.get("reason"))
+        self.assertEqual(task["repairs"], 2)
+        self.assertEqual(self.observed.count("reviewer"), 3)
+        self.assertEqual(self.observed.count("developer"), 3)
+        self.assertEqual(self.observed.count("tester"), 3)
+        self.assertEqual(len(task["consultations"]), 1)
+        frozen = task["frozen_tests"]
+        self.assertEqual([e["path"] for e in frozen["edits"]], policy["test_paths"])
+        self.assertFalse(checks.can_extend(policy, task))
+        proofs = frozen["repair_proofs"]
+        self.assertEqual([row["unfixed_head"] for row in proofs], heads)
+        self.assertEqual(len(set(row["test_hash"] for row in proofs)), 2)
+        self.assertTrue(set(proofs[0]["failed"]).isdisjoint(proofs[1]["failed"]))
+        for change in (lambda suite: suite["repair_proofs"].pop(),
+                       lambda suite: suite["repair_proofs"].reverse(),
+                       lambda suite: suite["checks"].pop(),
+                       lambda suite: suite["bindings"].pop(),
+                       lambda suite: suite["edits"][1].update(content="changed")):
+            corrupt = deepcopy(task)
+            change(corrupt["frozen_tests"])
+            with self.assertRaises(Closed):
+                checks.check_observations(corrupt, state["goal"]["items"][0]["acceptance"],
+                                          task["candidate_evidence"], policy=policy)
+        self.invoke("approve", answer="approve")
+        self.invoke("resume")
+        self.assertEqual(self.state()["status"], "COMPLETED")
+        self.invoke("export", "release/repeated")
+        for edit in frozen["edits"]:
+            self.assertEqual(self.case.git("show", "release/repeated:" + edit["path"]), edit["content"].strip())
 
     def test_independent_reviewer_upgrades_data_requirement_without_source_rewrite(self):
         self.records(plan="internal")
@@ -238,7 +314,7 @@ class ProjectChecks(unittest.TestCase):
         self.assertEqual(self.observed.count("developer"), 1)
         self.assertEqual(self.observed.count("tester"), 2)
         self.assertIn("wrong_type", self.invoke("diff"))
-        self.assertEqual(len(self.state()["task"]["frozen_tests"]["checks"]), 4)
+        self.assertEqual(len(self.state()["task"]["frozen_tests"]["checks"]), 7)
 
     def test_incomplete_proposal_autocorrects_and_owner_revision_preserves_frozen_file(self):
         self.records(propose_bad=True)

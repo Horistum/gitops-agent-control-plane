@@ -4,8 +4,13 @@ from types import SimpleNamespace
 import unittest
 
 from agent_runtime import project_checks as checks
+from agent_runtime.context import role_view
 from agent_runtime.io import Closed
+from agent_runtime.project_focus import focus_sources
 from agent_runtime.reasoning import provider_request
+from agent_runtime.recovery import pending_model_frame
+from agent_runtime.roles import _reuse_frozen
+from control_plane_core import fingerprint
 from control_plane_core.schema import validate_instance
 
 
@@ -174,3 +179,53 @@ class SupplementContract(unittest.TestCase):
         tests = checks.assemble(self.policy, self.task, self.criteria, proposal)
         self.assertEqual(tests["checks"][-1]["test_id"], "test_extra.AgentctlNegativeControls:test_1_revision")
         self.assertEqual(len(tests["checks"]), 5)
+
+    def test_second_supplement_restores_all_prior_files_and_reconciles_only_its_own_request(self):
+        self.policy["project_workflow"]["quality_control"] = "v2"
+        self.policy["test_paths"].append("tests/test_second.py")
+        # A replan starts with a new product head and carries the whole immutable suite.
+        self.freeze("stored")
+        frozen = self.task["frozen_tests"]
+        self.route("testing")
+        extra = checks.assemble(self.policy, self.task, self.criteria, self.proposal())
+        extra["edits"] = frozen["edits"] + extra["edits"]
+        extra["hash"] = fingerprint(extra["edits"])
+        self.task = self.engine.task = dict(id="TASK-1", attempt=2, phase="tester", turn=4,
+                                          head="d" * 40, repairs=0, frozen_tests=extra)
+        checks.request_extension(self.policy, self.task, "Second counterexample", ["AC-1"])
+        self.engine.repo = SimpleNamespace(read=lambda *_: None)
+        self.engine.state = state = dict(policy=self.policy, goal=self.goal, task=self.task,
+                                        policy_hash="p", runtime_hash="r", run_id="run", effect_epoch=1)
+        self.assertTrue(_reuse_frozen(self.engine))
+        self.assertEqual(self.task["phase"], "apply_tester")
+        restore = self.task.pop("proposal")
+        self.assertTrue(restore["restore_primary"])
+        self.assertEqual(restore["edits"], extra["edits"])
+        self.task["phase"] = "tester"
+        sources = {e["path"]: {"content": e["content"]} for e in restore["edits"]}
+        self.engine.repo = SimpleNamespace(read=lambda _, path: sources[path]["content"].encode())
+        self.assertFalse(_reuse_frozen(self.engine))
+        payload = dict(phase="tester", goal=self.goal, task=role_view(self.task, "tester"),
+                       authority={}, sources=sources)
+        checks.add_contract(state, payload)
+        self.assertEqual(payload["authority"]["test_paths"], ["tests/test_second.py"])
+        self.assertIn("Write tests/test_second.py", payload["goal"]["items"][0]["description"])
+        for path in sources:
+            missing = deepcopy(payload)
+            del missing["sources"][path]
+            with self.assertRaisesRegex(Closed, "frozen tests"):
+                focus_sources(self.engine, missing)
+        request = dict(kind="model", policy_hash="p", runtime_hash="r", run_id="run",
+                       epoch=1, item="TASK-1", attempt=2, turn=4, payload=payload)
+        identity = fingerprint(request)
+        state["pending"] = dict(id=identity, kind="model", request=request)
+        self.task.update(phase="await_human", resume_phase="tester")
+        _, restored = pending_model_frame(state, identity)
+        self.assertEqual(restored["phase"], "tester")
+        tampered = deepcopy(state)
+        tampered["task"]["frozen_tests"]["bindings"].pop()
+        with self.assertRaisesRegex(Closed, "frozen"):
+            pending_model_frame(tampered, identity)
+        extra["edits"].reverse()
+        with self.assertRaisesRegex(Closed, "path"):
+            pending_model_frame(state, identity)

@@ -69,12 +69,17 @@ def _review(store, decision, *, full=True):
     for row in decision["feedback"]:
         if row.get("phase") == "owner" and row.get("kind") == "revision":
             print("Requested correction for", _text(row["head"]), "|", _text(row["detail"]))
-    for row in (state.get("task") or {}).get("consultations", []):
-        print("Chief decision |", _text(row["role"]), "->", _text(row["target"] or "owner"),
-              "|", _text(row["head"]))
-        if full:
-            print("  Blocker (untrusted)", _text(row["reason"]))
-            print("  Guidance (untrusted)", _text(row["summary"]))
+    task = state.get("task") or {}
+    for attempt in [*state.get("archive", []), task]:
+        for row in attempt.get("consultations", []):
+            print("Chief decision | attempt", _text(attempt["attempt"]), "|", _text(row["kind"]),
+                  "|", _text(row["role"]), "->", _text(row["target"] or "owner"), "|", _text(row["head"]))
+            if full:
+                print("  Blocker (untrusted)", _text(row["reason"]))
+                print("  Guidance (untrusted)", _text(row["summary"]))
+        for row in attempt.get("consultation_skips", []):
+            print("Optional consultation skipped |", _text(row["role"]), "|", _text(row["code"]),
+                  "|", _text(row["head"]))
     if decision["reviews"]:
         print("\nModel reviews and findings | untrusted text")
         for role, review in decision["reviews"].items():
@@ -87,8 +92,10 @@ def _review(store, decision, *, full=True):
     for finding in decision["approval_findings"]:
         print("Prior severe finding | attempt", _text(finding["attempt"]), _text(finding["phase"]),
               _text(finding["head"]), _text(finding["severities"]), _text(finding["kinds"]))
-    proof = (state.get("task") or {}).get("repair_proof")
-    if proof:
+    proofs = (task.get("frozen_tests") or {}).get("repair_proofs") or []
+    if task.get("repair_proof") and task["repair_proof"] not in proofs:
+        proofs = [*proofs, task["repair_proof"]]
+    for proof in proofs:
         print("Reproduced before repair", _text(proof["unfixed_head"]), "| failures", len(proof["failed"]))
         if full:
             for name in proof["failed"]:
@@ -227,7 +234,14 @@ def _replacement_preview(store, *, wait):
         raise Closed("The recorded receipt is missing. Restore it before recovery.")
     role = pending["request"]["payload"]["phase"]
     if is_project(state):
-        minimum = 1 + len(downstream_roles(state, role))
+        if role == "chief_plan" and (state.get("task") or {}).get("consultation"):
+            from .project_consult import recovery_routes
+            costs = [1 + len(steps) for _, _, _, steps in recovery_routes(state)]
+            if not costs:
+                raise Closed("No permitted chief return route remains.")
+            minimum = min(costs)
+        else:
+            minimum = 1 + len(downstream_roles(state, role))
         remaining = state["policy"]["limits"]["model_calls"] - state["model_calls"]
         if minimum > remaining:
             raise Closed(f"The replacement and remaining route require at least {minimum} calls. "

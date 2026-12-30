@@ -7,7 +7,7 @@ from .change_review import MAX_PATCH, REVIEW_ROLES
 from .contracts import ROLE_SCHEMAS
 from .io import canonical
 from .project import TOKEN_ALLOWANCES
-from .project_consult import CONSULT_BYTES
+from .project_consult import CONSULT_BYTES, recovery_routes
 from .project_context import PLAN_SEED_BYTES, downstream_roles, reserve_request
 from .project_test_sources import SEED_BYTES
 from .token_budget import admission_estimate
@@ -102,6 +102,59 @@ def _forecast(state, roles, overhead, output, estimate):
     return rows
 
 
+def _shortfall(state, rows, budget):
+    remaining = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
+    if len(rows) > remaining:
+        return "insufficient calls"
+    if budget:
+        for role in state["policy"]["limits"].get("tokens", {}).get("limits", {}):
+            if sum(r.base for r in rows if r.role == role) > budget["by_role"][role]["remaining"]:
+                return "insufficient role allowance for " + role
+    return ""
+
+
+def _scenarios(state, roles, overhead, output, estimate, budget):
+    """Price a specific return route, including any newly mandatory supplement."""
+    if not (state.get("task") or {}).get("consultation"):
+        return [(None, _forecast(state, roles, overhead, output, estimate))]
+    scenarios = []
+    for action, _, amended, steps in recovery_routes(state):
+        rows = _forecast(amended, ["chief_plan", *steps], overhead, output, estimate)
+        scenarios.append((action, rows))
+    return sorted(scenarios, key=lambda pair: (bool(_shortfall(state, pair[1], budget)),
+                                                sum(r.base for r in pair[1])))
+
+
+def status_forecast(state, budget):
+    """A current one-pass estimate. Do not treat already reserved requests as new work."""
+    if (state["policy"].get("project_workflow", {}).get("quality_control") != "v2"
+            or state.get("pending") or state["status"] not in {"RUNNING", "BLOCKED_POLICY"}
+            or (state["status"] == "BLOCKED_POLICY"
+                and (state.get("diagnostic") or {}).get("code") != "TOKEN_BUDGET_EXHAUSTED")):
+        return []
+    roles = remaining_roles(state)
+    if not roles:
+        return []
+    limits = state["policy"]["limits"]
+    quotes = _scenarios(state, roles, budget["calibrated_overhead"], limits["tokens"]["output_reserve"],
+                        None, budget)
+    if not quotes:
+        return []
+    # Show the range of structural alternatives. Actual dispatch also enforces
+    # the remaining call allowance, per-role limits and the full request size.
+    cost = sum(row.base for row in quotes[0][1])
+    planning = max(sum(row.context for row in rows) for _, rows in quotes)
+    line = f"remaining base {cost} | context estimate {planning} | one pass"
+    blocked = _shortfall(state, quotes[0][1], budget)
+    if blocked:
+        line += " | " + blocked
+    if cost > budget["remaining"]:
+        line += f" | short by {cost - budget['remaining']} at base"
+    elif planning > budget["remaining"]:
+        line += " | context may exceed budget"
+    return [("Token forecast", line)]
+
+
 def _print_forecast(state, roles, budget=None, estimate=None):
     limits = state["policy"]["limits"]
     settings = limits.get("tokens", TOKEN_ALLOWANCES)
@@ -112,13 +165,22 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     if not roles:
         print("Token forecast | no further model calls on the normal route.")
         return charged
-    rows = _forecast(state, roles, overhead, settings["output_reserve"], estimate)
+    options = _scenarios(state, roles, overhead, settings["output_reserve"], estimate, budget)
+    if not options:
+        print("No permitted consultation return path. More tokens cannot grant additional test authority.")
+        return charged
+    action, rows = options[0]
+    if action:
+        for choice, alternative in options:
+            print("Chief route", choice, "|", " -> ".join(r.role for r in alternative),
+                  "| calls", len(alternative), "| base", sum(r.base for r in alternative),
+                  "| with context", sum(r.context for r in alternative),
+                  _shortfall(state, alternative, budget))
+        print("Detail favors routes within the call and role limits, then the lowest base estimate.")
     minimum = sum(row.base for row in rows)
     context = sum(row.context for row in rows)
     print("Token forecast | one pass |", len(rows), "call" if len(rows) == 1 else "calls", "| overhead", overhead,
           "| output reserve", settings["output_reserve"], "per call")
-    if (state.get("task") or {}).get("consultation"):
-        print("Includes one chief_plan consultation followed by a return to the requesting role.")
     print(f"  {'Role':<18} {'Base':>12} {'With context':>14}")
     planned = {}
     for row in rows:

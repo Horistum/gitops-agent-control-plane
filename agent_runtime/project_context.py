@@ -246,7 +246,7 @@ def reserve_tokens(ledger, state, phase):
     return sum(ledger.estimate(reserve_request(state, role)) for role in downstream_roles(state, phase))
 
 
-def protect_delivery(engine, payload, previous):
+def protect_delivery(engine, payload, previous, *, original_sources=None):
     """Leave a minimum budget for the remaining route before every fresh dispatch."""
     state = engine.state
     retrieval = payload["retrieval"]
@@ -287,6 +287,9 @@ def protect_delivery(engine, payload, previous):
             raise Closed("Invalid follow-up limit in the pending model request")
         payload["sources"].update((q, row) for q, row in optional.items() if q in original["sources"])
         limit_followups(saved)
+        if "delivery_compaction" in original["retrieval"]:
+            from .project_compaction import restore
+            restore(engine, payload, previous, original_sources, original["retrieval"]["delivery_compaction"])
         return
     later = downstream_roles(state, phase)
     reserved = len(later)
@@ -321,9 +324,21 @@ def protect_delivery(engine, payload, previous):
     if cap is not None:
         limit_followups(cap["remaining"] // current - 1)
     limit_followups((remaining - reserve) // current - 1)
-    if retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
+    adaptive = engine.policy.get("project_workflow", {}).get("quality_control") == "v2"
+    if adaptive or retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
         # The final schema is narrower. Apply both guards to the actual request.
         current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
+    if adaptive and current > available:
+        # A capacity miss is not a request for another model turn. Try one
+        # deterministic view and price the entire final envelope again. Keep
+        # the same downstream floors, role caps and now-final lookup limit.
+        from .project_compaction import compact
+        candidate = compact(engine, payload, previous, original_sources)
+        if candidate:
+            reduced = ledger.estimate(provider_request({**candidate, "effect_id": "0" * 64}))
+            if reduced < current:
+                payload.update(candidate)
+                current = reduced
     if cap is not None and current > cap["remaining"]:
         # The ledger reports the immutable role cap before the run cap.
         return

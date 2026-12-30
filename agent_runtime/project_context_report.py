@@ -93,7 +93,10 @@ def _row(request, output, status, reasoning):
             response = output["result"]
             allowed = COMMON["verdict"]["enum"]
             if role == "chief_plan" and "architect_consultation" in retrieval:
-                allowed = {"blocked", *retrieval["architect_consultation"]["routes"]}
+                routes = retrieval["architect_consultation"]["routes"]
+                if not isinstance(routes, dict) or not routes.keys() <= {"fix", "ready", "test", "replan"}:
+                    raise Closed("Invalid chief consultation routes")
+                allowed = {"blocked", *routes}
             if response["verdict"] not in allowed:
                 raise Closed("Invalid context verdict")
     row = dict(usage=counters, role=role, attempt=request["attempt"], epoch=request["epoch"], turn=task.get("turn", 0),
@@ -108,6 +111,22 @@ def _row(request, output, status, reasoning):
                requested_searches=len(response.get("requested_searches", [])),
                edits=len(response.get("edits", [])) if response else None)
     adjustments = retrieval.get("excerpt_adjustments", {})
+    compact = retrieval.get("delivery_compaction")
+    if compact is not None:
+        saved = compact["saved_bytes"]
+        if (compact["level"] not in {"optional", "repair"}
+                or type(saved) is not int or saved <= 0):
+            raise Closed("Invalid delivery compaction observation")
+        row["compaction"] = dict(level=compact["level"], saved_bytes=saved)
+    if role == "chief_plan" and "architect_consultation" in retrieval:
+        referral = retrieval["architect_consultation"]
+        origin = referral["issue"]["role"]
+        trigger = referral["issue"]["kind"]
+        target = referral["routes"].get(row["verdict"])
+        if (origin not in ROLE_SCHEMAS or trigger not in {"blocked", "stalled", "repeat_finding", "coverage_gap"}
+                or (target is not None and target not in ROLE_SCHEMAS)):
+            raise Closed("Invalid chief consultation context")
+        row["consultation"] = dict(role=origin, trigger=trigger, target=target)
     for key in ("split", "rejected"):
         count = adjustments.get(key, 0)
         if type(count) is not int or count < 0:
@@ -169,6 +188,20 @@ def _summary(rows):
               sum(r["unique_source_bytes"] for r in calls), sum(r["repeated_source_bytes"] for r in calls), sep=" | ")
     print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
     print("Repeated bytes count identical source lines by path and blob within each role and attempt.")
+    reduced = [r["compaction"] for r in rows if "compaction" in r]
+    if reduced:
+        print("Compacted requests", len(reduced), "| input bytes removed before label",
+              sum(r["saved_bytes"] for r in reduced), "| token savings unmeasured")
+    for row in rows:
+        _print_referral(row)
+
+
+def _print_referral(row):
+    if "consultation" in row:
+        ref = row["consultation"]
+        print("Chief consultation | attempt", row["attempt"], "| turn", row["turn"] + 1,
+              "|", ref["role"], "|", ref["trigger"], "|", row["status"],
+              row["verdict"] or "-", "->", ref["target"] or "-")
 
 
 def print_context(root, *, role=None, json_output=False, summary=False):
@@ -194,6 +227,10 @@ def print_context(root, *, role=None, json_output=False, summary=False):
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
               "| new", row["unique_source_bytes"], "| repeated", row["repeated_source_bytes"],
               "| follow-ups left", str(remaining if remaining is not None else "-") + flags)
+        _print_referral(row)
+        if "compaction" in row:
+            compact = row["compaction"]
+            print("   compacted", compact["level"], "| input bytes removed before label", compact["saved_bytes"])
         if row["split_ranges"] or row["rejected_ranges"]:
             print("   prior ranges split", row["split_ranges"], "| rejected", row["rejected_ranges"])
         if row["searches"]:

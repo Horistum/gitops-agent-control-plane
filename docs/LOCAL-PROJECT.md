@@ -6,6 +6,9 @@ and makes commits in a private local repository. You review the actual diff
 and authorize each merge there. Export creates a separate local branch in your
 checkout. This flow never pushes, deploys or opens a pull request.
 
+Use [Quality validation](QUALITY-VALIDATION.md) to check automatic repairs,
+review evidence and spending limits in a separate checkout.
+
 ## First use with Codex and Python
 
 Use Linux or WSL with Git, Python 3.11+, an authenticated Codex CLI and local
@@ -93,8 +96,8 @@ image. Prefer a suitable test image when those checks matter. Existing settings
 retain their original selection until you explicitly configure them again.
 
 The runner also includes the exact new test paths for the current run, even
-when its name falls outside the patterns. You can omit `--test-file`. To
-keep that test in the same selection after export and checkout, give it a
+when their names fall outside the patterns. You can omit `--test-file`. To
+keep those tests in the same selection after export and checkout, use a
 matching name such as `--test-file 'tests/test_usage_{id}.py'`. Custom
 `--command` and `--junit` configurations cannot use `--test-pattern`.
 To change an existing selection, use `agentctl init --replace` with all
@@ -180,6 +183,7 @@ agentctl context --role architect
 agentctl context --role chief_plan
 agentctl context --role test_design
 agentctl context --role tester
+agentctl context --role reviewer
 agentctl context --role tester --run-id "$old_run_id" --json
 ```
 
@@ -205,6 +209,13 @@ same path, Git blob and line positions within a role and an attempt. A full
 read after a partial read counts only previously unseen lines as new.
 Prepared bytes are not billed tokens. Repetition can be necessary because
 each request runs in a fresh session.
+
+The summary lists chief consultations by attempt and turn. Use
+`agentctl context --role chief_plan` to see which role requested help,
+what triggered the consultation, its outcome and the destination role.
+For compacted requests, `compaction.saved_bytes` in the per-turn JSON
+measures serialized input removed before adding the compaction label.
+Use `agentctl usage` to compare actual reported consumption across runs.
 
 For a local project, the architect starts with up to six literal source
 targets within 48,000 bytes. With the bundled unittest runner, the first
@@ -244,14 +255,23 @@ The controller still runs and evaluates the tests before approval.
 
 ### How a blocked role gets help
 
-New local projects using the bundled unittest runner with direct Codex or a
-command/v2 peer enable `project_workflow.architect_consultation = "v1"`.
+New local runs using the bundled unittest runner with direct Codex or a
+command/v2 peer enable `project_workflow.architect_consultation = "v1"`
+and `project_workflow.quality_control = "v2"`.
 Normal work needs no extra call. In foreground and background mode a
 blocked planner, developer, tester or reviewer can ask the chief architect
 for a decision. A stalled context lookup can take the same route.
 The separate `chief_plan` request receives the goal, the specific obstacle,
 a bounded summary of the plan and up to 9,000 source bytes from the same
 revision. It has no editing, execution or approval authority.
+
+With v2, a reviewer can also seek advice after an earlier repair if a
+blocking finding or coverage gap remains. A review marked `ready` with
+an unexplained evidence gap can trigger a consultation on the first pass.
+These optional consultations require room for another independent test.
+If the remaining calls or tokens cannot cover advice and a return route,
+the controller records `Advice skipped` and tries the ordinary repair path
+under the same limits. An explicitly blocked role still needs a decision.
 
 | Decision | Operational effect |
 | --- | --- |
@@ -272,18 +292,18 @@ call and token limits. The consultation cannot approve the plan, replace
 a required review, enlarge the budget, override an owner-selected hunk,
 authorize a high-risk plan or retry a call of unknown outcome.
 Check `agentctl status` for the latest routing decision and `agentctl diff`
-for the untrusted rationale. The `chief_plan` accounting row also includes
-ordinary high-risk planning calls. The supervisor still waits for the owner
-before a local merge.
+for the decision history and untrusted rationale. The `chief_plan`
+accounting row also includes ordinary high-risk planning calls. The
+supervisor still waits for the owner before a local merge.
 
 ### Independent negative tests and automatic repairs
 
-New local projects using the built-in unittest runner with direct Codex or
-a structured command/v2 peer advertise `independent_checks` version
-`unittest/v1`. The start preview names the primary test file and a second
-literal path reserved for a possible regression check. The developer cannot
-write either. Custom runners, command/v1, brokered workers and previously
-bound policies keep their existing contracts.
+New v2 runs use the `unittest/v1` independent check protocol. Before you
+confirm the run, the preview lists the primary test path and all reserved
+supplemental paths. The default two repairs allow two additional modules.
+Each tester proposal can create only the next named file. The developer
+cannot edit any of them. Custom runners, command/v1, brokered workers
+and previously bound policies keep their existing contracts.
 
 These checks use existing role calls during a successful first pass.
 
@@ -291,11 +311,10 @@ These checks use existing role calls during a successful first pass.
    external or stored. A data classification by any of them persists even
    if a later role disagrees.
 2. The tester proposes ordinary positive methods plus a negative or boundary
-   helper per behavior criterion. External and stored data also require
-   missing fields, wrong types and invalid values. The controller declares
-   the variants and generates distinct test methods and bindings. The tester
-   supplies domain fixtures and expected public behavior. A helper returning
-   without an assertion is a test error.
+   helper per behavior criterion. For external or stored data the controller
+   generates six additional cases per behavior criterion. The tester supplies
+   the inputs and expected public behavior. A missing assertion or an
+   unrelated assertion error in the fixture cannot demonstrate a defect.
 3. On the original version each declared new behavior must fail by assertion.
    Regressions must pass there. Both groups must execute and pass on the
    candidate and after merge. Each reviewing role must assess the observed
@@ -304,22 +323,38 @@ These checks use existing role calls during a successful first pass.
    need to evaluate whether the fixtures exercise the right failure modes.
 4. A review identifying missing coverage can send work straight to the
    tester. A production defect also goes to the developer. The controller
-   can add one independent module while preserving all frozen files and
-   bindings. It runs the combined suite on the original and the candidate,
-   and requests a bounded code repair if a new assertion exposes a defect.
+   can add another independent module for each eligible repair. It keeps
+   all frozen files and bindings, runs the combined suite on the original
+   and the candidate, and requests a bounded code repair if a new assertion
+   exposes a defect.
    A data-handling correction requested via `agentctl revise` also uses
    the spare module when available. `restore` needs no model for the edit.
 
-For a specific review gap, the tester receives the frozen primary file and
-the outstanding checks. An existing malformed-input probe need not be
-resubmitted. New v1 consultation projects require a `revision` case for
-the reported failure and a `neighbor` case for a related input. When a
-reviewed correctness or security defect goes to the developer first, the
-controller also applies the added tests to a disposable copy of the exact
-unfixed candidate. At least one revision assertion must fail there, with no
-harness errors, missing bindings or regressions in the older suite.
-An unsupported option on the original product alone cannot prove this.
-The normal base, repaired candidate and postmerge checks still apply.
+| Case | What to check in the generated tests |
+| --- | --- |
+| `missing` | Remove a required field. |
+| `wrong_type` | Supply a value of the wrong type. |
+| `invalid_value` | Keep the correct type and violate a documented constraint. |
+| `duplicate` | Repeat an identity or operation and check the specified behavior. |
+| `conflict` | Combine individually valid but inconsistent records or fields. |
+| `compatible` | Preserve a valid historical or alternative input. |
+
+For scalar inputs, look for repeated calls and a distinct domain boundary
+where record identity or relationships do not apply. Repetition may be valid.
+
+The tester receives the full frozen suite and the outstanding checks. For
+a specific review gap, it adds a `revision` case for the reported failure
+and a `neighbor` case for a related input. When a concrete defect goes to the
+developer first, the controller also runs the added tests on a disposable
+copy of the exact unfixed candidate. Every new `revision` assertion must
+fail there. A `neighbor` may pass. Harness errors, missing bindings and
+failures in earlier tests invalidate the reproduction.
+
+A second defect on the same criterion needs fresh evidence on its own
+unfixed revision. Check the distinct revision IDs and failing test names
+in `agentctl diff`. The controller retains the earlier tests through a
+replan and reruns the complete suite on the new candidate. The original
+baseline and postmerge checks still apply.
 
 Every additional proposal consumes the existing allowance. Unresolved
 coverage gaps, exhausted budgets, safety holds and ambiguous observations
@@ -331,11 +366,17 @@ controller for a run already in progress.
 
 Overlapping line ranges are packed once per request. A follow-up can reopen
 recent dependencies when the required route still fits. For a supplemental
-test the frozen primary suite replaces speculative example files. The
+test the complete frozen suite replaces speculative example files. The
 controller can focus unchanged Python functions out of the source view
 while preserving the patch, explicit reads and frozen test bodies. Each
 fresh dispatch checks an estimated minimum for the remaining roles,
 including known frozen test bytes. Additional work can exceed that estimate.
+
+The v2 handoff summarizes data boundaries, frozen module counts, bindings
+per criterion and reproduced repairs. A passing count applies only to
+matching evidence for the current candidate. A short index of repaired
+lines can help reviewers navigate the full patch. Every required review
+still evaluates the complete change and the independent tests.
 
 Direct Codex project turns use a short controller-owned role brief for
 noninteractive work. The CLI receives it through a temporary instructions
@@ -375,6 +416,15 @@ repaired candidate and intact independent tests before using excerpts.
 Critical work, truncated patches and unsupported syntax keep the normal
 source selection. Source limits apply throughout. Missing essential
 evidence still calls for a lookup or a block.
+
+If a request would exceed the available allowance, v2 can try one smaller
+input locally on eligible low or medium risk work. It may drop optional
+repeated reads, redundant inventories or text already present in editable
+regions. A repeat reviewer can omit unchanged helper bodies used only by
+unrelated branches in a previously reviewed, identical file. Changed code,
+explicit requests, the patch and frozen tests remain available. The
+controller estimates the resulting request again before dispatch. If it
+still cannot fit, the run stops without paying for another model call.
 
 ### Planned edits
 

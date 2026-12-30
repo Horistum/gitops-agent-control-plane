@@ -173,11 +173,20 @@ class Controller:
         memory = task.setdefault("memory", {})
         previous = context_view(memory, phase, revision)
         required = task.get("context", [])
-        if phase in {"reviewer", "challenge_review", "architect_accept", "chief_accept"}:
+        project = is_project(self.state)
+        quality = project and self.policy["project_workflow"].get("quality_control") == "v2"
+        review = phase in {"reviewer", "challenge_review", "architect_accept", "chief_accept"}
+        supplement = phase == "tester" and task.get("supplement")
+        if quality and (review or supplement):
             frozen = task.get("frozen_tests") or {}
-            tests = [e["path"] for e in frozen["edits"]] if frozen.get("checks") else []
+            paths = [row["path"] for row in frozen.get("edits", [])]
+            if not paths or paths != self.policy["test_paths"][:len(paths)]:
+                raise Closed("Independent tests must match the reserved path order.")
+        if review:
+            frozen = task.get("frozen_tests") or {}
+            tests = [e["path"] for e in frozen["edits"]] if quality or frozen.get("checks") else []
             required = list(dict.fromkeys(tests + required + self.repo.changed(task["base"], task["head"])))
-        if phase == "tester" and task.get("supplement"):
+        if supplement:
             required = list(dict.fromkeys([e["path"] for e in task["frozen_tests"]["edits"]] + required))
         retained = list(previous.get("sources", {}))
         if phase == "discovery":
@@ -194,7 +203,6 @@ class Controller:
             # Read the architect's exact set from the role's own Git revision.
             # An explicit request on a later turn takes priority over this seed.
             retained = task.get("working_set", [])
-        project = is_project(self.state)
         maximum = limits["context_bytes"]
         edit_context = {}
         if project:
@@ -203,6 +211,9 @@ class Controller:
                                               policy_hash=self.state["policy_hash"])
             from .project_edits import edit_context_for
             edit_context, retained, maximum = edit_context_for(self, phase, retained, maximum)
+            if quality:
+                from .project_windows import prefer_requested_windows
+                retained = prefer_requested_windows(task, phase, retained, previous)
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
         if project:
@@ -254,8 +265,12 @@ class Controller:
             from .project_checks import add_contract
             add_contract(self.state, payload)
             from .project_focus import focus_sources
+            original_sources = dict(sources) if quality and review else None
             focus_sources(self, payload)
-            protect_delivery(self, payload, previous)
+            if quality:
+                from .project_handoff import quality_handoff
+                quality_handoff(self, payload)
+            protect_delivery(self, payload, previous, original_sources=original_sources)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")
         result = self.dispatch_model(payload)
@@ -289,7 +304,7 @@ class Controller:
         if phase == "discovery":
             task["last_result"] = {key: output[key] for key in ("verdict", "summary", "selected_item")}
         memory[phase] = context_checkpoint(previous, revision=revision, phase=phase,
-            summary=output["summary"], sources=sources, requests={key: output[key] for key in ("requested_files", "requested_searches", "requested_facts")},
+            summary=output["summary"], sources=payload["sources"], requests={key: output[key] for key in ("requested_files", "requested_searches", "requested_facts")},
             facts=task.get("external_facts", {}),
             turn_id=str(task["turn"]))
         if output["verdict"] == "need_context":

@@ -61,11 +61,68 @@ def request(engine, role, reason, *, kind="blocked"):
         findings = [f for f in row.get("findings", []) if f["severity"] in {"medium", "high", "critical"}]
         # Bound the text, never the kinds that constrain the routes.
         issue["kinds"] = sorted({f["kind"] for f in findings})
+        if policy["project_workflow"].get("quality_control") == "v2":
+            first = {}
+            rest = []
+            for finding in findings:
+                if finding["kind"] in first:
+                    rest.append(finding)
+                else:
+                    first[finding["kind"]] = finding
+            findings = [*first.values(), *rest]
+            if not findings:
+                details = [r["evidence"][:300] for r in row.get("acceptance_evidence", [])
+                           if r["status"] == "gap" and r.get("evidence")]
+                if details:
+                    issue["gap_details"] = details[:3]
         issue["findings"] = [dict(kind=f["kind"], severity=f["severity"], description=f["description"][:400])
                              for f in findings[:6]]
         issue["gaps"] = sorted({r["criterion_id"] for r in row.get("acceptance_evidence", [])
                                 if r["status"] == "gap"})
     task.update(consultation=issue, phase="chief_plan")
+    return True
+
+
+def quality_referral(engine, role, output, blocking):
+    """Escalate repeated defects and unexplained gaps before choosing a repair.
+
+    This referral is optional. The ordinary evidence-preserving repair remains
+    available if paying for advice would displace a required role. An explicit
+    blocked verdict still uses the mandatory, fail-closed request path.
+    """
+    task = engine.task
+    if (engine.policy.get("project_workflow", {}).get("quality_control") != "v2"
+            or role not in REVIEW_ROLES or not task.get("frozen_tests")
+            or any(f["severity"] in {"high", "critical"} for f in blocking)
+            or not project_checks.can_extend(engine.policy, task)):
+        return False
+    kinds = {f["kind"] for f in blocking}
+    gaps = any(r["status"] == "gap" for r in output["acceptance_evidence"])
+    if not gaps and kinds <= {"architecture", "scope"}:
+        # Structural refactors use the normal replan and regression suite.
+        return False
+    if (task["repairs"] and (kinds or gaps)):
+        kind = "repeat_finding"
+    elif gaps and kinds <= {"evidence"} and output["verdict"] == "ready":
+        kind = "coverage_gap"
+    else:
+        return False
+    if not request(engine, role, output["summary"], kind=kind):
+        return False
+    issue = task["consultation"]
+    # A mandatory replan cannot be downgraded to a cheaper source edit.
+    if output["verdict"] == "replan":
+        issue["requires_replan"] = True
+    try:
+        _admit(engine, _payload(engine))
+    except Closed as exc:
+        if exc.code not in {"MODEL_BUDGET_EXHAUSTED", "TOKEN_BUDGET_EXHAUSTED"}:
+            raise
+        task.pop("consultation")
+        task["phase"] = role
+        task.setdefault("consultation_skips", []).append(
+            dict(role=role, kind=kind, head=task["head"], code=exc.code))
+        return False
     return True
 
 
@@ -89,15 +146,17 @@ def _return_state(state, action):
     if current:
         amended["supplement"] = dict(current, criteria=current["criteria"] or criteria)
     else:
-        reason = "\n".join([f["description"] for f in issue.get("findings", [])] + [issue["reason"]])
+        summary = "\n".join([*issue.get("gap_details", []), issue["reason"]])
+        reason = project_checks.repair_reason(issue.get("findings", []), summary)
         project_checks.request_extension(state["policy"], amended, reason, criteria)
     if action != "test":
         amended["supplement"]["unfixed_head"] = task["head"]
     return dict(state, task=amended)
 
 
-def _routes(engine):
-    task, policy = engine.task, engine.policy
+def route_options(state):
+    """Structural alternatives for admission and forecasts. Never consult a provider."""
+    task = state["task"]
     issue = task["consultation"]
     role = issue["role"]
     options = {"ready": role}
@@ -115,17 +174,33 @@ def _routes(engine):
                 options = {"test": "tester"}
             elif kinds & {"architecture", "scope"}:
                 options.pop("fix")
-    available = policy["limits"]["model_calls"] - engine.state["model_calls"]
+    if issue.get("requires_replan"):
+        options = {"replan": "architect"}
+    return options
+
+
+def recovery_routes(state):
+    """Include the new evidence obligations that each possible return would incur."""
+    for action, target in route_options(state).items():
+        amended = _return_state(state, action)
+        if amended:
+            if action != "ready" and "risk_gate_return" in amended["task"]:
+                # The repair transition invalidates the old risk-gate shortcut.
+                task = dict(amended["task"])
+                task.pop("risk_gate_return")
+                amended = dict(amended, task=task)
+            yield action, target, amended, [target, *downstream_roles(amended, target)]
+
+
+def _routes(engine):
+    available = engine.policy["limits"]["model_calls"] - engine.state["model_calls"]
     if engine.state.get("pending"):
         available += 1  # Already reserved this exact consultation.
     routes = {}
     supportable = False
-    for action, target in options.items():
-        state = _return_state(engine.state, action)
-        if not state:
-            continue
+    for action, target, _, steps in recovery_routes(engine.state):
         supportable = True
-        if available >= 2 + len(downstream_roles(state, target)):
+        if available >= 1 + len(steps):
             routes[action] = target
     if not supportable:
         raise Closed("Independent coverage gap remains. Frozen tests cannot be replaced.")
@@ -158,11 +233,37 @@ def _payload(engine):
                  "architect_consultation": dict(routes=routes, issue=issue, seen=sorted(seen)[:24])}
     if task.get("supplement"):
         retrieval["frozen_test"] = policy["test_paths"][0]
-        retrieval["supplement_path"] = policy["test_paths"][1]
+        retrieval["supplement_path"] = project_checks.test_path(policy, task)
         retrieval["review_gap"] = task["supplement"]["reason"]
+    if policy.get("project_workflow", {}).get("quality_control") == "v2":
+        from .project_handoff import quality_facts
+        retrieval["quality_handoff"] = quality_facts(task)
     return dict(phase="chief_plan", goal=engine.goal, task=role_view(task, "chief_plan"),
                 sources=sources, retrieval=retrieval, omitted_paths=omitted,
                 authority={k: policy[k] for k in ("allowed_paths", "protected_paths", "test_paths", "path_syntax")})
+
+
+def _costs(ledger, state, steps, estimate):
+    required = {"chief_plan": estimate}
+    for step in steps:
+        required[step] = required.get(step, 0) + ledger.estimate(reserve_request(state, step))
+    return required
+
+
+def replacement_reserve(ledger, state, estimate, *, strict):
+    """A lost chief request still costs one more call in addition to its return route."""
+    available = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+    caps = state["policy"]["limits"]["tokens"]["limits"]
+    balances = ledger.report()["by_role"]
+    options = []
+    for _, _, returning, steps in recovery_routes(state):
+        charges = _costs(ledger, returning, steps, estimate)
+        fits = 1 + len(steps) <= available and all(
+            charges.get(role, 0) <= balances[role]["remaining"] for role in caps)
+        options.append((not fits, sum(charges.values()) - estimate))
+    if strict and (not options or min(options)[0]):
+        raise Closed("No chief return route fits the remaining calls and fixed role allowances.")
+    return min(options)[1] if options else 0
 
 
 def _admit(engine, payload):
@@ -176,11 +277,10 @@ def _admit(engine, payload):
     remaining = report["remaining"]
     routes = payload["retrieval"]["architect_consultation"]["routes"]
     reserves = {}
-    for action, role in list(routes.items()):
-        required = {"chief_plan": estimate}
-        returning = _return_state(state, action)
-        for step in [role, *downstream_roles(returning, role)]:
-            required[step] = required.get(step, 0) + ledger.estimate(reserve_request(returning, step))
+    for action, _, returning, steps in recovery_routes(state):
+        if action not in routes:
+            continue
+        required = _costs(ledger, returning, steps, estimate)
         for key in engine.policy["limits"]["tokens"]["limits"]:
             balance = report["by_role"][key]["remaining"]
             if required.get(key, 0) > balance:
@@ -235,7 +335,8 @@ def decide(engine):
     if not returning:
         raise Closed("Cannot expand the frozen suite for this consultation.")
     task.setdefault("consultations", []).append(dict(issue, decision=action, target=target,
-        summary=answer["summary"], head=task["head"], effect_id=engine.store.last_effect_id))
+        summary=answer["summary"], head=task["head"], effect_id=engine.store.last_effect_id,
+        turn=task["turn"], offered=sorted(payload["retrieval"]["architect_consultation"]["routes"])))
     # Re-enter the actual requesting phase before reducing risk. No chief
     # completion flag, review verdict or plan approval is created by advice.
     task.pop("consultation")

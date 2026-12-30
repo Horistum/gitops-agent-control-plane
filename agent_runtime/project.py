@@ -9,7 +9,7 @@ import tempfile
 import uuid
 
 from . import unittest_runner
-from .contracts import ROLE_SCHEMAS
+from .contracts import ROLE_SCHEMAS, supplement_slots
 from .controller import Controller
 from .io import Closed, atomic_json, digest, locked, read_json, run
 from .onboarding import _Checkout, _validate_scope, behavior_goal, local_policy
@@ -157,12 +157,15 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
                 or path.suffix != ".py" or not path.stem.isidentifier()):
             raise Closed("Use a new importable test_*.py file directly inside the discovery directory.")
         if scoped_provider(policy):
-            policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1")
-            # Keep future focused discovery consistent with the owner's name template.
-            suffix = uuid.uuid4().hex[:12]
-            extra = (template.replace("{id}", suffix) if "{id}" in template else
-                     str(path.with_name(f"{path.stem}_extra_{suffix}.py")))
-            policy["test_paths"].append(extra)
+            policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1",
+                                              quality_control="v2")
+            # Bind every possible supplement to the original policy and test
+            # command. A new review can never grant another write location.
+            for _ in range(supplement_slots(policy)):
+                suffix = uuid.uuid4().hex[:12]
+                extra = (template.replace("{id}", suffix) if "{id}" in template else
+                         str(path.with_name(f"{path.stem}_extra_{suffix}.py")))
+                policy["test_paths"].append(extra)
         if patterns:
             selected = unittest_runner.selected_files(directory, patterns, tree)
             # Preserve the exact selectors of projects initialized before this

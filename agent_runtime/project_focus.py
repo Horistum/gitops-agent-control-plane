@@ -23,7 +23,56 @@ def _functions(nodes):
             yield node.lineno - 1, node.end_lineno, node.name
 
 
-def _windows(text, hunks):
+def _selector(test):
+    """Simple literal dispatch guards, used only to rank helper dependencies."""
+    if not (isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) and len(test.ops) == 1):
+        return None
+    right, op = test.comparators[0], test.ops[0]
+    if isinstance(op, ast.Eq):
+        values = [right]
+    elif isinstance(op, ast.In) and isinstance(right, (ast.List, ast.Tuple, ast.Set)):
+        values = right.elts
+    else:
+        return None
+    if values and all(isinstance(v, ast.Constant) and type(v.value) is str for v in values):
+        return test.left.id, {v.value for v in values}
+
+
+def _helper_references(tree, hunks, lines):
+    """Ignore helper names exclusive to other unchanged dispatch arms.
+
+    The arms and enclosing functions themselves stay visible. Only an unchanged
+    helper *body* in an already fully reviewed blob can lose its automatic read.
+    Never elide a reference from a guard, a common path or a changed statement.
+    """
+    edited = set()
+    for h in hunks:
+        edited.update(range(h.new_start, max(h.new_end, h.new_start + 1)))
+    references = lines.copy()
+    for fn in ast.walk(tree):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        arms = []
+        for node in fn.body:
+            while isinstance(node, ast.If):
+                selector = _selector(node.test)
+                if selector and isinstance(node.body[-1], (ast.Return, ast.Raise)):
+                    body = range(node.test.end_lineno, node.body[-1].end_lineno)
+                    affected = not edited.isdisjoint(range(node.lineno - 1, body.stop))
+                    arms.append((*selector, body, affected))
+                node = node.orelse[0] if len(node.orelse) == 1 else None
+        touched = {}
+        for name, labels, _, affected in arms:
+            if affected:
+                touched.setdefault(name, set()).update(labels)
+        for name, labels, span, _ in arms:
+            if name in touched and labels.isdisjoint(touched[name]):
+                for i in span:
+                    references[i] = ""
+    return references
+
+
+def _windows(text, hunks, *, targeted=False):
     """Omit only entire, unchanged functions. Never parse Git patch text as source."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -44,12 +93,13 @@ def _windows(text, hunks):
         helpers.setdefault(name, []).append((start, stop))
         if not keep.isdisjoint(range(start, stop)):
             keep.update(range(start, stop))
-    names = set(re.findall(r"\w+", "".join(lines[i] for i in sorted(keep)) +
+    references = _helper_references(tree, hunks, lines) if targeted else lines
+    names = set(re.findall(r"\w+", "".join(references[i] for i in sorted(keep)) +
                            "".join(change.before for change in hunks)))
     while names:
         for start, stop in helpers.pop(names.pop(), ()):
             keep.update(range(start, stop))
-            names.update(word for word in re.findall(r"\w+", "".join(lines[start:stop])) if word in helpers)
+            names.update(word for word in re.findall(r"\w+", "".join(references[start:stop])) if word in helpers)
     windows = []
     left = 0
     for start, stop, _ in functions:
@@ -64,7 +114,7 @@ def _windows(text, hunks):
             if not keep.isdisjoint(range(i, j)) or any(line.strip() for line in lines[i:j])]
 
 
-def _excerpts(engine, path, source):
+def _excerpts(engine, path, source, *, targeted=False):
     text = source.get("content")
     if not text or not 8000 <= len(text.encode()) <= 100_000 or source.get("excerpt"):
         return {}
@@ -77,7 +127,7 @@ def _excerpts(engine, path, source):
         hunks = line_hunks(path, original.decode(), text)
         if not hunks or len(hunks) > 64:
             return {}
-        windows = _windows(text, hunks)
+        windows = _windows(text, hunks, targeted=targeted)
     except (Closed, SyntaxError, UnicodeError, RecursionError, ValueError, OverflowError):
         # Optional navigation must never hide an edit on an ambiguous input.
         return {}
@@ -113,7 +163,7 @@ def _supplement(task, payload):
     if not frozen and "independent_checks" not in payload["retrieval"]:
         return False
     if (not frozen or fingerprint(frozen) != extra["frozen_hash"]
-            or [e["path"] for e in frozen["edits"]] != [check.get("frozen")]
+            or [e["path"] for e in frozen["edits"]] != check.get("frozen_paths", [check.get("frozen")])
             or not check.get("required") or check.get("supplement") != extra["reason"]
             or any(payload["sources"].get(e["path"], {}).get("content") != e["content"]
                    for e in frozen["edits"])):
@@ -145,7 +195,7 @@ def _eligible(task, phase, review, sources):
     return True
 
 
-def focus_sources(engine, payload):
+def focus_sources(engine, payload, *, targeted=False):
     """Never trim owner inputs, new files, primary first review or explicit reads."""
     task = engine.task
     review = payload["retrieval"].get("change_review", {})
@@ -171,11 +221,15 @@ def focus_sources(engine, payload):
         prior = task.get("memory", {}).get(phase, {}).get("sources", {})
         required.update(prior)
     reduced = []
+    seen = task.get("memory", {}).get("reviewer", {}).get("sources", {})
     for path in review["modified_originals"]:
         if (path in required or path not in sources or path not in task["working_set"]
                 or not path.endswith(".py") or "#L" in path):
             continue
-        parts = _excerpts(engine, path, sources[path])
+        known = seen.get(path, {})
+        repeat = (targeted and phase == "reviewer" and task.get("repairs")
+                  and known.get("observed_sha256") == known.get("sha256") == sources[path].get("sha256"))
+        parts = _excerpts(engine, path, sources[path], targeted=repeat)
         if (not parts or len(sources) + len(parts) - 1 > engine.policy["limits"]["context_files"]
                 or not parts.keys().isdisjoint(sources)
                 or len(canonical(parts)) + 1500 >= len(canonical(sources[path]))):

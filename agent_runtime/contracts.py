@@ -82,18 +82,24 @@ def response_schema(payload):
     if retrieval.get("independent_checks"):
         fields["data_boundary"] = enum("internal", "external", "stored")
         if phase == "tester":
+            from .project_checks import VARIANTS
             check = retrieval["independent_checks"]
-            kinds = ("boundary", "malformed", "revision")
-            variants = ("boundary", "missing", "wrong_type", "invalid_value", "revision")
-            if "supplement" in check and check["required"]:
-                from .project_checks import VARIANTS
+            strict = check.get("quality_control") == "v2"
+            choices = dict(VARIANTS)
+            if strict and "malformed_variants" in check:
+                choices["malformed"] = check["malformed_variants"]
+            kinds = tuple(choices)
+            if (strict or "supplement" in check) and check.get("required"):
                 available = check["required"] + check.get("additional_if_data", [])
                 kinds = sorted({entry["kind"] for entry in available})
-                choices = dict(VARIANTS, revision=check.get("revision_variants", VARIANTS["revision"]))
-                variants = [v for k in kinds for v in choices[k]]
+                choices["revision"] = check.get("revision_variants", VARIANTS["revision"])
+            variants = [v for k in kinds for v in choices[k]]
+            # A feature missing from the base may fail every variant. Keep
+            # the previous request shape for existing and pending v1 turns.
+            maximum = max(len(choices[k]) for k in kinds) if strict else 3
             fields["probes"] = array(obj({"criterion_id": text(128, 1),
                 "kind": enum(*kinds),
-                "helper": text(100, 1), "base_failures": array(enum(*variants), 3)}), 32)
+                "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), 32)
         elif phase not in {"architect", "test_design"}:
             fields["checked_probes"] = array(text(500, 1), 128)
     if ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
@@ -157,6 +163,7 @@ PROJECT_WORKFLOW = obj({"review_code": {"type": "boolean"}})
 PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
 PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
 PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -184,6 +191,11 @@ GOAL_SCHEMA = obj({"schema": {"type": "integer", "const": 1}, "id": text(128, 1)
                    "machine_conditions": array({"type": "object"}, 256)})
 
 
+def supplement_slots(policy):
+    """Reserve literal paths up front. A path never increases the repair allowance."""
+    return max(1, min(4, policy["limits"]["repairs"]))
+
+
 def validate_configuration(policy, goal):
     validate_instance(policy, POLICY_SCHEMA)
     validate_instance(goal, GOAL_SCHEMA)
@@ -196,15 +208,22 @@ def validate_configuration(policy, goal):
             raise Closed("Token limits must use integer counters")
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
+    quality = workflow.get("quality_control") == "v2"
+    if quality and workflow.get("architect_consultation") != "v1":
+        raise Closed("Quality control requires bounded chief consultation.")
     if workflow.get("architect_consultation") and not workflow.get("independent_checks"):
         raise Closed("Chief consultation requires independent project checks.")
     if workflow.get("independent_checks"):
         from .project_context import is_project
         from .project_edits import scoped_provider
         tests = policy["test_paths"]
+        maximum = 1 + supplement_slots(policy) if quality else 2
         if (not is_project({"policy": policy, "goal": goal}) or not scoped_provider(policy)
-                or len(tests) != 2 or len(set(tests)) != 2
+                or not 2 <= len(tests) <= maximum or len(set(tests)) != len(tests)
+                or (quality and len({Path(p).stem for p in tests}) != len(tests))
                 or any(not Path(p).stem.isidentifier() or not p.endswith(".py") for p in tests)):
+            if quality:
+                raise Closed(f"Independent checks need 2 to {maximum} distinct local test modules.")
             raise Closed("Independent unittest checks need two distinct local project test paths.")
     from .credentials import validate_provider_credentials, validate_reference
     validate_provider_credentials(policy["reasoning"])

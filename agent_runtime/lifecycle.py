@@ -96,12 +96,16 @@ def _reproduce(engine, tests, unfixed):
     bound = {row["test_id"] for row in tests["bindings"]}
     checks = tests["checks"][len(prior["checks"]):]
     revision = {r["test_id"] for r in checks if r["variant"] == "revision"}
-    if (not junit["error_identities"] and failed & revision
+    strict = engine.policy["project_workflow"].get("quality_control") == "v2"
+    reproduced = (bool(revision) and revision <= failed) if strict else bool(failed & revision)
+    if (not junit["error_identities"] and reproduced
             and failed <= {r["test_id"] for r in checks}
             and bound <= executed and not bound.intersection(junit.get("skipped_identities", []))
             and preserved(task, receipt) and any(c["exit_code"] != 0 for c in receipt["commands"])):
-        task["repair_proof"] = dict(unfixed_head=unfixed, test_hash=tests["hash"],
-                                    failed=sorted(failed), receipt=fingerprint(receipt))
+        # Keep this observation provisional while checking the enlarged suite
+        # on the original project. Neither observation authorizes approval.
+        task["supplement"]["proof"] = dict(unfixed_head=unfixed, test_hash=tests["hash"],
+                                           failed=sorted(failed), receipt=fingerprint(receipt))
         return
     task["head"] = task["production_head"]
     task.pop("proposed_tests")
@@ -119,10 +123,13 @@ def verification_step(engine):
             old = task["frozen_tests"]
             if (not frozen_intact(engine, task["head"])
                     or fingerprint(old) != task["supplement"]["frozen_hash"]
+                    or len(tests["edits"]) != len(old["edits"]) + 1
+                    or tests["edits"][-1]["path"] != project_checks.test_path(engine.policy, task)
+                    or tests["hash"] != fingerprint(tests["edits"])
                     or any(tests[key][:len(old[key])] != old[key] for key in ("edits", "bindings", "checks"))):
                 raise Closed("Supplement changed frozen independent tests or their bindings.")
             unfixed = task["supplement"].get("unfixed_head")
-            proof = task.get("repair_proof", {})
+            proof = task["supplement"].get("proof", task.get("repair_proof", {}))
             if unfixed and (proof.get("unfixed_head"), proof.get("test_hash")) != (unfixed, tests["hash"]):
                 # Commit and verify on a separate tick. A recovered verification
                 # always belongs to exactly one of the two negative controls.
@@ -154,7 +161,8 @@ def verification_step(engine):
             else:
                 task["head"] = task["production_head"]
                 task.pop("proposed_tests", None)
-                task.pop("repair_proof", None)
+                if extending:
+                    task["supplement"].pop("proof", None)
                 mismatch = summarize_mismatch({
                     "bindings_not_executed": bound - executed,
                     "expected_assertions_missing": expected - failures,
@@ -165,7 +173,14 @@ def verification_step(engine):
                 repair(engine, verification_transition(phase, False),
                        {"phase": phase, "observation": receipt, "test_mismatch": mismatch})
             return
-        task.pop("supplement", None)
+        if extending:
+            proofs = list(old.get("repair_proofs", []))
+            if unfixed:
+                task["repair_proof"] = proof
+                proofs.append(proof)
+            if proofs and engine.policy["project_workflow"].get("quality_control") == "v2":
+                tests["repair_proofs"] = proofs
+            task.pop("supplement")
         task["frozen_tests"] = tests
         task["independent_baseline"] = receipt
         engine.advance()
