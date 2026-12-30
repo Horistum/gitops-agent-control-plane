@@ -113,8 +113,15 @@ and literal backslashes in patches.
 agentctl approve
 ```
 
-This shows the review again. Type the displayed word to authorize that exact
-decision. A stale decision is refused. A high-risk plan asks for
+Compare the base and candidate IDs with the patch you reviewed. By default,
+`approve` and `retry` show the changed paths, verdicts, findings and test
+evidence without repeating the patch or model summaries. For a full review
+at the confirmation prompt, use `agentctl approve --full` or
+`agentctl retry --full`. You can always inspect `agentctl diff` separately.
+An empty or unreadable candidate patch blocks merge approval in either mode.
+
+Type the displayed word to authorize that exact decision. A stale decision
+is refused. A high-risk plan is always shown in full and asks for
 `approve-work` first and the merge later requires a separate `approve`.
 Press Enter to defer. To stop instead, run `agentctl reject` for an unmerged
 candidate or `agentctl cancel` for other cancellable work. To request a new
@@ -176,7 +183,15 @@ The default is 24 model calls per goal, two repairs and medium risk.
 for unobserved work. Actual usage can exceed an estimate. Cached input is
 part of input. The table shows partial counter coverage and separates unknown
 outcomes from unsent requests, including runs without recorded calls.
-Use `agentctl usage --json` for the detailed accounting. Treat it as private.
+
+In `agentctl usage`, **Reported tokens** adds observed input and output once.
+It excludes estimates. A missing input or output observation on a recorded
+call or an unknown outcome marks the sum `(partial)`. Unsent requests do
+not reduce coverage. A dash means neither input nor output was reported.
+An observed zero stays visible. For example, 300 input tokens (including
+100 cached) and 20 output tokens with one unknown call give `320 (partial)`.
+**Token admission** may be higher because it also reserves estimates.
+Use `agentctl usage --json` for the original structured counters. Treat it as private.
 
 `agentctl history` lists run IDs. Add `--run-id ID` to `status`, `usage`,
 `diff` or `export` to select an earlier run. The state directory defaults to

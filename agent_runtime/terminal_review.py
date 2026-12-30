@@ -32,7 +32,7 @@ def _snapshot(service):
     return store, decision_document(store.state)
 
 
-def _review(store, decision):
+def _review(store, decision, *, full=True):
     state = store.state
     item = decision["item"] or {}
     print("Local Git |", _text(decision["status"]), "| phase", _text(decision["phase"]),
@@ -59,7 +59,10 @@ def _review(store, decision):
     if decision["reviews"]:
         print("\nModel reviews and findings | untrusted text")
         for role, review in decision["reviews"].items():
-            print("  ", _text(role), _text(review["verdict"]), _text(review["summary"]))
+            verdict = _text(review["verdict"])
+            if full:
+                verdict += " " + _text(review["summary"])
+            print("  ", _text(role), verdict)
             for finding in review.get("findings", []):
                 print("    ", _text(finding["severity"]), _text(finding["kind"]), _text(finding["description"]))
     for finding in decision["approval_findings"]:
@@ -71,7 +74,7 @@ def _review(store, decision):
             print("  ", _text(name), _text(evidence_summary(name, proof)))
 
 
-def _patch(service, decision, *, required):
+def _patch(service, decision, *, required, full=True):
     if decision["base"]:
         print("\nBase     ", sha(decision["base"]))
     if not decision["head"] or decision["base"] == decision["head"]:
@@ -83,11 +86,23 @@ def _patch(service, decision, *, required):
     if decision["merge_sha"]:
         print("Merge    ", sha(decision["merge_sha"]))
     try:
-        patch = service.diff(decision["decision_hash"])["diff"]
+        # Compact approval still checks the exact same bound patch. Never
+        # infer the set of paths from untrusted lines in a textual diff.
+        result = service.diff(decision["decision_hash"], include_paths=not full)
+        patch = result["diff"]
     except UnicodeDecodeError:
         raise Closed("The complete diff cannot be displayed as UTF-8.") from None
     if not patch or "\x00" in patch:
         raise Closed("Cannot review an empty or binary diff.")
+    if not full:
+        paths = result["paths"]
+        if not paths:
+            raise Closed("No changed paths for this candidate.")
+        print("Changed files", len(paths))
+        for path in paths:
+            print("  ", _escape(path))
+        print("Review the full patch with agentctl diff or repeat this command with --full.")
+        return
     # Preserve the complete patch (including long lines) outside diagnostic
     # masking. Prefix every line so file contents cannot mimic owner prompts.
     print("Private diff | untrusted file contents, backslashes and control characters escaped")
@@ -145,15 +160,16 @@ def _choice(store, decision, command):
     return choices[name], bindings.get(name)
 
 
-def decide(root: Path, command: str) -> int:
+def decide(root: Path, command: str, *, full=False) -> int:
     """Confirm one exact owner action without holding the writer lock during input."""
     service = RunService(root)
     store, decision = _snapshot(service)
     choice, binding = _choice(store, decision, command)
     name = choice["id"]
-    _review(store, decision)
+    full = full or command not in {"approve", "retry"} or name == "approve-work"
+    _review(store, decision, full=full)
     try:
-        _patch(service, decision, required=name == "approve")
+        _patch(service, decision, required=name == "approve", full=full)
     except (Closed, Unavailable) as exc:
         # A failed diff must block authorization, without trapping the owner
         # in a run they can no longer recover or retire.

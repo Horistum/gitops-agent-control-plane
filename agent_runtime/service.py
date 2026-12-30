@@ -48,7 +48,7 @@ class RunService:
     def act(self, name, decision_hash, *, binding=None, reason=""):
         return action(self.root, name, binding, decision_hash=decision_hash, reason=reason)
 
-    def diff(self, decision_hash):
+    def diff(self, decision_hash, *, include_paths=False):
         from .git import GitRepository
         state = Store(self.root).state
         decision = decision_document(state)
@@ -59,5 +59,8 @@ class RunService:
         # must see the actual text changes even when that driver is selected.
         patch = repo.command("diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
                              decision["base"], decision["head"], "--")
-        return {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
-                "diff": patch.stdout.decode("utf-8")}
+        result = {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
+                  "diff": patch.stdout.decode("utf-8")}
+        if include_paths:
+            result["paths"] = repo.changed(decision["base"], decision["head"])
+        return result

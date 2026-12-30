@@ -241,7 +241,11 @@ class GitRepository:
         return commit
 
     def changed(self, base, head):
-        return [safe_path(x.decode()) for x in self.command("diff", "--name-only", "-z", sha(base), sha(head)).stdout.split(b"\0") if x]
+        # A move affects both paths, including the removed source. Do not let
+        # rename heuristics hide it from policy checks or the owner review.
+        names = self.command("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                             "--no-textconv", sha(base), sha(head), "--").stdout
+        return [safe_path(path.decode()) for path in names.split(b"\0") if path]
 
     def parents(self, commit):
         return self.text("show", "-s", "--format=%P", sha(commit)).split()

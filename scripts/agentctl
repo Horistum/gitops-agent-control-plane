@@ -19,6 +19,7 @@ Usage: scripts/agentctl <command> [args...]
   status | usage | history    Inspect runs, costs and next steps
   diff | approve | reject     Review and decide in the terminal
   resume | retry | replan | cancel    Continue or recover a run
+       approve --full | retry --full   Include the full patch before confirmation
   export NEW_BRANCH      Bring a verified result into the product without switching
   run <start|resume|status|doctor|...>  Advanced controller with explicit inputs
   tour                   See one verified merge and one blocked edit offline

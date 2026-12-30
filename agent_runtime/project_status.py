@@ -28,8 +28,22 @@ def _tokens(totals, observations, count):
                       for name in ("input_tokens", "output_tokens", "cached_input_tokens"))
 
 
+def _reported_tokens(report):
+    fields = ("input_tokens", "output_tokens")
+    observations = report["token_observations"]
+    if not any(observations[name] for name in fields):
+        return "-"
+    # Cached input is already included in input. Admission estimates are not usage.
+    total = sum(report["reported_tokens"][name] for name in fields if observations[name])
+    partial = report["unknown_outcomes"] or any(
+        observations[name] < report["recorded_calls"] for name in fields
+    )
+    return str(total) + (" (partial)" if partial else "")
+
+
 def usage_table(report):
     rows = _accounting(report)
+    rows.append(("Reported tokens", _reported_tokens(report)))
     if "token_budget" in report:
         budget = report["token_budget"]
         rows.extend([("Token admission", f"{budget['charged']} / {budget['limit']}"),

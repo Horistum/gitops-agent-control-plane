@@ -37,10 +37,10 @@ class TerminalReviewTests(unittest.TestCase):
                 return self.service.decision()
         self.fail("Run failed to converge")
 
-    def decide(self, command, answer):
+    def decide(self, command, answer, *, full=False):
         output = StringIO()
         with redirect_stdout(output), patch("builtins.input", side_effect=[answer]) as ask:
-            self.assertEqual(decide(self.root, command), 0)
+            self.assertEqual(decide(self.root, command, full=full), 0)
         ask.assert_called_once()
         return output.getvalue() + ask.call_args.args[0]
 
@@ -56,8 +56,11 @@ class TerminalReviewTests(unittest.TestCase):
         candidate = self.advance()
         calls = self.service.status()["model_calls"]
         text = self.decide("approve", "approve")
-        for value in (candidate["head"], "TASK1:test_value", "candidate_evidence", "app.py", "+    return 2"):
+        for value in (candidate["base"], candidate["head"], "TASK1:test_value", "candidate_evidence",
+                      "Changed files 2", "app.py", "tests/test_task_1.py", "agentctl diff", "--full"):
             self.assertIn(value, text)
+        self.assertNotIn("+    return 2", text)
+        self.assertNotIn("Private diff", text)
         status = self.service.status()
         self.assertEqual((status["model_calls"], status["phase"]), (calls, "merge"))
         self.assertEqual(status["product"]["base_ref_sha"], work["base"])
@@ -93,13 +96,23 @@ class TerminalReviewTests(unittest.TestCase):
         self.assertNotIn("\nFaked prompt", text)
         for bad in ("\x1b", "\u202e", "\x9b", "\r", "\u2066"):
             self.assertNotIn(bad, text)
+        compact = self.decide("approve", "")
+        self.assertIn("reviewer ready", compact)
+        self.assertIn("low testing Check output\\u2066", compact)
+        self.assertNotIn("Faked prompt", compact)
+        self.assertNotIn("| +#", compact)
+        self.assertIn(text, self.decide("approve", "", full=True))
         for answer in ("", "yes", "reject", EOFError(), KeyboardInterrupt()):
             with self.subTest(answer=answer):
                 self.assertIn("No action", self.decide("approve", answer))
                 self.assertEqual(self.service.decision(), before)
-        with patch.object(RunService, "diff", return_value={"diff": ""}):
-            with self.assertRaisesRegex(Closed, "empty"):
-                self.decide("approve", "approve")
+        for bad in ("", "one\x00two", UnicodeDecodeError("utf8", b"\xff", 0, 1, "invalid")):
+            with self.subTest(diff=bad), patch.object(RunService, "diff", side_effect=[
+                    bad if isinstance(bad, Exception) else {"diff": bad}]), patch("builtins.input") as ask:
+                with redirect_stdout(StringIO()), self.assertRaises(Closed):
+                    decide(self.root, "approve")
+                ask.assert_not_called()
+                self.assertEqual(self.service.decision(), before)
         self.decide("reject", "reject")
         self.assertEqual(self.service.status()["status"], "CANCELLED")
         self.assertEqual(self.engine.repo.resolve("main"), before["base"])
@@ -161,12 +174,43 @@ class TerminalReviewTests(unittest.TestCase):
         self.assertEqual(recorded["binding"], before["pending_effect"])
         self.assertEqual(recorded["decision_hash"], before["decision_hash"])
 
+    def test_retry_after_a_lost_review_summarizes_the_candidate_without_replaying_it(self):
+        def lose_review(payload, result, _):
+            if payload["phase"] == "reviewer":
+                raise Unavailable("response lost")
+        self.start(transform=lose_review)
+        before = self.advance("BLOCKED_POLICY")
+        calls = len(self.engine.reasoning.calls)
+        compact = self.decide("retry", "")
+        full = self.decide("retry", "", full=True)
+        for text in (compact, full):
+            for value in (before["pending_effect"], before["head"], "candidate_evidence",
+                          "already have been charged", "retry-effect"):
+                self.assertIn(value, text)
+        self.assertIn("tests/test_task_1.py", compact)
+        self.assertNotIn("+    return 2", compact)
+        self.assertIn("+    return 2", full)
+        self.assertEqual(self.service.decision(), before)
+        with patch.object(RunService, "diff", side_effect=Unavailable("missing object")):
+            self.assertIn("Diff unavailable", self.decide("retry", "retry-effect"))
+        self.assertEqual(len(self.engine.reasoning.calls), calls)
+        self.assertEqual(self.service.decision()["recent_actions"][-1]["binding"], before["pending_effect"])
+
     def test_receipt_recovery_never_prompts_for_a_replacement(self):
         self.start()
         with patch.object(self.engine.store, "after_receipt", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.engine.tick()
         before = self.service.decision()
+        receipt = self.root / "receipts" / (before["pending_effect"] + ".json")
+        delayed = receipt.rename(receipt.with_suffix(".delayed"))
+        def arrive(prompt):
+            self.assertIn("retry-effect", prompt)
+            delayed.rename(receipt)
+            return "retry-effect"
+        with redirect_stdout(StringIO()), patch("builtins.input", side_effect=arrive):
+            with self.assertRaisesRegex(Closed, "must be reconciled"):
+                decide(self.root, "retry")
         text = self.decide("retry", "retry-effect")
         self.assertIn("reconcile-effect", text)
         self.assertEqual(self.service.decision(), before)

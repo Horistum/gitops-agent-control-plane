@@ -73,7 +73,10 @@ def parser():
         ("retry", "Review a recovery action for an interrupted or failed operation."),
         ("replan", "Retire this attempt and plan again within this run's budget."),
     ):
-        add(name, description)
+        sub = add(name, description)
+        if name in {"approve", "retry"}:
+            sub.add_argument("--full", action="store_true",
+                             help="Include model summaries and the full candidate patch before confirmation.")
     export = add("export", "Create a new local branch at a verified merge. Does not switch or push.",
                  historical=True)
     export.add_argument("branch", help="New local branch name")
@@ -186,7 +189,7 @@ def _execute(project, args):
         print("Created local branch", args.branch, "at verified merge", merge)
         print("Working tree and current branch unchanged. Nothing pushed.")
     else:
-        return decide(root, op)
+        return decide(root, op, full=getattr(args, "full", False))
     return 0
 
 
