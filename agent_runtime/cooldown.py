@@ -28,7 +28,7 @@ _STATUS = {401: "AUTH", 403: "AUTH", 408: "TIMEOUT", 429: "RATE_LIMIT",
 # exec --json often supplies only a message, even inside turn.failed.
 # Do not match incidental numbers, help text or a reminder to check limits.
 _HTTP = re.compile(r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?: error)?|(?:last |http )?status(?: code)?)"
-                   r"\s*[:=]?\s*(\d{3})\b|\b(429)\s+too many requests\b", re.I)
+                   r"\s*[:=]?\s*(\d{3})\b|\b(429)\s+(?:too many requests|rate[ _-]limit)\b", re.I)
 _QUOTA = re.compile(r"\b(?:insufficient_quota|quota_exceeded|usage_limit_reached|"
                     r"(?:hit|reached|exceeded) (?:your |the )?(?:usage limit|quota)|"
                     r"(?:usage limit|quota) (?:reached|exceeded|exhausted))\b", re.I)

@@ -74,6 +74,16 @@ class CodexDiagnosticTests(unittest.TestCase):
                              {"source": "turn.failed", "category": "RATE_LIMIT", "http_status": 429,
                               "limit_kind": "unspecified", "evidence": "http_message"})
 
+    def test_short_status_with_a_reason_preserves_cooldown_without_inventing_a_quota(self):
+        for message in ("429 rate limit", "429 Too Many Requests", "429 rate-limit"):
+            event = json.dumps({"type": "error", "message": message}).encode()
+            self.assertEqual(codex_failure(event, b""),
+                             {"source": "error", "category": "RATE_LIMIT", "http_status": 429,
+                              "limit_kind": "unspecified", "evidence": "http_message"})
+        for message in ("429 records", "line 429", "429 rate limits documented"):
+            event = json.dumps({"type": "error", "message": message}).encode()
+            self.assertEqual(codex_failure(event, b"")["category"], "UNKNOWN")
+
     def test_machine_fields_outrank_messages_and_generic_error_types(self):
         for key in ("status", "status_code", "statusCode", "http_status"):
             error = {key: "429", "code": "insufficient_quota", "type": "rate_limit_exceeded",
