@@ -224,12 +224,16 @@ class Controller:
             payload["worker_binding"] = binding(self, task, phase)
         if project:
             from .change_review import add_review_context
+            from .prompts import project_profile
+            payload["retrieval"].update(project_profile(self.policy))
             activity = task.get("context_activity")
             if activity and ("split" in activity[-1] or "rejected" in activity[-1]):
                 payload["retrieval"]["excerpt_adjustments"] = {
                     key: activity[-1].get(key, 0) for key in ("split", "rejected")}
             payload["memory"] = compact_memory(previous, sources)
             add_review_context(self, payload)
+            from .project_focus import focus_sources
+            focus_sources(self, payload)
             protect_delivery(self, payload, previous)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")

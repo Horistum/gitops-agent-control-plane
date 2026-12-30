@@ -112,7 +112,7 @@ class ProjectTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def blocked_codex(self):
+    def blocked_codex(self, *settings, tokens="320000"):
         self.isolated_test_peer()
         home = self.root / "codex"
         home.mkdir(mode=0o700)
@@ -121,7 +121,7 @@ class ProjectTests(unittest.TestCase):
         (self.root / "codex-bin" / "codex").symlink_to(sys.executable)
         self.enterContext(patch.dict(os.environ, PATH=str(self.root / "codex-bin") + os.pathsep + os.environ["PATH"]))
         self.invoke("init", "--allow", "app.py", "--image", IMAGE, "--codex-home", str(home),
-                    "--tokens", "320000")
+                    "--tokens", tokens, *settings)
         _, head, config, goal, _ = self.project.inputs("Return two")
         with patch("agent_runtime.reasoning.Reasoning.preflight"):
             engine = self.project.start(config, goal, head)
@@ -170,6 +170,26 @@ class ProjectTests(unittest.TestCase):
             provider.assert_not_called()
         self.assertEqual(snapshot(), before)
 
+    def test_account_observation_before_first_run_never_executes_product_or_replaces_damaged_run(self):
+        home = self.root / "home"
+        home.mkdir()
+        self.invoke("init", "--allow", "app.py", "--image", IMAGE, "--codex-home", str(home))
+        observation = {"status": "available", "windows": [], "ordinary_usage_allowed": True, "reached": None}
+        with patch("agent_runtime.project_cli.read_limits", return_value=observation) as query, \
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
+            self.assertEqual(json.loads(self.invoke("limits", "--json")), observation)
+            self.assertEqual(query.call_args.args[0]["codex_home"], str(home))
+            self.assertFalse(self.project.current.exists())
+            self.assertFalse((self.project.home / "runs").exists())
+            self.project.current.symlink_to("dangling")
+            self.invoke("limits", expected=2)
+            self.project.current.unlink()
+            settings = read_json(self.project.settings)
+            settings["policy"]["product"] = "/wrong"
+            atomic_json(self.project.settings, settings)
+            self.invoke("limits", expected=2)
+            query.assert_called_once()
+
     def test_limits_observes_older_runs_but_rejects_changed_authority(self):
         root = self.blocked_codex()
         path = root / "state.json"
@@ -200,17 +220,20 @@ class ProjectTests(unittest.TestCase):
             self.assertTrue(0 < seconds <= 240)
             atomic_json(root / COOLDOWN_FILE, {"retry_at": 0, "strikes": 1})
 
-        with patch("agent_runtime.terminal_review.time.sleep") as sleep, patch("agent_runtime.reasoning.run") as call:
+        with patch("agent_runtime.terminal_review.time.sleep") as sleep, patch("agent_runtime.reasoning.run") as call, \
+                patch("agent_runtime.terminal_review.read_limits", return_value={"status": "unavailable"}) as query:
             self.assertIn("cooldown", self.invoke("retry", expected=2))
             sleep.assert_not_called()
             sleep.side_effect = KeyboardInterrupt
             self.assertIn("Stopped", self.invoke("retry", "--wait", expected=130))
+            query.assert_not_called()
             self.assertEqual((root / "state.json").read_bytes(), state)
             sleep.side_effect = elapsed
             self.assertIn("No action taken", self.invoke("retry", "--wait"))
             self.assertEqual((root / "state.json").read_bytes(), state)
             self.assertIn("Recorded retry-effect", self.invoke("retry", "--wait", answer="retry-effect"))
             self.assertEqual(sleep.call_count, 2)
+            self.assertEqual(query.call_count, 2)
             call.assert_not_called()
         self.assertEqual(json.loads(self.invoke("usage", "--json"))["unknown_outcomes"], 1)
 

@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_runtime.codex_limits import read_limits
 from agent_runtime.contracts import ROLE_SCHEMAS, SCOPED_SCHEMAS, response_schema
 from agent_runtime.io import Unavailable, canonical, isolated_environment, run
-from agent_runtime.reasoning import Reasoning
+from agent_runtime.prompts import PROJECT_PROFILE
+from agent_runtime.reasoning import Reasoning, provider_request
 from agent_worker.capabilities import inspect_cli
 
 
@@ -25,7 +26,8 @@ SCHEMAS = {
 READY = {"verdict": "ready", "summary": "Local response", "risk": "low",
          "requested_files": [], "requested_searches": [], "requested_facts": [], "findings": [],
          "acceptance_evidence": []}
-LEGACY = {"phase": "developer", "goal": "local-test-input"}
+LEGACY = {"phase": "developer", "goal": "local-test-input",
+          "sources": {"file.py": {"content": "untrusted fixture marker"}}}
 FINAL_TEST = {"phase": "tester", "goal": "local-test-input",
               "retrieval": {"final_test_turn": True, "context_followups_remaining": 0}}
 FINAL_PLAN = {"phase": "architect", "goal": "local-test-input",
@@ -50,8 +52,14 @@ CASES = (
      {**READY, "verdict": "blocked", "summary": "Missing source", "working_set": [], "steps": [], "anchors": []}),
     (FINAL_TEST, response_schema(FINAL_TEST),
      {**READY, "verdict": "blocked", "summary": "Missing AC-1 fixture", "edits": [], "bindings": []}),
+    ({**LEGACY, "retrieval": {"codex_profile": PROJECT_PROFILE}},
+     ROLE_SCHEMAS["developer"], {**READY, "edits": []}),
     (LEGACY, ROLE_SCHEMAS["developer"], None),
 )
+
+
+def _prompt_bytes(body):
+    return len(canonical({k: body[k] for k in ("instructions", "input", "tools", "text") if k in body}))
 
 
 class ResponsesFixture(BaseHTTPRequestHandler):
@@ -70,6 +78,20 @@ class ResponsesFixture(BaseHTTPRequestHandler):
                 or not any(canonical(payload).decode() in text for text in prompt)):
             self.send_error(400)
             return
+        if index == 0:
+            self.server.original_size = _prompt_bytes(body)
+        if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE:
+            # One CLI sends instructions separately, another as a developer item.
+            trusted = [body.get("instructions", "")]
+            trusted += [part.get("text", "") for item in body["input"] if item.get("role") == "developer"
+                        for part in item.get("content", [])]
+            brief = provider_request(payload)["instructions"]
+            if (sum(text.count(brief) for text in trusted) != 1
+                    or any("untrusted fixture marker" in text for text in trusted)
+                    or any(brief in text for text in prompt)):
+                self.send_error(400)
+                return
+            self.server.project_size = _prompt_bytes(body)
         if proposal is None:
             self.send_response(429)
             self.send_header("Content-Type", "application/json")
@@ -119,6 +141,9 @@ def check_exec(adapter, server):
                 raise SystemExit("Unexpected diagnosis of HTTP 429")
         else:
             raise SystemExit("HTTP 429 did not stop the model call")
+    print(f"Loopback prompt bytes | default {server.original_size} | project {server.project_size}")
+    if server.project_size >= server.original_size:
+        raise SystemExit("Project role instructions did not reduce the direct CLI prompt")
     if server.requests != len(CASES):
         raise SystemExit(f"Expected exactly {len(CASES)} local requests with no retries")
 

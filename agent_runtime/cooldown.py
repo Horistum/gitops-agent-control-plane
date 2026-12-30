@@ -42,14 +42,28 @@ _SIGNALS = (
 )
 _PATTERNS = [(name, re.compile(r"\b(?:" + pattern + r")\b", re.I)) for name, pattern in _SIGNALS]
 _RETRY = re.compile(r"""\bretry[-_]after["']?\s*[:=]\s*["']?([0-9]+)(?=["'\s,;}]|$)""", re.I)
+_RETRY_IN = re.compile(
+    r"\b(?:try again|retry) in ([0-9]{1,7})(?:\.([0-9]{1,3}))?\s*"
+    r"(ms|milliseconds?|s|seconds?|m|minutes?)\b(?!\s*[0-9])", re.I)
 
 
-def _delay(value):
-    if type(value) is int and value >= 0:
-        return min(value, _MAX_WAIT)
+def _delay(value, *, milliseconds=False):
     if isinstance(value, str) and value.isascii() and value.isdecimal():
-        return min(int((value.lstrip("0") or "0")[:5]), _MAX_WAIT)
-    return 0
+        value = int((value.lstrip("0") or "0")[:8])
+    if type(value) is not int or value < 0:
+        return 0
+    return min((value + 999) // 1000 if milliseconds else value, _MAX_WAIT)
+
+
+def _retry_in(message):
+    """Only explicit relative hints. Never guess a timezone, date or reset window."""
+    for match in _RETRY_IN.finditer(message):
+        thousandths = int(match[1]) * 1000 + int((match[2] or "").ljust(3, "0"))
+        unit = match[3].lower()
+        if unit == "ms" or unit.startswith("milli"):
+            yield _delay((thousandths + 999) // 1000, milliseconds=True)
+        else:
+            yield _delay(thousandths * (60 if unit.startswith("m") else 1), milliseconds=True)
 
 
 def _fields(error):
@@ -78,8 +92,11 @@ def _fields(error):
         headers = error.get("headers")
         for fields in (error, headers if isinstance(headers, dict) else {}):
             for key, value in fields.items():
-                if key.lower().replace("-", "_") in ("retry_after", "retry_after_seconds"):
+                field = key.lower().replace("-", "_")
+                if field in ("retry_after", "retry_after_seconds", "retryafterseconds"):
                     delay = max(delay, _delay(value))
+                elif field in ("retry_after_ms", "retryafterms"):
+                    delay = max(delay, _delay(value, milliseconds=True))
         error = error.get("error")
 
     message = "\n".join(messages)
@@ -118,6 +135,7 @@ def _classify(source, error):
         elif detail.get("provider_code") in ("rate_limit_exceeded", "rate_limit_reached", "rate_limited"):
             kind = "rate"
         detail["limit_kind"] = kind
+        delay = max(delay, max(_retry_in(message), default=0))
     if delay:
         detail["retry_after"] = delay
     return dict(detail, category=category)

@@ -22,6 +22,7 @@ from .verification import validate_selectors
 
 DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
 REPORT = ".agent-control-junit.xml"
+TOKEN_ALLOWANCES = {"overhead": 10000, "output_reserve": 2000}
 
 
 def _private(path, *, create=False):
@@ -59,7 +60,7 @@ def _token_settings(total, entries):
         if entries:
             raise Closed("--role-tokens requires --tokens for the whole run.")
         return None
-    settings = {"total": total, "limits": {}, "overhead": 10000, "output_reserve": 2000}
+    settings = {"total": total, "limits": {}, **TOKEN_ALLOWANCES}
     minimum = settings["overhead"] + settings["output_reserve"]
     for entry in entries:
         role, _, amount = entry.partition("=")
@@ -223,12 +224,17 @@ class Project:
         _private(self.home.parent)
         _private(self.home)
 
-    def inputs(self, objective, acceptance=None, *, keep=()):
+    def configuration(self):
         self.ready()
-        checkout, head = self.checkout()
         settings = read_json(self.settings)
         if settings["schema"] != 1:
             raise Closed("Unsupported project file. Run agentctl init --replace.")
+        _local(settings["policy"], self.product)
+        return settings
+
+    def inputs(self, objective, acceptance=None, *, keep=()):
+        settings = self.configuration()
+        checkout, head = self.checkout()
         return checkout, head, *_inputs(settings, checkout, head, objective, acceptance, keep=keep)
 
     def _run(self, key=None):

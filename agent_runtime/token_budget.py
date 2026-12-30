@@ -77,6 +77,11 @@ def _input_size(size):
     return max(1, (size + 2) // 3)
 
 
+def admission_estimate(size, overhead, output_reserve):
+    """Price a serialized request size in bytes, without opening a ledger."""
+    return _input_size(size) + overhead + output_reserve
+
+
 def _empty(limit):
     return dict(limit=limit, reserved=0, recorded=0, unknown=0, not_dispatched=0,
                 calls_without_usage=0, estimated_tokens=0, charged=0,
@@ -193,7 +198,7 @@ class TokenBudget:
 
     def estimate(self, request, *, output_reserve=None):
         """Return the prospective charge without reserving or dispatching."""
-        return _input_size(len(_payload(request))) + self._overhead(self._read()) + self._output(output_reserve)
+        return admission_estimate(len(_payload(request)), self._overhead(self._read()), self._output(output_reserve))
 
     def _report(self, entries):
         overhead = self._overhead(entries)
@@ -292,7 +297,7 @@ class TokenBudget:
                 # prospective cost below counts the same reservation once.
                 del entries[key]
         report = self._report(entries)
-        needed = _input_size(entry["size"]) + report["calibrated_overhead"] + entry["output_reserve"]
+        needed = admission_estimate(entry["size"], report["calibrated_overhead"], entry["output_reserve"])
         # Report the immutable role cap first if both limits would be hit.
         # Uncapped roles only share the run total, including after an increase.
         role_budget = report["by_role"][role] if role in self._policy["limits"] else None

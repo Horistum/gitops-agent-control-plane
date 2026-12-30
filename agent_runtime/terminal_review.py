@@ -4,14 +4,17 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
+from .codex_limits import read_limits, recheck_delay, restricted
 from .cooldown import COOLDOWN_FILE, Cooldown
 from .decisions import decision_document
 from .diagnostics import safe_text
 from .explain import action_guidance, evidence_summary
+from .formatting import table
 from .git import sha
 from .io import Closed, Unavailable
 from .planning import replan_minimum
-from .recovery import TERMINAL
+from .project_status import limit_rows
+from .recovery import TERMINAL, pending_model_frame
 from .service import RunService
 from .store import Store, validate_authority
 
@@ -189,38 +192,130 @@ def _choice(store, decision, command):
     return choices[name], bindings.get(name)
 
 
-def _wait_for_retry(service, store, decision):
-    """Wait for one eligible pending effect. Never hold the run lock or auto-confirm."""
+def _current_project(store):
+    from .project import Project
+    from .project_context import is_project
+
+    if is_project(store.state) and Project(store.state["policy"]["product"]).root() != store.root:
+        raise Closed("The current project run changed. Review agentctl status.")
+
+
+def _replacement_preview(store, *, wait):
+    """Keep the original charge in both estimates. No reservation or owner action."""
+    from .project_budget import replacement_budget
+    from .project_context import downstream_roles, is_project
+
     state = store.state
+    pending = state["pending"]
+    if pending["id"] in state.get("receipts", {}):
+        raise Closed("The recorded receipt is missing. Restore it before recovery.")
+    role = pending["request"]["payload"]["phase"]
+    if is_project(state):
+        minimum = 1 + len(downstream_roles(state, role))
+        remaining = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+        if minimum > remaining:
+            raise Closed(f"The replacement and remaining route require at least {minimum} calls. "
+                         f"Only {remaining} remain. The original reservation stays charged.")
+    estimate, budget = replacement_budget(store)
+    if budget is None:
+        return
+    print("Estimated replacement", estimate, "tokens for", role, "| remaining", budget["remaining"],
+          "| unknown reservations stay charged")
+    shortfall = "run limit" if estimate > budget["remaining"] else None
+    if role in state["policy"]["limits"]["tokens"]["limits"]:
+        remaining = budget["by_role"][role]["remaining"]
+        print("Remaining role allowance", remaining)
+        if estimate > remaining:
+            shortfall = "fixed role limit"
+    if shortfall:
+        # A rebuilt request can omit optional context or use a narrower final schema.
+        warning = f"The estimated replacement exceeds the {shortfall}. Inspect agentctl budget."
+        if wait:
+            raise Closed(warning + " Use agentctl retry for manual review without waiting.")
+        print(warning, "Resume checks the actual request and may stop before dispatch.")
+
+
+def _retry_choice(service, store, decision, wait):
+    """Inspect one replacement without a writer lock. Only --wait may contact Codex."""
+    state = store.state
+    reasoning = state["policy"]["reasoning"]
     if ("retry-effect" not in decision["actions"] or decision["paused"]
-            or state["policy"]["reasoning"]["kind"] != "codex" or state.get("external_budget")
-            or state["policy"]["reasoning"].get("worker") is not None):
-        return store, decision
+            or reasoning["kind"] != "codex" or state.get("external_budget")
+            or reasoning.get("worker") is not None):
+        return _choice(store, decision, "retry")
+    _current_project(store)
+    pending_model_frame(state, decision["pending_effect"])
     receipt = service.root / "receipts" / (decision["pending_effect"] + ".json")
-    if receipt.exists():
-        return store, decision
-    timer = Cooldown(service.root / COOLDOWN_FILE).active()
-    if not timer:
-        return store, decision
-    seconds = timer["retry_after"]
-    if seconds > 3601:
-        raise Closed("Unusually long Codex cooldown. Check agentctl status before retrying.")
-    print(f"Waiting {seconds}s for the local cooldown. Quota unknown. Ctrl+C leaves the run unchanged.",
-          flush=True)
-    time.sleep(seconds)
-    current, refreshed = _snapshot(service)
-    if refreshed["decision_hash"] != decision["decision_hash"]:
-        raise Closed("Decision changed while waiting. Review agentctl status.")
-    return current, refreshed
+    present = receipt.is_file()
+    if receipt.is_symlink() or (receipt.exists() and not present):
+        raise Closed("Invalid receipt path. Inspect the original model receipt before recovery.")
+    if not present:
+        _replacement_preview(store, wait=wait)
+        if wait:
+            _wait_for_retry(service, store, decision, receipt)
+    choice, binding = _choice(store, decision, "retry")
+    if present != (choice["id"] == "reconcile-effect"):
+        raise Closed("Receipt changed during review. Inspect agentctl status.")
+    return choice, binding
+
+
+def _wait_for_retry(service, store, decision, receipt):
+    """Wait for cooldown and at most one account reset. Neither permits dispatch."""
+    state = store.state
+    reasoning = state["policy"]["reasoning"]
+    cooldown = Cooldown(service.root / COOLDOWN_FILE)
+
+    def refresh():
+        current, refreshed = _snapshot(service)
+        if (refreshed["decision_hash"] != decision["decision_hash"]
+                or current.state["revision"] != state["revision"]):
+            raise Closed("Decision changed while waiting. Review agentctl status.")
+        _current_project(current)
+        if receipt.exists() or receipt.is_symlink():
+            raise Closed("A receipt arrived. Use agentctl retry to review reconciliation.")
+        cooldown.check()
+
+    timer = cooldown.active()
+    waited = timer["retry_after"] if timer else 0
+    if waited:
+        if waited > 3601:
+            raise Closed("Unusually long Codex cooldown. Check agentctl status before retrying.")
+        print(f"Waiting {waited}s for the local cooldown. Quota unknown. Ctrl+C leaves the run unchanged.",
+              flush=True)
+        time.sleep(waited)
+        refresh()
+
+    if Path(reasoning["codex_home"]).resolve().is_relative_to(Path(state["policy"]["product"]).resolve()):
+        raise Closed("Codex account checks require a home outside the product checkout.")
+    for attempt in range(2):
+        print("Checking Codex account limits. No model turn or retry.", flush=True)
+        limits = read_limits(reasoning)
+        refresh()
+        print(table(limit_rows(limits)))
+        if limits["status"] == "login_required":
+            raise Closed("Check codex login status for the run's Codex home before retrying.")
+        if not restricted(limits):
+            if attempt and limits.get("ordinary_usage_allowed") is not True:
+                raise Closed("The earlier restriction could not be cleared. Check agentctl limits later.")
+            if limits["status"] != "available" or limits["ordinary_usage_allowed"] is None:
+                print("Account availability unknown. Check /status in Codex CLI before confirming.")
+            return
+        delay = recheck_delay(limits, time.time())
+        if attempt or not delay or waited + delay > 3601:
+            raise Closed("Codex reports an account restriction. Check agentctl limits later. No action taken.")
+        print(f"Waiting {delay}s for one more account check. Ctrl+C leaves the run unchanged.", flush=True)
+        time.sleep(delay)
+        refresh()
 
 
 def decide(root: Path, command: str, *, full=False, wait=False) -> int:
     """Confirm one exact owner action without holding the writer lock during input."""
     service = RunService(root)
     store, decision = _snapshot(service)
-    if command == "retry" and wait:
-        store, decision = _wait_for_retry(service, store, decision)
-    choice, binding = _choice(store, decision, command)
+    if command == "retry":
+        choice, binding = _retry_choice(service, store, decision, wait)
+    else:
+        choice, binding = _choice(store, decision, command)
     name = choice["id"]
     full = full or command not in {"approve", "retry"} or name == "approve-work"
     _review(store, decision, full=full)
@@ -250,9 +345,12 @@ def decide(root: Path, command: str, *, full=False, wait=False) -> int:
         # The actual merge independently checks the base and updates it by CAS.
         if service.status()["product"]["base_ref_sha"] != decision["base"]:
             raise Closed("The run's base branch changed. Approval refused.")
+    if name == "retry-effect":
+        _current_project(store)
     result = service.act(name, decision["decision_hash"], binding=binding)
     print("Recorded", token, "|", _text(result["status"]), "| phase", _text(result["phase"]))
     if result["status"] not in TERMINAL:
         ready = not result["paused"] and result["status"] in {"RUNNING", "WAITING_EXTERNAL"}
-        print("Next: agentctl resume" if ready else "Next: agentctl status")
+        resume = "agentctl resume --one" if name == "retry-effect" else "agentctl resume"
+        print("Next:", resume if ready else "agentctl status")
     return 0

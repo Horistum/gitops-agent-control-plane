@@ -37,6 +37,27 @@ class CodexDiagnosticTests(unittest.TestCase):
             self.assertEqual(result.get("retry_after"), expected)
             self.assertEqual(result["category"], "RATE_LIMIT")
 
+    def test_explicit_relative_retry_hints_round_up_without_copying_provider_text(self):
+        examples = [
+            ({"retryAfterMs": 60001}, 61), ({"headers": {"retry-after-ms": "999"}}, 1),
+            ({"retry_after_ms": True}, None), ({"retryAfterSeconds": "90"}, 90),
+            ({"message": "Please try again in 1.25 minutes."}, 75),
+            ({"message": "Retry in 0.1s"}, 1), ({"message": "Retry in 5.2 seconds"}, 6),
+            ({"message": "Retry in 1201ms"}, 2), ({"message": "Retry in 300 minutes"}, 3600),
+            ({"message": "Retry in 1m 12s"}, None), ({"message": "Try again at 14:31 UTC"}, None),
+            ({"message": "Retry in 10s", "retry_after_ms": 122001}, 123),
+            ({"message": "Retry in 75.5s", "retry_after": 25}, 76),
+        ]
+        for error, delay in examples:
+            with self.subTest(error=error):
+                error = dict(error, status=429, debug="PRIVATE")
+                event = json.dumps({"type": "turn.failed", "error": error}).encode()
+                diagnostic = codex_failure(event, b"")
+                self.assertEqual(diagnostic.get("retry_after"), delay)
+                self.assertEqual(diagnostic["limit_kind"], "unspecified")
+                self.assertNotIn("PRIVATE", json.dumps(diagnostic))
+        self.assertNotIn("retry_after", codex_failure(b"", b"HTTP 401. Retry in 42s."))
+
     def test_malformed_events_and_model_content_are_never_diagnostics(self):
         data = (b'\xff\n[]\nnull\n{"type":[]}\n{"type":"error","type":"error","message":"429"}\n'
                 b'{"type":"item.completed","item":{"text":"HTTP 429 Retry-After: 55"}}\n'

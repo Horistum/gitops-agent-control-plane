@@ -1,6 +1,7 @@
 """Opt-in account observation. No thread, turn, receipt or controller writes."""
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import signal
@@ -24,6 +25,24 @@ _REACHED = frozenset({
 
 def _empty(status):
     return {"status": status, "windows": [], "ordinary_usage_allowed": None, "reached": None}
+
+
+def restricted(limits):
+    """Only explicit account signals can report a restriction. No positive grant."""
+    return (limits["status"] == "available"
+            and (limits["ordinary_usage_allowed"] is False or limits["reached"] is not None))
+
+
+def recheck_delay(limits, now):
+    """One nearby reset can guide another observation, never authorize a call."""
+    if restricted(limits):
+        resets = [w["resets_at"] for w in limits["windows"]
+                  if w["used_percent"] == 100 and w["resets_at"] is not None and w["resets_at"] > now]
+        if resets:
+            delay = math.ceil(min(resets) - now)
+            if delay <= 300:
+                return delay
+    return None
 
 
 def _safe_home(home):

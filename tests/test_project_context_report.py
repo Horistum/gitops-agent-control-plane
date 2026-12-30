@@ -39,14 +39,16 @@ class ContextReportTests(unittest.TestCase):
         self.store.save()
 
     def call(self, sources, *, turn=0, role="tester", verdict="need_context", ask=(),
-             omitted=(), retrieval=None, error=False):
+             omitted=(), retrieval=None, error=False, usage=None):
         task = self.store.state["task"]
         task["turn"] = turn
         payload = dict(phase=role, task=dict(task, context_rounds=turn), sources=sources,
                        goal="PRIVATE GOAL", omitted_paths=list(omitted), retrieval=retrieval or {})
         response = dict(verdict=verdict, requested_files=list(ask), requested_searches=["PRIVATE SEARCH"],
                         summary="PRIVATE SUMMARY", edits=[] if verdict != "ready" else [{"content": "PRIVATE"}])
-        output = {"protocol_error": "PRIVATE ERROR"} if error else {"result": response, "provider": "PRIVATE"}
+        output = {"protocol_error": "PRIVATE ERROR"} if error else {"result": response, "provider": {"name": "PRIVATE"}}
+        if usage is not None:
+            output["usage"] = usage
         self.store.effect("model", payload, lambda _: output)
         self.store.save()
         return self.store.last_effect_id
@@ -139,6 +141,19 @@ class ContextReportTests(unittest.TestCase):
         state["pending"]["dispatch_state"] = "not_started"
         self.store.save()
         self.assertIn("not_dispatched", self.invoke())
+
+    def test_summary_is_path_free_and_preserves_partial_observations_per_attempt(self):
+        self.store.state["policy"]["reasoning"] = {"kind": "codex"}
+        self.call({"path-secret": {"content": "á"}}, usage={"input_tokens": 0, "output_tokens": 6,
+                                                              "reasoning_output_tokens": 2})
+        self.call({}, turn=1, verdict="ready", usage={"output_tokens": 3})
+        self.store.state["task"]["attempt"] += 1
+        self.call({}, usage={})
+        text = self.invoke("--summary", "--role", "tester")
+        self.assertIn("1 | tester | 2 | 1 | 0 | 0 | 2 | 0* | 9 | -", text)
+        self.assertIn("2 | tester | 1 | 1 | 0 | 0 | 0 | - | - | -", text)
+        self.assertNotIn("path-secret", text)
+        self.assertNotIn("reasoning_output_tokens", self.invoke("--json"))
 
     def test_control_characters_and_secret_values_are_not_rendered(self):
         self.call({}, ask=["\x1b[2J", "danger\nPRIVATE", "AUTH_TOKEN=PRIVATE", "test\u202epy"])

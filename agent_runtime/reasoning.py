@@ -13,7 +13,7 @@ from .cooldown import COOLDOWN_FILE, Cooldown, codex_failure
 from .credentials import CredentialResolver, validate_provider_credentials
 from .io import Closed, InvalidJSON, Unavailable, canonical, isolated_environment, loads, read_json, run
 from .usage import codex_usage, validate_usage
-from .prompts import SHARED_INSTRUCTIONS, codex_request
+from .prompts import PROJECT_BRIEF, PROJECT_PROFILE, SHARED_INSTRUCTIONS, codex_request
 from .diagnostics import command_failure, safe_text
 
 REVIEW_EVIDENCE = (
@@ -118,7 +118,8 @@ def provider_request(payload):
     phase = payload["phase"]
     roles = (REGION_INSTRUCTIONS if payload.get("retrieval", {}).get("edit_protocol") == "regions/v1"
              else ROLE_INSTRUCTIONS)
-    return {"instructions": SHARED_INSTRUCTIONS + "\n" + roles[phase],
+    brief = PROJECT_BRIEF if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE else ""
+    return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + roles[phase],
             "input": payload, "output_schema": response_schema(payload)}
 
 
@@ -290,9 +291,18 @@ class Reasoning:
                     "-c", "features.shell_tool=false",
                     "-c", "features.unified_exec=false", "-c", "features.multi_agent=false",
                     "-c", 'web_search="disabled"', "-c", "hide_agent_reasoning=true"]
+                if payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE:
+                    # Only controller constants go in the privileged instructions.
+                    # Neither project data nor an owner path can supply this file.
+                    instructions = root / "role.txt"
+                    instructions.write_bytes(request["instructions"].encode())
+                    argv += ["-c", "model_instructions_file=" + json.dumps(str(instructions), ensure_ascii=False)]
+                    data = canonical({"input": payload})
+                else:
+                    data = codex_request(request)
                 if self.config["model"]:
                     argv += ["--model", self.config["model"]]
-                result = run(argv + ["-"], cwd=root, env=environment, data=codex_request(request),
+                result = run(argv + ["-"], cwd=root, env=environment, data=data,
                              timeout=self.config["timeout"], check=False)
                 if result.returncode:
                     raise self._codex_failure(result)

@@ -6,7 +6,7 @@ from control_plane_core import risk_rank
 from .context import observed_lines
 from .contracts import ROLE_SCHEMAS
 from .git import EXCERPT, EXCERPT_LINES, safe_path
-from .io import Closed
+from .io import Closed, canonical
 from .paths import SEGMENTS, edit_scope, may_write
 from .planning import workflow_path
 from .reasoning import provider_request
@@ -89,8 +89,8 @@ def project_seeds(policy, task, phase, previous, retained, *, repo=None, objecti
         # and public implementation together, even following a narrow search.
         fixtures = test_sources(repo, policy, task, objective=objective, policy_hash=policy_hash)
         working = task.get("working_set", [])
-        # The scoped design receives only region excerpts unless it explicitly
-        # requested more. Keep those excerpts separate from test references.
+        # Scoped designs receive excerpts of the working set. Read-only
+        # dependencies and fixture references cannot broaden those regions.
         if phase == "test_design" and task.get("edit_regions"):
             working = []
         seeds = fixtures + working
@@ -206,16 +206,23 @@ def downstream_roles(state, phase):
     return [role for role in route[1:] if role in ROLE_SCHEMAS and not (role == "tester" and frozen)]
 
 
+def reserve_request(state, role):
+    """Use the same goal, instructions and role schema in planning and follow-up protection."""
+    from .project_edits import scoped_provider
+    from .prompts import project_profile
+    payload = {"phase": role, "goal": state["goal"]}
+    if is_project(state):
+        retrieval = dict(project_profile(state["policy"]))
+        if role in {"architect", "developer"} and scoped_provider(state["policy"]):
+            retrieval["edit_protocol"] = "regions/v1"
+        if retrieval:
+            payload["retrieval"] = retrieval
+    return provider_request(payload)
+
+
 def reserve_tokens(ledger, state, phase):
     """Admission floor only. Future sources, responses, escalation and repairs can cost more."""
-    from .project_edits import scoped_provider
-    scoped = is_project(state) and scoped_provider(state["policy"])
-    def request(role):
-        payload = {"phase": role, "goal": state["goal"]}
-        if scoped and role in {"architect", "developer"}:
-            payload["retrieval"] = {"edit_protocol": "regions/v1"}
-        return provider_request(payload)
-    return sum(ledger.estimate(request(role)) for role in downstream_roles(state, phase))
+    return sum(ledger.estimate(reserve_request(state, role)) for role in downstream_roles(state, phase))
 
 
 def protect_delivery(engine, payload, previous):
@@ -240,17 +247,26 @@ def protect_delivery(engine, payload, previous):
         "Batch essential lookups in one request. Do not repeat unchanged requests or ask for test execution. "
         "If no follow-up remains, decide from available evidence or report a concrete blocker."
     )
+    limits = engine.policy["limits"]
+    optional = {}
+    if not previous and phase in {"developer", "test_design"}:
+        from .project_handoff import shared_sources
+        limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
+        optional = shared_sources(engine, payload)
+        if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
+                limits["context_bytes"] + 200_000):
+            optional = {}
     pending = state.get("pending")
     if pending and pending["kind"] == "model":
-        # Replay recalculates the entire prompt against the saved revision.
-        # Only the prior *estimate* must be frozen: the ledger and call count
-        # now include this reservation. Store still verifies exact identity.
-        saved = pending["request"]["payload"]["retrieval"][key]
+        # Rebuild from Git. Freeze only the prior capacity decisions because the
+        # ledger now includes this reservation. Store still checks exact identity.
+        original = pending["request"]["payload"]
+        saved = original["retrieval"][key]
         if type(saved) is not int or not 0 <= saved <= retrieval[key]:
             raise Closed("Invalid follow-up limit in the pending model request")
+        payload["sources"].update((q, row) for q, row in optional.items() if q in original["sources"])
         limit_followups(saved)
         return
-    limits = engine.policy["limits"]
     extra = payload["task"].get("context_rounds", 0) > 0
     reserved = len(downstream_roles(state, phase))
     spare = limits["model_calls"] - state["model_calls"] - 1 - reserved
@@ -261,12 +277,25 @@ def protect_delivery(engine, payload, previous):
     limit_followups(spare)
     ledger = engine.store.token_budget
     if ledger is None:
+        payload["sources"].update(optional)
         return
     report = ledger.report()
     remaining = report["remaining"]
     current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
     reserve = reserve_tokens(ledger, state, phase)
     cap = report["by_role"][phase] if phase in limits["tokens"]["limits"] else None
+    available = remaining - reserve
+    if cap is not None:
+        available = min(available, cap["remaining"])
+    # Never displace a required role or use up the last affordable lookup.
+    turns = 2 if retrieval[key] and 2 * current <= available else 1
+    for query, source in optional.items():
+        candidate = {**payload, "effect_id": "0" * 64, "sources": {**payload["sources"], query: source}}
+        cost = ledger.estimate(provider_request(candidate))
+        if turns * cost > available:
+            break
+        payload["sources"][query] = source
+        current = cost
     if cap is not None:
         limit_followups(cap["remaining"] // current - 1)
     limit_followups((remaining - reserve) // current - 1)
@@ -282,4 +311,5 @@ def protect_delivery(engine, payload, previous):
             f"Extra {phase} context would use the delivery reserve. Estimated {needed} including "
             f"{reserved} later roles, remaining {remaining}.",
             code="TOKEN_BUDGET_EXHAUSTED",
-            details=dict(scope="run", role=phase, estimated=needed, remaining=remaining))
+            details=dict(scope="run", role=phase, estimated=needed, remaining=remaining,
+                         delivery_reserve=reserve))

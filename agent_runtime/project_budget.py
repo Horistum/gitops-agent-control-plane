@@ -13,6 +13,7 @@ from .diagnostics import runtime_mismatch
 from .io import Closed, locked
 from .project import Project
 from .project_context import is_project, reserve_tokens
+from .project_forecast import print_remaining_forecast
 from .reasoning import provider_request
 from .recovery import TERMINAL, pending_model_frame
 from .store import Store, runtime_fingerprint, validate_authority
@@ -67,6 +68,36 @@ def _blocked_estimate(state):
     return details["estimated"]
 
 
+def _checked_budget(store):
+    """Verify both the journal and receipt projection before quoting an allowance."""
+    ledger = TokenBudget.for_run(store.root, store.state)
+    if ledger is None:
+        return None, None
+    ledger.check_run(store.state)
+    budget = ledger.report()
+    if budget != usage_report(store)["token_budget"]:
+        raise Closed("Reconcile pending reservations before changing the token limit.")
+    return ledger, budget
+
+
+def _replacement_cost(state, ledger):
+    pending = state.get("pending")
+    if (not pending or pending["kind"] != "model" or pending.get("dispatch_state") != "dispatched"
+            or not ledger.pending(pending["id"])):
+        raise Closed("Resolve the pending effect before changing the token limit.")
+    pending_model_frame(state, pending["id"])
+    payload = pending["request"]["payload"]
+    return ledger.estimate(provider_request({**payload, "effect_id": pending["id"]}))
+
+
+def replacement_budget(store):
+    """Read-only retry preview. The unknown reservation stays in the charge."""
+    ledger, budget = _checked_budget(store)
+    if ledger is None:
+        return None, None
+    return _replacement_cost(store.state, ledger), budget
+
+
 def _snapshot(root):
     """Check current project identity, run authority and accounting under the writer lock."""
     store = Store(root)
@@ -79,27 +110,19 @@ def _snapshot(root):
         raise runtime_mismatch(state, current)
     if state["status"] in TERMINAL or state.get("owner_intent"):
         raise Closed("Budget changes require an active run without a pending owner action.")
-    ledger = TokenBudget.for_run(root, state)
+    ledger, budget = _checked_budget(store)
     if not is_project(state) or ledger is None:
         raise Closed("This run has no local token admission limit.")
-    ledger.check_run(state)
-    budget = ledger.report()
-    usage = usage_report(store)
-    if budget != usage["token_budget"]:
-        raise Closed("Reconcile pending reservations before changing the token limit.")
     pending = state.get("pending")
     # Allow inspection of a role hold while keeping _increase fail-closed.
     estimate = None if _role_hold(state) else _blocked_estimate(state)
     reserve = 0
     if pending:
-        if (state["status"] != "BLOCKED_POLICY" or pending["kind"] != "model"
-                or (state.get("diagnostic") or {}).get("code") != "MODEL_OUTCOME_UNKNOWN"
-                or pending.get("dispatch_state") != "dispatched" or not ledger.pending(pending["id"])):
+        if (state["status"] != "BLOCKED_POLICY"
+                or (state.get("diagnostic") or {}).get("code") != "MODEL_OUTCOME_UNKNOWN"):
             raise Closed("Resolve the pending effect before changing the token limit.")
-        pending_model_frame(state, pending["id"])
-        payload = pending["request"]["payload"]
-        estimate = ledger.estimate(provider_request({**payload, "effect_id": pending["id"]}))
-        reserve = reserve_tokens(ledger, state, payload["phase"])
+        estimate = _replacement_cost(state, ledger)
+        reserve = reserve_tokens(ledger, state, pending["request"]["payload"]["phase"])
     return _Review(store, budget, decision_document(state)["decision_hash"], estimate, reserve)
 
 
@@ -150,10 +173,10 @@ def budget_command(root, total=None):
               "| remaining", row["remaining"], "| estimated portion", row["estimated_tokens"])
     if estimate is not None:
         label = "Estimated replacement" if state.get("pending") else "Estimated next admission"
-        print(label, estimate, "| estimated total needed", charged + estimate)
-        if review.reserve:
-            print("Estimated total including later role minimums", charged + estimate + review.reserve,
-                  "| more context or repairs can cost more")
+        if (state.get("diagnostic") or {}).get("details", {}).get("delivery_reserve"):
+            label += " with delivery reserve"
+        print(label, estimate, "| estimated total needed for this step", charged + estimate)
+    planning_total = print_remaining_forecast(state, budget, estimate)
     role = _role_hold(state)
     if state.get("pending"):
         phase = state["pending"]["request"]["payload"]["phase"]
@@ -181,6 +204,8 @@ def budget_command(root, total=None):
     if not state.get("pending") and estimate is not None and total < charged + estimate:
         raise Closed(f"The next admission needs an estimated total of at least {charged + estimate}.")
     print("New total", total, "| remaining after increase", total - charged)
+    if total < planning_total:
+        print("The proposed total is", planning_total - total, "tokens below the context forecast.")
     print("Future calls may incur charges. Existing charges, call limits and provider quotas are unchanged.")
     if state.get("pending"):
         print("The prior call may have been charged. A retry still requires separate confirmation.")

@@ -36,6 +36,15 @@ def codex_usage(value, provider):
     return usage, provider
 
 
+def receipt_usage(result, reasoning):
+    """Project historical detail counters only after checking the original receipt."""
+    usage = result.get("usage", {})
+    provider = result.get("provider", {})
+    if reasoning.get("kind") == "codex" and reasoning.get("worker") is None:
+        return codex_usage(usage, provider)
+    return validate_usage(usage), provider
+
+
 def usage_report(store):
     """Read only receipt identities reachable from one atomic state snapshot.
 
@@ -44,7 +53,6 @@ def usage_report(store):
     """
     state = store.state
     reasoning = state.get("policy", {}).get("reasoning", {})
-    direct_codex = reasoning.get("kind") == "codex" and reasoning.get("worker") is None
     calls = []
     totals = {name: 0 for name in TOKEN_FIELDS}
     observations = {name: 0 for name in TOKEN_FIELDS}
@@ -66,13 +74,7 @@ def usage_report(store):
         result = receipt["output"]
         if not isinstance(result, dict):
             raise Closed("Model receipt output must be an object")
-        provider = result.get("provider", {})
-        if direct_codex:
-            # Older CLI receipts stored the entire turn.completed usage object.
-            # Only project it after Store has verified the original bytes.
-            usage, provider = codex_usage(result.get("usage", {}), provider)
-        else:
-            usage = validate_usage(result.get("usage", {}))
+        usage, provider = receipt_usage(result, reasoning)
         for name, number in usage.items():
             totals[name] += number
             observations[name] += 1

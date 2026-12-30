@@ -16,6 +16,7 @@ from .formatting import table
 from .io import Closed
 from .planning import plan_table
 from .project import Project, export_result
+from .project_forecast import print_run_forecast
 from .project_status import limit_rows, print_history, print_status, usage_table
 from .service import RunService
 from .store import Store, validate_authority
@@ -95,8 +96,10 @@ def parser():
                              help="Also query current Codex account windows. May use the network, no generation.")
     context = add("context", "Inspect requested and supplied sources without printing file contents.", historical=True)
     context.add_argument("--role", choices=sorted(ROLE_SCHEMAS), help="Show only this role")
-    context.add_argument("--json", action="store_true", help="Print structured source coverage per turn")
-    limits = add("limits", "Query the current run's Codex account windows without resuming or generating.")
+    display = context.add_mutually_exclusive_group()
+    display.add_argument("--summary", action="store_true", help="Compare calls, lookups and tokens without paths")
+    display.add_argument("--json", action="store_true", help="Print structured source coverage per turn")
+    limits = add("limits", "Check Codex limits online after init or on the current run. No generation.")
     limits.add_argument("--json", action="store_true", help="Print the bounded account observation as JSON")
     history = add("history", "List local runs for this checkout, newest update first.")
     history.add_argument("--status", metavar="STATUS", help="Require this exact run status")
@@ -125,7 +128,7 @@ def parser():
                              help="Include model summaries and the full candidate patch before confirmation.")
         if name == "retry":
             sub.add_argument("--wait", action="store_true",
-                             help="Wait for the local Codex cooldown before asking for explicit consent.")
+                             help="Wait for cooldown and check Codex limits online before asking for consent.")
     export = add("export", "Create a new local branch at a verified merge. Does not switch or push.",
                  historical=True)
     export.add_argument("branch", help="New local branch name")
@@ -247,6 +250,7 @@ def _start(project, args):
     for criterion in goal["items"][0]["acceptance"][1:]:
         print("Preserve ", repr(criterion["text"]))
     print(plan_table(plan))
+    print_run_forecast(policy, goal, plan)
     if args.dry_run:
         return 0
     project.available()
@@ -257,6 +261,18 @@ def _start(project, args):
         return 0
     _doctor(checkout, head, policy, goal)
     return _drive(project.start(policy, goal, head, draft=draft), args.one, args.review_code)
+
+
+def _account_limits(project, root):
+    if root is None:
+        reasoning = project.configuration()["policy"]["reasoning"]
+    else:
+        state = Store(root).state
+        validate_authority(state)
+        reasoning = state["policy"]["reasoning"]
+    if reasoning["kind"] == "codex" and Path(reasoning["codex_home"]).resolve().is_relative_to(project.product):
+        raise Closed("Codex account checks require a home outside the product checkout.")
+    return read_limits(reasoning)
 
 
 def _execute(project, args):
@@ -270,10 +286,16 @@ def _execute(project, args):
     if op == "history":
         print_history(project.history(status=args.status, limit=args.limit), json_output=args.json)
         return 0
+    if op == "limits":
+        # A broken pointer or invalid run must never silently select a different account.
+        root = project.root() if os.path.lexists(project.current) else None
+        limits = _account_limits(project, root)
+        print(json.dumps(limits) if args.json else table(limit_rows(limits)))
+        return 0 if limits["status"] == "available" else 2
     root = project.root(getattr(args, "run_id", None))
     if op == "context":
         from .project_context_report import print_context
-        return print_context(root, role=args.role, json_output=args.json)
+        return print_context(root, role=args.role, json_output=args.json, summary=args.summary)
     if op == "budget":
         from .project_budget import budget_command
         return budget_command(root, args.tokens)
@@ -283,18 +305,8 @@ def _execute(project, args):
     if op == "restore":
         from .project_restore import restore
         return restore(root, args.hunk)
-    limits = None
-    if op == "limits" or (op == "status" and args.limits):
-        state = Store(root).state
-        validate_authority(state)
-        reasoning = state["policy"]["reasoning"]
-        if reasoning["kind"] == "codex" and Path(reasoning["codex_home"]).resolve().is_relative_to(project.product):
-            raise Closed("Codex account checks require a home outside the product checkout.")
-        limits = read_limits(reasoning)
-        if op == "limits":
-            print(json.dumps(limits) if args.json else table(limit_rows(limits)))
-            return 0 if limits["status"] == "available" else 2
     if op == "status":
+        limits = _account_limits(project, root) if args.limits else None
         if args.json:
             status = RunService(root).status()
             if limits is not None:

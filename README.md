@@ -25,6 +25,11 @@ agentctl run "Keep an explicit zero replica count when reading a manifest." \
   --keep "An absent replica count still defaults to one."
 ```
 
+Preview [token estimates](docs/TOKEN-PLANNING.md) with `agentctl run "goal" --dry-run`.
+After initialization, `agentctl limits` can check the Codex account online without
+a model turn. Compare calls, context requests and reported tokens by role with
+`agentctl context --summary` during or after a run.
+
 Use `--review-code` to inspect `agentctl diff` before spending a tester call.
 To undo an unrelated change, use `agentctl restore --hunk ID` with the
 displayed ID. For a model correction, use `agentctl revise "Describe the correction" --hunk ID`.

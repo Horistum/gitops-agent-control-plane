@@ -1,0 +1,158 @@
+"""Reopen a small part of a completed plan's source observations, never its notes."""
+from __future__ import annotations
+
+from pathlib import PurePosixPath
+import re
+
+from .context import context_revision
+from .git import EXCERPT
+from .io import digest
+from .paths import _matches, valid_path
+from .project_test_sources import SEED_BYTES, SEED_FILES
+
+
+DEPENDENCY_BYTES = 6_000
+CONTINUATION_BYTES = 8_000
+
+
+def _path(query):
+    match = EXCERPT.fullmatch(query)
+    return match[1] if match else query
+
+
+def _dependencies(policy, task, objective, seen, supplied, design):
+    """Prefer a module named in the objective, then nearby implementation dependencies."""
+    working = {PurePosixPath(p) for p in task["working_set"]}
+    suffixes = {p.suffix for p in working}
+    siblings = {p.parent for p in working}
+    excluded = set(task["working_set"]) | {_path(q) for q in supplied}
+    terms = set(re.findall(r"\w+", objective.casefold())) | set(re.findall(r"[^\W_]+", objective.casefold()))
+    protected = policy["protected_paths"] + policy["test_paths"]
+    roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
+    ranks = {}
+    for entry in reversed(seen["entries"]):
+        for query in entry["source_paths"]:
+            row = seen["sources"].get(query, {})
+            path = _path(query)
+            if (not row.get("observed_sha256") or not 0 < row.get("observed_bytes", 0) <= 24_000
+                    or path in excluded or not valid_path(path) or query in ranks):
+                continue
+            name = PurePosixPath(path)
+            named = name.stem.casefold() in terms
+            # A literal owner seed may be an unselected alternative, not a dependency.
+            if not named and (design or name.parent not in siblings or path in policy["allowed_paths"]):
+                continue
+            if (name.suffix not in suffixes or name.name.startswith("test_")
+                    or any(p.startswith(".") or p == "AGENTS.md" for p in name.parts)
+                    or any(name.is_relative_to(root) for root in roots)
+                    or _matches(path, protected, policy["path_syntax"])):
+                continue
+            ranks[query] = not named
+    # Stable ties preserve controller-recorded read order, even after JSON key sorting.
+    return sorted(ranks, key=ranks.get)
+
+
+def _verified(repo, head, query, observed):
+    """Check both the entire blob and the precise range the architect actually saw."""
+    row = repo.context(head, [query], observed["observed_bytes"])[query]
+    text = row.get("content")
+    if (not text or "\0" in text or row["sha256"] != observed.get("sha256")
+            or row.get("excerpt") != observed.get("excerpt")
+            or len(text.encode()) != observed["observed_bytes"]
+            or digest(text.encode()) != observed["observed_sha256"]):
+        return None
+    if observed["observed_bytes"] <= DEPENDENCY_BYTES:
+        return query, row
+    # For larger dependencies give a bounded prefix of the observed range.
+    # Keep one-based absolute positions and the blob hash, as GitRepository.context does.
+    lines = text.splitlines(keepends=True)
+    part = row.get("excerpt", {})
+    first = part.get("start", 1)
+    sample = []
+    remaining = DEPENDENCY_BYTES
+    for line in lines[:100]:
+        remaining -= len(line.encode())
+        if remaining < 0:
+            break
+        sample.append(line)
+    if not sample:
+        return None
+    last = first + len(sample) - 1
+    row["content"] = "".join(sample)
+    row["excerpt"] = dict(start=first, end=last, total_lines=part.get("total_lines", len(lines)))
+    return f"{_path(query)}#L{first}-L{last}", row
+
+
+def _continuations(repo, task, sources, observed, budget):
+    """Extend the last visible window only where a full observation covers the next lines."""
+    ends = {}
+    for query, source in sources.items():
+        path, part = _path(query), source.get("excerpt")
+        prior = observed.get(path, {})
+        if (part and "content" in source and path in task["working_set"] and path not in sources
+                and prior.get("observed_bytes") and not prior.get("excerpt")
+                and prior.get("observed_sha256") == prior.get("sha256") == source["sha256"]):
+            ends[path] = max(ends.get(path, 0), part["end"])
+    # A large region may have no window at all. Never run into its original lines.
+    edits = task["edit_regions"]["spans"]
+    for span in edits:
+        if span["end"] > ends.get(span["path"], 0):
+            ends.pop(span["path"], None)
+    # Favor files with multiple edits, then windows nearer the start of the file.
+    order = sorted(ends, key=lambda p: (-sum(r["path"] == p for r in edits), ends[p], p))
+    queries = [f"{p}#L{ends[p] + 1}-L{ends[p] + 72}" for p in order[:2]]
+    if not queries:
+        return {}
+    return {q: row for q, row in repo.context(task["head"], queries, min(CONTINUATION_BYTES, budget)).items()
+            if row.get("content") and row["sha256"] == observed[_path(q)]["sha256"]}
+
+
+def shared_sources(engine, payload):
+    """Return optional Git rows only. Scope, independent evidence and role memory stay separate."""
+    task, policy = engine.task, engine.policy
+    result = task.get("role_results", {}).get("architect", {})
+    seen = task.get("memory", {}).get("architect", {})
+    sources = payload["sources"]
+    if (payload["phase"] not in {"developer", "test_design"} or result.get("verdict") != "ready"
+            or task.get("context_rounds") or task.get("requested_files") or task.get("repairs")
+            or not task.get("working_set") or task.get("revision_hunks") or payload.get("omitted_paths")
+            or any(row.get("omitted") for row in sources.values())
+            or any(result.get(key) != task[key] for key in ("base", "head", "spec_hash"))
+            or seen.get("revision") != context_revision(task, engine.state["policy_hash"])):
+        return {}
+    limits = policy["limits"]
+    slots = limits["context_files"] - len(sources)
+    editable = payload["retrieval"].get("editable_regions", [])
+    remaining = limits["context_bytes"] - sum(len(row.get("content", "").encode())
+                                               for row in [*sources.values(), *editable])
+    design = payload["phase"] == "test_design"
+    if design:
+        # Stay inside the test-reference allowance, after actual fixtures.
+        fixtures = [row for q, row in sources.items() if _path(q) not in task["working_set"]]
+        slots = min(slots, SEED_FILES - len(fixtures))
+        remaining = min(remaining, SEED_BYTES - sum(len(row.get("content", "").encode()) for row in fixtures))
+    if slots <= 0 or remaining <= 0:
+        return {}
+    queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design)
+    chosen = {}
+    paths = set()
+    for query in queries[:4]:
+        if len(chosen) == min(slots, 1 if design else 2):
+            break
+        if _path(query) in paths:
+            continue
+        candidate = _verified(engine.repo, task["head"], query, seen["sources"][query])
+        if not candidate:
+            continue
+        name, row = candidate
+        size = len(row["content"].encode())
+        if size <= min(remaining, DEPENDENCY_BYTES):
+            chosen[name] = row
+            paths.add(_path(name))
+            remaining -= size
+    if chosen and editable and len(task["working_set"]) > 1 and len(chosen) < slots and remaining:
+        extra = _continuations(engine.repo, task, sources, seen["sources"], remaining)
+        for name, row in extra.items():
+            if len(chosen) < slots:
+                chosen[name] = row
+    return chosen

@@ -104,10 +104,13 @@ def _next(state, decision, actions, root):
         commands.append("agentctl context --role " + phase)
     if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
         commands.append("agentctl budget")
-    if enabled.intersection({"reconcile-effect", "retry-effect", "reverify", "reconcile", "continue"}):
+    rate_limit = (decision["diagnostic"] or {}).get("details", {}).get("category") == "RATE_LIMIT"
+    if "retry-effect" in enabled and rate_limit and state["policy"]["reasoning"]["kind"] == "codex":
+        commands.append("agentctl retry --wait (check account online, then review possible additional charge)")
+    elif enabled.intersection({"reconcile-effect", "retry-effect", "reverify", "reconcile", "continue"}):
         commands.append("agentctl retry")
     elif any(a["id"] == "retry-effect" and "cooldown" in a["condition"] for a in actions):
-        commands.append("agentctl retry --wait (explicit consent, possible additional charge)")
+        commands.append("agentctl retry --wait (cooldown and online account check, possible additional charge)")
     if restore:
         commands.append(restore)
     if revision:
@@ -145,6 +148,8 @@ def limit_rows(limits):
                      f"{100 - window['used_percent']}% left | reset {when}"))
     if limits["reached"]:
         rows.append(("Limit reported", limits["reached"]))
+    if allowed is True:
+        rows.append(("Scope", "Ordinary usage can be allowed while an individual request still receives HTTP 429."))
     return rows
 
 
@@ -167,11 +172,24 @@ def _provider_rows(details):
     return rows
 
 
+def _dispatch_rows(state, receipt):
+    pending = state.get("pending") or {}
+    if pending.get("kind") != "model":
+        return []
+    if pending.get("dispatch_state") == "not_started":
+        outcome = "Not dispatched. The same reservation can be used after recovery."
+    elif receipt and receipt["present"]:
+        outcome = "Receipt present. Reconcile it against this exact request before continuing."
+    else:
+        outcome = "Outcome unknown. The reservation stays charged. A replacement may cost extra."
+    return [("Pending model call", pending["id"]), ("Dispatch", outcome)]
+
+
 def print_status(root, *, historical=False, limits=None):
     store = Store(root)
     state = store.state
     decision = decision_document(state)
-    actions, _, _ = action_guidance(store, decision)
+    actions, _, receipt = action_guidance(store, decision)
     rows = [("Run directory", root), ("Goal", state["goal"]["objective"]),
             ("Status", state["status"] + (" (paused)" if state["paused"] else "")),
             ("Phase", decision["phase"]), ("Model call limit", state["policy"]["limits"]["model_calls"])]
@@ -199,6 +217,7 @@ def print_status(root, *, historical=False, limits=None):
         rows.append(("Saved stop", diagnostic.get("code")))
         rows.append(("Saved reason", diagnostic.get("message") or state.get("reason")))
     details = diagnostic.get("details", {})
+    rows.extend(_dispatch_rows(state, receipt))
     if state["policy"]["reasoning"]["kind"] == "codex":
         rows.extend(_provider_rows(details))
     for name, value in (("Local", details),

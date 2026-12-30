@@ -23,6 +23,7 @@ Usage: scripts/agentctl <command> [args...]
   status | usage | history    Inspect runs, costs and next steps
        history --status STATUS --limit N --json    Filter recent runs
   context [--role ROLE]  Inspect requested, delivered and omitted sources per turn
+       --summary         Compare calls, lookups and token counts without paths
   budget [--tokens TOTAL]   Inspect or increase this run's token budget
   revise "feedback" [--hunk ID]   Request a correction within the plan
   restore [--hunk ID]    List or undo chosen source changes without a model
@@ -30,7 +31,7 @@ Usage: scripts/agentctl <command> [args...]
   diff | approve | reject     Review and decide in the terminal
   resume | retry | replan | cancel    Continue or recover a run
        approve --full | retry --full   Include the full patch before confirmation
-       retry --wait            Wait for a local cooldown, then ask for consent
+       retry --wait            Wait, check limits online and ask for consent
   export NEW_BRANCH      Bring a verified result into the product without switching
   run <start|resume|status|doctor|...>  Advanced controller with explicit inputs
   tour                   See one verified merge and one blocked edit offline

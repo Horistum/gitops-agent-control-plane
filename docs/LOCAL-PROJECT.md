@@ -125,6 +125,7 @@ There is no automatic retry. At confirmation prompts Ctrl+C cancels the prompt.
 ### Inspect planning and test context
 
 ```bash
+agentctl context --summary
 agentctl context --role architect
 agentctl context --role test_design
 agentctl context --role tester
@@ -139,6 +140,13 @@ interpreting a row. A saved response can still be awaiting reconciliation.
 `binary` explain why a selector supplied no text. A full file can replace
 an earlier excerpt. Byte counts cover source text only. Paths can be private.
 The report leaves out file contents, search terms, model prose and test code.
+
+Use `--summary` to compare attempts without displaying source paths. Lookups
+count recorded `need_context` responses. Input and output use the observed
+counters, including explicit zeros. A star means some potentially dispatched
+calls lack that counter. A dash means no observations. Unknown outcomes
+remain visible and prepared bytes can include unsent calls. The per-turn
+JSON view also includes the portable usage counters, without provider metadata.
 
 For a local project, the architect starts with up to six literal source
 targets within 48,000 bytes. With the bundled unittest runner, the first
@@ -175,6 +183,31 @@ permits no more lookups, the controller requests a final decision. Test
 design must supply scenarios and the tester must supply new tests with
 bindings, or identify the missing evidence and affected criterion.
 The controller still runs and evaluates the tests before approval.
+
+### Reducing repeated context
+
+Direct Codex project turns use a short controller-owned role brief for
+noninteractive work. The CLI receives it through a temporary instructions
+file. Only fixed instructions go there. Goals, sources, evidence and prior
+proposals remain input data. Each role still starts a fresh, read-only
+session with a strict output schema. Command adapters and worker sessions
+retain their own transport contracts.
+
+On the first turn, test design may receive one dependency named in the
+goal. The developer may receive two observed dependencies and neighboring
+code at edit sites. The controller reads the same Git revision again and
+checks the observations against the completed plan. It shares no planning
+conversation or past approval. Optional reads yield to explicit requests,
+source limits and the delivery reserve. An excerpt never grants edit rights.
+
+On ordinary low and medium risk work the tester and accepting architect
+may receive excerpts of large modified Python modules on their first turn.
+The controller keeps changed functions, nearby lines, imports, directly
+referenced local helpers, the deletion evidence and new test files. It
+keeps the normal full-source selection for repairs, critical work, explicit
+reads, truncated patches and unsupported syntax. The primary reviewer and
+challenge reviewer use the original source selection. Source limits apply
+throughout. Missing essential evidence still calls for a lookup or a block.
 
 ### Planned edits
 
@@ -351,7 +384,9 @@ agentctl status --limits --json
 ```
 
 These explicit checks can contact the provider through the installed Codex
-app-server using the run's saved Codex home. They issue `account/rateLimits/read`
+app-server using the run's saved Codex home. Before the first run,
+`agentctl limits` can also read the project settings saved by `init`.
+A damaged current run blocks the check. These commands issue `account/rateLimits/read`
 without a thread, a model turn or product context. They never write the run,
 reserve a call, change the cooldown or authorize a retry. The CLI may maintain
 its own authentication state and caches. A historical run uses its saved
@@ -382,9 +417,11 @@ The local retry time uses the run's backoff and any supported retry hint,
 bounded to one hour. This time is independent of account reset times.
 
 For an uncertain dispatched call, inspect the pending effect and budget.
-`agentctl retry --wait` can wait through the local cooldown, recheck the
-decision and ask for confirmation. Ctrl+C during the wait or Enter at the
-prompt leaves the run alone. A changed decision stops the command. A saved
+`agentctl retry` works offline. For direct Codex, `agentctl retry --wait`
+waits through the local cooldown, checks the account online and may check
+once more after a nearby reset. Read the [recovery guide](PROVIDER-RECOVERY.md)
+for the costs and stopping conditions. Ctrl+C during the wait or Enter at
+the prompt leaves the run alone. A changed decision stops the command. A saved
 receipt calls for `reconcile-effect`. Without it, `retry-effect` retires the
 uncertain request and permits a potentially billable replacement. The old
 reservation remains charged. Only a separate `agentctl resume --one` advances
@@ -420,6 +457,11 @@ part of input. The table shows partial counter coverage and separates unknown
 outcomes from unsent requests, including runs without recorded calls.
 
 ### Manage the cost of the current goal
+
+`agentctl run "goal" --dry-run` and `agentctl budget` show per-role
+[planning estimates](TOKEN-PLANNING.md). Compare the remaining route,
+including acceptance after review, with the current allowance. Check the
+effect of an extra context request before deciding whether to increase it.
 
 Planners receive a bounded selection of explicitly authorized filenames.
 Directory permissions do not preload entire trees. Developers can look up

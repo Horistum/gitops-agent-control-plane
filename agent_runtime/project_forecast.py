@@ -1,0 +1,144 @@
+"""Read-only token scenarios for one local project goal. No provider or Git access."""
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from .change_review import MAX_PATCH, REVIEW_ROLES
+from .contracts import ROLE_SCHEMAS
+from .io import canonical
+from .project import TOKEN_ALLOWANCES
+from .project_context import PLAN_SEED_BYTES, downstream_roles, reserve_request
+from .project_test_sources import SEED_BYTES
+from .token_budget import admission_estimate
+
+
+@dataclass(frozen=True)
+class _Cost:
+    role: str
+    base: int
+    context: int
+    followup: int
+
+
+def remaining_roles(state):
+    """Include the current request once. Apply steps already have a proposal."""
+    if state.get("completed"):
+        return []
+    task = state.get("task") or {}
+    phase = task.get("phase", "discovery")
+    if phase == "await_human":
+        phase = task["resume_phase"]
+    if phase in {"apply_developer", "apply_tester"}:
+        return downstream_roles(state, phase.removeprefix("apply_"))
+    if phase == "baseline" and task.get("saved_candidate"):
+        phase = "verify"
+    current = phase in ROLE_SCHEMAS and not (phase == "tester" and task.get("frozen_tests"))
+    return ([phase] if current else []) + downstream_roles(state, phase)
+
+
+def _context_bytes(state, role, *, followup=False):
+    """Fill the normal source windows and allow for bounded review evidence."""
+    policy = state["policy"]
+    size = policy["limits"]["context_bytes"]
+    if not followup:
+        if role == "discovery" and not state["goal"]["items"][0]["context"]:
+            size = 0
+        elif role in {"architect", "chief_plan"}:
+            size = min(size, PLAN_SEED_BYTES)
+        elif role == "test_design":
+            size = min(size, PLAN_SEED_BYTES + SEED_BYTES)
+    task = state.get("task") or {}
+    patch = ("draft_digest" in policy["project_workflow"] or
+             (task.get("repairs") and task.get("head") != task.get("base")))
+    if role in REVIEW_ROLES or role == "tester" or (role == "developer" and patch):
+        size += MAX_PATCH
+    return size
+
+
+def _next_request(state, estimate, later_minimum):
+    if state.get("pending"):
+        return estimate  # The replacement quote comes from the ledger.
+    diagnostic = state.get("diagnostic") or {}
+    if diagnostic.get("code") != "TOKEN_BUDGET_EXHAUSTED":
+        return None
+    details = diagnostic["details"]
+    # Extra context is checked against the current request PLUS the delivery
+    # reserve. Older diagnostics did not record the reserve separately.
+    frame = state.get("task") or state.get("discovery") or {}
+    included = details.get("delivery_reserve")
+    if included is None:
+        included = later_minimum if details["scope"] == "run" and frame.get("context_rounds") else 0
+    return details["estimated"] - included
+
+
+def _forecast(state, roles, overhead, output, estimate):
+    frame = state.get("task") or state.get("discovery") or {}
+    rows = []
+    for role in roles:
+        size = len(canonical(reserve_request(state, role)))
+        followup = _context_bytes(state, role, followup=True)
+        active_lookup = not rows and (frame.get("context_rounds") or frame.get("requested_files"))
+        window = followup if active_lookup else _context_bytes(state, role)
+        rows.append(_Cost(role, admission_estimate(size, overhead, output),
+                          admission_estimate(size + window, overhead, output),
+                          admission_estimate(size + followup, overhead, output)))
+    quote = _next_request(state, estimate, sum(row.base for row in rows[1:]))
+    if quote is not None:
+        rows[0] = replace(rows[0], base=quote, context=quote)
+    return rows
+
+
+def _print_forecast(state, roles, budget=None, estimate=None):
+    limits = state["policy"]["limits"]
+    settings = limits.get("tokens", TOKEN_ALLOWANCES)
+    overhead = budget["calibrated_overhead"] if budget else settings["overhead"]
+    charged = budget["charged"] if budget else 0
+    limit = budget["limit"] if budget else settings.get("total")
+    available = limits["model_calls"] - state.get("model_calls", 0)
+    if not roles:
+        print("Token forecast | no further model calls on the normal route.")
+        return charged
+    rows = _forecast(state, roles, overhead, settings["output_reserve"], estimate)
+    minimum = sum(row.base for row in rows)
+    context = sum(row.context for row in rows)
+    print("Token forecast | one pass |", len(rows), "call" if len(rows) == 1 else "calls", "| overhead", overhead,
+          "| output reserve", settings["output_reserve"], "per call")
+    print(f"  {'Role':<18} {'Base':>12} {'With context':>14}")
+    for row in rows:
+        cap = settings.get("limits", {}).get(row.role)
+        if cap is not None and budget:
+            cap = budget["by_role"][row.role]["remaining"]
+        warning = f"  exceeds role balance {cap}" if cap is not None and row.context > cap else ""
+        print(f"  {row.role:<18} {row.base:>12} {row.context:>14}{warning}")
+    print(f"  {'Remaining':<18} {minimum:>12} {context:>14}")
+    if budget:
+        print("Estimated total including later role minimums", charged + minimum)
+    total = charged + context
+    print("Planning total with context", total, "| including charges so far", charged)
+    if limit is None:
+        print("No token cap configured. Estimates use the project defaults.")
+    elif total > limit:
+        print("With context the plan exceeds the run limit by", total - limit, "tokens.")
+        if charged + minimum > limit:
+            print("Even the base estimate exceeds the run limit by", charged + minimum - limit, "tokens.")
+    else:
+        print("With context the run limit leaves", limit - total, "tokens.")
+    if available < len(rows):
+        print("Missing model calls", len(rows) - available, "| increasing tokens cannot change the call limit.")
+    elif available > len(rows) and limits["context_rounds"] > 1:
+        extra = max(row.followup for row in rows)
+        print("One extra full context turn could add about", extra, "tokens | planning total", total + extra)
+    print("Base includes the goal, role instructions and schema. Context adds full source and patch windows.")
+    if estimate is not None or (state.get("diagnostic") or {}).get("code") == "TOKEN_BUDGET_EXHAUSTED":
+        print("Both columns use the known estimate for the next request.")
+    print("Actual usage may differ. Extra turns, risk escalation and repairs can cost more.")
+    return total
+
+
+def print_run_forecast(policy, goal, plan):
+    item, = plan["items"]
+    _print_forecast({"policy": policy, "goal": goal}, item["roles"])
+
+
+def print_remaining_forecast(state, budget, estimate):
+    return _print_forecast(state, remaining_roles(state), budget, estimate)

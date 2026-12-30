@@ -10,6 +10,7 @@ from .diagnostics import safe_text
 from .io import Closed
 from .paths import valid_path
 from .store import Store
+from .usage import receipt_usage
 
 
 def _calls(store):
@@ -65,7 +66,7 @@ def _sources(payload):
     return dict(source_bytes=size, **inputs)
 
 
-def _row(request, output, status):
+def _row(request, output, status, reasoning):
     payload = request["payload"]
     task = payload["task"]
     retrieval = payload.get("retrieval", {})
@@ -74,16 +75,18 @@ def _row(request, output, status):
     if role not in ROLE_SCHEMAS:
         raise Closed("Invalid context role")
     response = {}
+    counters = {}
     if status in {"saved", "recorded"}:
         if not isinstance(output, dict):
             raise Closed("Invalid model receipt output")
+        counters, _ = receipt_usage(output, reasoning)
         if output.get("protocol_error"):
             status = "protocol_error"
         else:
             response = output["result"]
             if response["verdict"] not in COMMON["verdict"]["enum"]:
                 raise Closed("Invalid context verdict")
-    row = dict(role=role, attempt=request["attempt"], epoch=request["epoch"], turn=task.get("turn", 0),
+    row = dict(usage=counters, role=role, attempt=request["attempt"], epoch=request["epoch"], turn=task.get("turn", 0),
                round=task.get("context_rounds", 0) + 1, status=status, verdict=response.get("verdict"),
                followups_remaining=retrieval.get("context_followups_remaining"),
                final_test_turn=bool(retrieval.get("final_test_turn")),
@@ -109,7 +112,8 @@ def _row(request, output, status):
 def context_report(store, role=None):
     """Compare consecutive input selectors per role. No prompt, search text or proposal bodies."""
     try:
-        rows = [_row(*call) for call in _calls(store)]
+        reasoning = store.state["policy"].get("reasoning", {})
+        rows = [_row(*call, reasoning) for call in _calls(store)]
     except (AttributeError, KeyError, TypeError):
         raise Closed("Malformed context evidence") from None
     state = store.state
@@ -129,12 +133,37 @@ def context_report(store, role=None):
                 calls=[row for row in rows if role is None or row["role"] == role])
 
 
-def print_context(root, *, role=None, json_output=False):
+def _summary(rows):
+    """Aggregate observations within each attempt. Missing counters never become zero."""
+    print("Attempt | Role | Reserved | Lookups | Unknown | Unsent | Source bytes | Input | Output | Cached input")
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["attempt"], row["role"]), []).append(row)
+    for (attempt, role), calls in groups.items():
+        observed = [r for r in calls if r["status"] != "not_dispatched"]
+
+        def counter(name):
+            values = [r["usage"][name] for r in observed if name in r["usage"]]
+            if not values:
+                return "-"
+            return str(sum(values)) + ("*" if len(values) < len(observed) else "")
+
+        print(attempt or "-", role, len(calls), sum(r["verdict"] == "need_context" for r in calls),
+              sum(r["status"] in {"abandoned_unknown", "pending_unknown"} for r in calls),
+              len(calls) - len(observed), sum(r["source_bytes"] for r in calls),
+              counter("input_tokens"), counter("output_tokens"), counter("cached_input_tokens"), sep=" | ")
+    print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
+
+
+def print_context(root, *, role=None, json_output=False, summary=False):
     report = context_report(Store(root), role)
     if json_output:
         print(json.dumps(report))
         return 0
     print("Run", report["run_id"], "| source bytes exclude metadata")
+    if summary:
+        _summary(report["calls"])
+        return 0
     print("Prepared inputs and response requests for the next turn. Dropped compares consecutive inputs.")
     if not report["calls"]:
         print("No matching model calls.")
