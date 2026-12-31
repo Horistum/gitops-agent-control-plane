@@ -10,7 +10,7 @@ from .io import Closed
 from .project_restore import _display, select
 from .recovery import can_cancel_pending_model, pending_model_frame
 from .reverification import recovery_binding
-from . import project_checks
+from . import project_checks, project_repairs
 from .roles import repair
 
 
@@ -69,7 +69,7 @@ def _require_revision(state, root, *, restoring=False):
             "verify", "tester", "independent_verify", *reviews, "publish", "ci", "merge"]:
         raise Closed("Cannot revise in this phase. Check agentctl status.")
 
-    if task["repairs"] >= policy["limits"]["repairs"]:
+    if not project_repairs.available(policy, task, "developer"):
         raise Closed("Repair budget exhausted. Review the remaining options with agentctl status.")
     additional = not restoring and project_checks.can_extend(policy, task) and project_checks.data_required(task)
     minimum = int(not restoring) + int(not task.get("frozen_tests") or additional or bool(task.get("supplement"))) + len(reviews)

@@ -322,14 +322,22 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     )
     limits = engine.policy["limits"]
     optional = {}
+    if (economy and workflow.get("evidence_review") == "v1" and not previous
+            and phase in {"reviewer", "architect_accept"} and original_sources):
+        from .project_navigation import named_dependency
+        # A read-only API explicitly named by the owner can otherwise cost
+        # another complete review turn. Resolve its import on the original
+        # Git inputs before focusing, then price the result like any lookup.
+        if len(payload["sources"]) < limits["context_files"]:
+            optional = named_dependency(engine, dict(payload, sources=original_sources))
     if (phase == "developer" or (phase == "test_design" and not previous)
             or (economy and phase in {"architect", "tester"} and not previous)):
         from .project_handoff import shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
         optional = shared_sources(engine, payload)
-        if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
-                limits["context_bytes"] + 200_000):
-            optional = {}
+    if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
+            limits["context_bytes"] + 200_000):
+        optional = {}
     pending = state.get("pending")
     if pending and pending["kind"] == "model":
         # Rebuild from Git. Freeze only the prior capacity decisions because the

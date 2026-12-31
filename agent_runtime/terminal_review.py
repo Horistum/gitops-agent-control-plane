@@ -80,6 +80,9 @@ def _review(store, decision, *, full=True):
         for row in attempt.get("consultation_skips", []):
             print("Optional consultation skipped |", _text(row["role"]), "|", _text(row["code"]),
                   "|", _text(row["head"]))
+    if decision.get("archived"):
+        from .observations import latest_completed
+        task = latest_completed(state) or {}
     if decision["reviews"]:
         print("\nModel reviews and findings | untrusted text")
         for role, review in decision["reviews"].items():
@@ -100,6 +103,18 @@ def _review(store, decision, *, full=True):
         if full:
             for name in proof["failed"]:
                 print("  ", _text(name))
+    if "guard_checks" in task:
+        print("Guard checks | isolated alternatives", len(task["guard_checks"]))
+        from .project_evidence import report
+        for row in report(task):
+            print("  ", _text(row["id"]), _text(row["path"]), "line", _text(row["line"]), _text(row["status"]))
+            if full:
+                for name in row["example_failures"]:
+                    print("    Assertion", _text(name))
+        for role, result in task.get("role_results", {}).items():
+            for row in result.get("guard_assessments", []):
+                print("  Untrusted assessment", _text(role), _text(row["id"]), _text(row["status"]),
+                      _text(row["test_id"]), _text(row["reason"]))
     if decision["evidence"]:
         print("\nController evidence")
         for name, proof in decision["evidence"].items():
@@ -108,7 +123,7 @@ def _review(store, decision, *, full=True):
         if checks:
             changed = sum(row["mode"] == "new_behavior" for row in checks)
             print("  Test bindings | new behavior", changed, "| preserved behavior", len(checks) - changed)
-            tests = (state.get("task") or {}).get("frozen_tests") or {}
+            tests = task.get("frozen_tests") or {}
             for row in tests.get("checks", []):
                 print("  Independent check", _text(row["criterion_id"]), _text(row["variant"]),
                       _text(row["mode"]), _text(row["test_id"]))

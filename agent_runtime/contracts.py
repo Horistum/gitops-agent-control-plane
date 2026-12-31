@@ -102,6 +102,11 @@ def response_schema(payload):
                 "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), 32)
         elif phase not in {"architect", "test_design"}:
             fields["checked_probes"] = array(text(500, 1), 128)
+            guards = retrieval["independent_checks"].get("guard_checks", [])
+            pending = [row["id"] for row in guards if row["status"] != "detected"]
+            if pending:
+                fields["guard_assessments"] = array(obj({"id": enum(*pending), "status": enum("gap", "covered"),
+                    "test_id": text(500), "reason": text(500, 1)}), len(pending))
     final = ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
              or (phase == "architect" and retrieval.get("final_architect_turn")))
     if final or (retrieval.get("delivery_economy") == "v1" and retrieval.get("context_followups_remaining") == 0):
@@ -167,6 +172,7 @@ PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
 PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
 PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["evidence_review"] = enum("v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -196,7 +202,8 @@ GOAL_SCHEMA = obj({"schema": {"type": "integer", "const": 1}, "id": text(128, 1)
 
 def supplement_slots(policy):
     """Reserve literal paths up front. A path never increases the repair allowance."""
-    return max(1, min(4, policy["limits"]["repairs"]))
+    factor = 2 if policy.get("project_workflow", {}).get("evidence_review") else 1
+    return max(1, min(4, factor * policy["limits"]["repairs"]))
 
 
 def validate_configuration(policy, goal):
@@ -212,6 +219,10 @@ def validate_configuration(policy, goal):
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
     quality = workflow.get("quality_control") == "v2"
+    if "evidence_review" in workflow and (workflow.get("delivery_economy") != "v1"
+            or policy["reasoning"]["kind"] != "codex" or policy["reasoning"].get("worker") is not None
+            or policy["execution"]["kind"] != "podman"):
+        raise Closed("Evidence review requires direct Codex, Podman and delivery economy.")
     if "delivery_economy" in workflow and not quality:
         raise Closed("Delivery economy requires quality control v2.")
     if quality and workflow.get("architect_consultation") != "v1":

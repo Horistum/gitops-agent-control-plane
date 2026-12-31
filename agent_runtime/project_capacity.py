@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 
-from . import project_checks
+from . import project_checks, project_repairs
 from .change_review import REVIEW_ROLES
 from .io import Closed, canonical
 from .project_context import downstream_roles, reserve_request
@@ -24,6 +24,7 @@ class Capacity:
     short_roles: tuple[str, ...]
     optional_calls: int
     optional_tokens: int | None
+    test_repairs: int = 0
 
 
 def _repair_work(state, roles):
@@ -42,17 +43,21 @@ def _repair_work(state, roles):
         key = state["goal"]["items"][0]["id"]
         task = dict(state.get("carried_checks", {}).get(key, {}), frozen_tests=state["carried_tests"].get(key))
     frozen = task.get("frozen_tests") or {}
-    available = len(policy["test_paths"]) - max(1, len(frozen.get("edits", []))) - bool(task.get("supplement"))
-    repairs = min(policy["limits"]["repairs"] - task.get("repairs", 0), available)
+    occupied = max(1, len(frozen.get("edits", []))) + bool(task.get("supplement"))
+    available = max(0, len(policy["test_paths"]) - occupied)
+    repairs = min(project_repairs.remaining(policy, task, "developer"), available)
+    tests = 0
+    if project_repairs.separate(policy):
+        tests = min(project_repairs.remaining(policy, task, "tester"), available - repairs)
     next_review = next((role for role, _ in roles if role in REVIEW_ROLES), None)
-    if repairs <= 0 or not next_review or task.get("revision_hunks"):
-        return 0, [], None
+    if not (repairs or tests) or not next_review or task.get("revision_hunks"):
+        return 0, 0, [], None
     # This is a private quote. Never request coverage, change phase or
     # reset role memory in the running controller.
     projected = dict(task, memory={}, role_results={})
     if frozen and not projected.get("supplement"):
         if not project_checks.can_extend(policy, projected):
-            return 0, [], None
+            return 0, 0, [], None
         criteria = [r["id"] for r in state["goal"]["items"][0]["acceptance"] if r["kind"] == "behavior"]
         project_checks.request_extension(policy, projected, "", criteria)
         projected["supplement"]["unfixed_head"] = task.get("head") or "0" * 40
@@ -69,7 +74,7 @@ def _repair_work(state, roles):
         advisory = dict(state, task=dict(task, consultation={"role": next_review}))
         size = len(canonical(reserve_request(advisory, "chief_plan", consultation=True)))
         advice = ("chief_plan", size + min(CONSULT_BYTES, policy["limits"]["context_bytes"]))
-    return repairs, work, advice
+    return repairs, tests, work, advice
 
 
 def recovery_estimate(minimum, row):
@@ -97,7 +102,7 @@ def capacity(state, budget, roles):
     balances = budget["by_role"] if budget else {}
     remaining = budget["remaining"] if budget else settings.get("total")
     calls = limits["model_calls"] - state.get("model_calls", 0) - len(roles)
-    repairs, work, advice = _repair_work(state, roles)
+    repairs, tests, work, advice = _repair_work(state, roles)
     planned = Counter()
     for role, cost in roles:
         planned[role] += cost
@@ -112,12 +117,17 @@ def capacity(state, budget, roles):
     advice_cost = quote(*advice) if advice else 0
     normal = sum(planned.values())
 
-    def headroom(count, chief):
-        extra_calls = count * len(work) + int(chief)
-        extra_tokens = count * sum(cycle.values()) + (advice_cost if chief else 0)
+    def headroom(count, proof_only, chief):
+        # A proof-only correction starts at the tester. All independent reviews
+        # on its return path are still required.
+        extra_calls = count * len(work) - proof_only + int(chief)
+        extra_tokens = count * sum(cycle.values()) - proof_only * cycle.get("developer", 0)
+        extra_tokens += advice_cost if chief else 0
         room = None if remaining is None else remaining - normal - extra_tokens
         head = {role: balance - planned[role] - count * cycle.get(role, 0)
                 for role, balance in caps.items()}
+        if "developer" in head:
+            head["developer"] += proof_only * cycle.get("developer", 0)
         if chief and "chief_plan" in head:
             head["chief_plan"] -= advice_cost
         return extra_calls, extra_tokens, room, head
@@ -126,7 +136,7 @@ def capacity(state, budget, roles):
     # cycles as possible. Leave at most one lookup on this constrained turn.
     # A hypothetical consultation alone cannot deliver a repair.
     chief = bool(advice)
-    target_calls, target_tokens, room, cap_room = headroom(repairs, chief)
+    target_calls, target_tokens, room, cap_room = headroom(repairs + tests, tests, chief)
     short_calls = max(0, target_calls - calls)
     short_tokens = max(0, -(room or 0))
     short_roles = tuple(sorted(role for role, balance in cap_room.items() if balance < 0))
@@ -137,8 +147,14 @@ def capacity(state, budget, roles):
         return (requests + int(lookup) <= calls and (tokens is None or tokens >= (price if lookup else 0))
                 and all(left >= (price if lookup and name == role else 0) for name, left in caps_left.items()))
 
-    for count in range(repairs, -1, -1):
-        protected = headroom(count, False)
+    # Keep the original rolling horizon. Separating the two ceilings must
+    # not starve planning by protecting twice as many hypothetical returns.
+    # Prefer the costlier source route, then a smaller tester-only return.
+    horizon = min(repairs + tests, limits["repairs"])
+    windows = ((count, proof_only) for count in range(horizon, -1, -1)
+               for proof_only in range(max(0, count - repairs), min(tests, count) + 1))
+    for count, proof_only in windows:
+        protected = headroom(count, proof_only, False)
         if fits(protected):
             break
     if count and chief:
@@ -146,13 +162,14 @@ def capacity(state, budget, roles):
         # possible. A speculative referral must not consume its only slot.
         first_read = (roles[0][0] == "architect" and not (state.get("task") or {}).get("context_rounds")
                       and fits(protected, lookup=True))
-        with_advice = headroom(count, True)
+        with_advice = headroom(count, proof_only, True)
         if fits(with_advice, lookup=first_read):
             protected = with_advice
     protected_calls, protected_tokens, room, cap_room = protected
     spare = max(0, calls - protected_calls)
     if roles[0][0] in cap_room:
         room = min(room, cap_room[roles[0][0]])
+    window_calls = horizon * len(work) - max(0, horizon - repairs) + int(chief)
     return Capacity(repairs, chief, target_calls, target_tokens, protected_calls, protected_tokens,
-                    short_calls, short_tokens, short_roles, min(1, spare) if protected_calls < target_calls else spare,
-                    None if room is None else max(0, room))
+                    short_calls, short_tokens, short_roles, min(1, spare) if protected_calls < window_calls else spare,
+                    None if room is None else max(0, room), tests)

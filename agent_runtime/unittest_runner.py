@@ -100,7 +100,7 @@ def _run():
     patterns = sys.argv[4:]
     del sys.argv[1:]
     if directory.resolve() != directory or report.resolve() != report:
-        sys.exit("Unexpected symlink in unittest paths")
+        sys.exit("Symlink in test paths")
     sys.path.insert(0, str(root))
     if (root / "src").is_dir():
         sys.path.insert(1, str(root / "src"))
@@ -144,6 +144,8 @@ def _run():
                 r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "?", str(message)[-1000:])
 
         def addFailure(self, test, err):
+            if getattr(test, "_agentctl_pair", False) and not len(self.row):
+                self.row.set("paired", "1")
             super().addFailure(test, err)
             self.record(test, "failure", self.failures[-1][1])
 
@@ -176,10 +178,10 @@ def _run():
         Loader().discover(str(directory), patterns[0], str(top)).run(result)
         suite.set("tests", str(len(suite)))
         for tag, key in (("skipped", "skipped"), ("failure", "failures"), ("error", "errors")):
-            suite.set(key, str(sum(case.find(tag) is not None for case in suite)))
+            suite.set(key, str(len(suite.findall(f"*[{tag}]"))))
         ET.ElementTree(suite).write(stream, encoding="utf-8")
-    if len(suite) == 0:
-        sys.exit(f"No unittest cases discovered in {directory}")
+    if not len(suite):
+        sys.exit(f"No tests in {directory}")
     print(f"Ran {result.testsRun} tests, {suite.get('failures')} failed, "
           f"{suite.get('errors')} errors, {suite.get('skipped')} skipped")
-    sys.exit(0 if result.testsRun and result.wasSuccessful() else 1)
+    sys.exit(not (result.testsRun and result.wasSuccessful()))

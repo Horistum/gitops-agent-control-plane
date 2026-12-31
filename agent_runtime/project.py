@@ -159,6 +159,8 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
         if scoped_provider(policy):
             policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1",
                                               quality_control="v2", delivery_economy="v1")
+            if policy["reasoning"]["kind"] == "codex" and policy["reasoning"].get("worker") is None:
+                policy["project_workflow"]["evidence_review"] = "v1"
             # Bind every possible supplement to the original policy and test
             # command. A new review can never grant another write location.
             for _ in range(supplement_slots(policy)):
@@ -166,6 +168,10 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
                 extra = (template.replace("{id}", suffix) if "{id}" in template else
                          str(path.with_name(f"{path.stem}_extra_{suffix}.py")))
                 policy["test_paths"].append(extra)
+        if not patterns and policy["project_workflow"].get("evidence_review"):
+            # A saved project can predate the paired failure marker. Only
+            # refresh built-in discovery for fresh runs, never a bound run.
+            policy["execution"] = dict(policy["execution"], commands=[unittest_runner.command(directory, REPORT)])
         if patterns:
             selected = unittest_runner.selected_files(directory, patterns, tree)
             # Preserve the exact selectors of projects initialized before this

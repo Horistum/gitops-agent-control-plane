@@ -8,7 +8,7 @@ from __future__ import annotations
 from control_plane_core import fingerprint
 from control_plane_core.schema import validate_instance
 
-from . import project_checks
+from . import project_checks, project_repairs
 from .authorization import risk_exceeded
 from .change_review import REVIEW_ROLES
 from .context import role_view
@@ -34,15 +34,20 @@ def enabled(policy):
 
 def can_consult(policy, task, phase):
     return (enabled(policy) and phase in ROLES and not task.get("revision_hunks")
-            and task.get("repairs", 0) < policy["limits"]["repairs"]
+            and (project_repairs.available(policy, task, "developer")
+                 or ((phase == "tester" or phase in REVIEW_ROLES)
+                     and project_repairs.available(policy, task, "tester")))
             and not any(row["role"] == phase for row in task.get("consultations", [])))
 
 
 def _identity(task):
-    return fingerprint([task[key] for key in ("id", "attempt", "head", "base", "spec_hash", "repairs")])
+    keys = ("id", "attempt", "head", "base", "spec_hash", "repairs")
+    if "test_repairs" in task:
+        keys += ("test_repairs",)
+    return fingerprint([task[key] for key in keys])
 
 
-def request(engine, role, reason, *, kind="blocked"):
+def request(engine, role, reason, *, kind="blocked", review=None):
     """Never broker a pending effect, hard policy failure or repeated consultation."""
     task, state, policy = engine.task, engine.state, engine.policy
     if not task or task["phase"] != role or not can_consult(policy, task, role):
@@ -57,7 +62,9 @@ def request(engine, role, reason, *, kind="blocked"):
         if entries:
             issue["last_question"] = entries[-1]["summary"][:600]
     else:
-        row = task.get("role_results", {}).get(role, {})
+        # A guard assessment can add an evidence gap after the raw provider
+        # receipt was recorded. Route the effective findings, not a stale copy.
+        row = review if review is not None else task.get("role_results", {}).get(role, {})
         findings = [f for f in row.get("findings", []) if f["severity"] in {"medium", "high", "critical"}]
         # Bound the text, never the kinds that constrain the routes.
         issue["kinds"] = sorted({f["kind"] for f in findings})
@@ -87,8 +94,21 @@ def request(engine, role, reason, *, kind="blocked"):
                     issue["gap_details"] = details[:3]
         issue["findings"] = [dict(kind=f["kind"], severity=f["severity"], description=f["description"][:400])
                              for f in findings[:6]]
+        if project_repairs.separate(policy) and len(findings) > len(issue["findings"]):
+            # Keep the chief's sample bounded. Share the tester's fixed handoff
+            # space across *all* distinct examples, including late guard gaps.
+            issue["more_findings"] = len(findings) - len(issue["findings"])
+            issue["supplement_reason"] = project_checks.repair_reason(findings, reason, policy=policy)
         issue["gaps"] = sorted({r["criterion_id"] for r in row.get("acceptance_evidence", [])
                                 if r["status"] == "gap"})
+        if project_repairs.separate(policy) and row.get("verdict") == "replan":
+            issue["requires_replan"] = True
+    if project_repairs.separate(policy):
+        # A testing-only finding cannot be "fixed" by spending an unused
+        # production allowance, or vice versa. Do not spend a chief call either.
+        projected = dict(state, task=dict(task, consultation=issue))
+        if not route_options(projected):
+            return False
     task.update(consultation=issue, phase="chief_plan")
     return True
 
@@ -111,7 +131,7 @@ def quality_referral(engine, role, output, blocking):
     if not gaps and kinds <= {"architecture", "scope"}:
         # Structural refactors use the normal replan and regression suite.
         return False
-    if (task["repairs"] and (kinds or gaps)):
+    if project_repairs.repaired(task) and (kinds or gaps):
         kind = "repeat_finding"
     elif project_checks.systemic_finding(engine.policy, task, output, blocking):
         kind = "systemic_finding"
@@ -119,7 +139,8 @@ def quality_referral(engine, role, output, blocking):
         kind = "coverage_gap"
     else:
         return False
-    if not request(engine, role, output["summary"], kind=kind):
+    review = output if project_repairs.separate(engine.policy) else None
+    if not request(engine, role, output["summary"], kind=kind, review=review):
         return False
     issue = task["consultation"]
     # A mandatory replan cannot be downgraded to a cheaper source edit.
@@ -159,7 +180,8 @@ def _return_state(state, action):
         amended["supplement"] = dict(current, criteria=current["criteria"] or criteria)
     else:
         summary = "\n".join([*issue.get("gap_details", []), issue["reason"]])
-        reason = project_checks.repair_reason(issue.get("findings", []), summary, policy=state["policy"])
+        reason = issue.get("supplement_reason") or project_checks.repair_reason(
+            issue.get("findings", []), summary, policy=state["policy"])
         project_checks.request_extension(state["policy"], amended, reason, criteria)
     if action != "test":
         amended["supplement"]["unfixed_head"] = task["head"]
@@ -188,6 +210,10 @@ def route_options(state):
                 options.pop("fix")
     if issue.get("requires_replan"):
         options = {"replan": "architect"}
+    policy = state.get("policy", {})
+    if project_repairs.separate(policy):
+        return {action: target for action, target in options.items()
+                if project_repairs.available(policy, task, target)}
     return options
 
 
@@ -241,8 +267,9 @@ def _payload(engine):
     paths = region_sources(plan.get("spans", [])) or sorted(seen)
     paths = paths[:min(6, limits["context_files"])]
     sources, omitted = read_windows(engine.repo, task["head"], paths, [], min(CONSULT_BYTES, limits["context_bytes"]))
+    visible = {key: value for key, value in issue.items() if key != "supplement_reason"}
     retrieval = {**project_profile(policy), "context_followups_remaining": 0,
-                 "architect_consultation": dict(routes=routes, issue=issue, seen=sorted(seen)[:24])}
+                 "architect_consultation": dict(routes=routes, issue=visible, seen=sorted(seen)[:24])}
     if task.get("supplement"):
         retrieval["frozen_test"] = policy["test_paths"][0]
         retrieval["supplement_path"] = project_checks.test_path(policy, task)
@@ -252,6 +279,11 @@ def _payload(engine):
         retrieval["quality_handoff"] = quality_facts(task)
         if policy["project_workflow"].get("delivery_economy") == "v1" and issue.get("findings"):
             retrieval["repair_scope"] = project_checks.FAMILY_GUIDANCE
+        if project_repairs.separate(policy) and (issue.get("gaps") or issue.get("findings")):
+            retrieval["repair_scope"] = (project_checks.FAMILY_GUIDANCE +
+                " Group the open findings into one correction. For each disputed guard, "
+                "identify a passing control and one change that isolates it. Exclude unrelated "
+                "reasons for rejection. Keep frozen tests and call out any unresolved gaps.")
     return dict(phase="chief_plan", goal=engine.goal, task=role_view(task, "chief_plan"),
                 sources=sources, retrieval=retrieval, omitted_paths=omitted,
                 authority={k: policy[k] for k in ("allowed_paths", "protected_paths", "test_paths", "path_syntax")})
@@ -390,7 +422,7 @@ def decide(engine):
     if target == role:
         # This is another attempt at the same role, not an advance. A blocked
         # review cannot approve itself or change the independent tests.
-        task["repairs"] += 1
+        project_repairs.charge(engine.policy, task, target)
         task["feedback"].append(advice)
     else:
         if returning is not engine.state:

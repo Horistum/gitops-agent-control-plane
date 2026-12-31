@@ -250,6 +250,8 @@ def _start(project, args):
             print("Quality   Data integrity probes, repeated repairs and budget-aware review")
             if policy["project_workflow"].get("delivery_economy") == "v1":
                 print("Economy   Adaptive context with protected delivery and repair capacity")
+            if policy["project_workflow"].get("evidence_review") == "v1":
+                print("Evidence  Paired controls, separate test repairs and up to 3 isolated guard checks per candidate")
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0

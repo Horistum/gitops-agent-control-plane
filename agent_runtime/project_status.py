@@ -12,6 +12,7 @@ from .explain import action_guidance
 from .formatting import table
 from .io import Closed
 from .observations import latest_completed
+from .project_repairs import separate
 from .project_usage import reported
 from .store import Store
 from .usage import TOKEN_FIELDS, usage_report
@@ -205,7 +206,12 @@ def print_status(root, *, historical=False, limits=None):
         rows.append(("Candidate", decision["head"]))
     task = state.get("task")
     if task:
-        rows.append(("Repairs", f"{task['repairs']} / {state['policy']['limits']['repairs']}"))
+        cap = state["policy"]["limits"]["repairs"]
+        if separate(state["policy"]):
+            rows.append(("Production repairs", f"{task['repairs']} / {cap}"))
+            rows.append(("Test repairs", f"{task.get('test_repairs', 0)} / {cap}"))
+        else:
+            rows.append(("Repairs", f"{task['repairs']} / {cap}"))
         if task.get("phase") == "await_human":
             rows.append(("Stopped at", task.get("resume_phase")))
         for key, label in (("baseline", "Original tests"), ("candidate_evidence", "Candidate tests")):
@@ -215,6 +221,11 @@ def print_status(root, *, historical=False, limits=None):
         task = latest_completed(state)
         rows.extend([("Verified local merge", task["merge_sha"]),
                      ("Postmerge tests", len(task["postmerge_evidence"]["junit"]["executed_identities"]))])
+    if task and "guard_checks" in task:
+        checks = task["guard_checks"]
+        counts = {name: sum(row["status"] == name for row in checks)
+                  for name in ("detected", "survived", "inconclusive")}
+        rows.append(("Guard checks", " | ".join(f"{key} {count}" for key, count in counts.items())))
     if task and task.get("consultation"):
         rows.append(("Chief architect", "consulting for " + task["consultation"]["role"]))
     if task and task.get("consultations"):

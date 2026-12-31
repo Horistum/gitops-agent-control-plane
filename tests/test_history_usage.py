@@ -207,6 +207,38 @@ class HistoryUsageGaps(unittest.TestCase):
                     self.assertEqual(len(result["runs"]), 1)
                     self.assertEqual(self.invoke().splitlines()[-1], "Total - - 1 0 1 0 - (partial)")
 
+    def test_intent_identity_is_rejected_before_probing_even_an_absent_receipt(self):
+        # A stale request or a miscount must not explain why this fails.
+        self.recorded("a", 1, "RUNNING", {"input_tokens": 2, "output_tokens": 4})
+        root = self.runs / self.valid["run_id"]
+        snapshot = json.loads((root / "state.json").read_bytes())
+        valid = dict(id="c" * 64, kind="model", dispatch_state="dispatched")
+        for field in ("pending", "abandoned_effects"):
+            def save(intent):
+                self.save({**snapshot, "model_calls": 2,
+                           field: intent if field == "pending" else [intent]})
+
+            save(valid)
+            self.assertEqual(json.loads(self.invoke("--json"))["totals"],
+                             {**self.counts(1, 6, True), "reserved_calls": 2, "unknown_outcomes": 1})
+            for name in ("../PRIVATE_PATH", "PRIVATE_STEM"):
+                target = root / "receipts" / (name + ".json")
+                save(dict(valid, id=name))
+                for present in (False, True):
+                    if present:
+                        target.write_text("PRIVATE_BODY")
+                    original_stat = Path.stat
+
+                    def checked(path, *args, **kwargs):
+                        self.assertNotEqual(path, target)
+                        return original_stat(path, *args, **kwargs)
+
+                    with self.subTest(field=field, name=name, present=present), patch.object(Path, "stat", checked):
+                        self.invoke(code=2)
+                        self.invoke("--json", code=2)
+                    if present:
+                        target.unlink()
+
     def test_invalid_dispatch_state(self):
         for state in ("invalid", [], None):
             with self.subTest(dispatch_state=state):

@@ -15,6 +15,72 @@ from agent_runtime.controller import Controller
 from runtime_support import build_product, goal, policy
 
 
+def check_guard_trials(root, image):
+    """Run one green suite and two isolated guard alternatives, without a model."""
+    from types import SimpleNamespace
+    from agent_runtime import project_evidence, unittest_runner
+    from agent_runtime.git import GitRepository
+    from agent_runtime.store import Store, runtime_fingerprint
+    from agent_runtime.verification import Verification
+    from control_plane_core import fingerprint
+
+    product = root / "guard-product"
+    build_product(product)
+    repo = GitRepository(product, "main")
+    base = repo.resolve("HEAD")
+    (product / "app.py").write_text("""def value(n=1):
+    if n < 0:
+        raise ValueError("negative")
+    if n > 9:
+        raise ValueError("too large")
+    return n
+""")
+    (product / "tests/test_bounds.py").write_text("""import unittest
+from app import value
+
+class Bounds(unittest.TestCase):
+    def test_lower(self):
+        self.assertEqual(value(0), 0)
+        with self.assertRaises(ValueError):
+            value(-1)
+""")
+    repo.command("add", "app.py", "tests/test_bounds.py")
+    repo.command("commit", "-qm", "Check only the lower bound")
+    head = repo.resolve("HEAD")
+    config = policy(product)
+    config["project_workflow"] = {"evidence_review": "v1"}
+    report = "results/guards.xml"
+    config["execution"].update(kind="podman", image=image, min_tests=2, junit=[report], cases=[],
+                               commands=[unittest_runner.command("tests", report)])
+    verifier = Verification(config["execution"])
+    verifier.preflight()
+    bound = "test_bounds.Bounds:test_lower"
+    result = verifier.observe(repo, head, base, fingerprint("bounds"))
+    if not result["passed"] or bound not in result["junit"]["executed_identities"]:
+        raise SystemExit("Guard fixture failed before the isolated alternatives")
+
+    task = dict(id="bounds", attempt=1, phase="independent_verify", head=head, base=base,
+                spec_hash=result["spec_hash"], candidate_evidence=result, working_set=["app.py"],
+                frozen_tests={"bindings": [{"test_id": bound}]}, role_results={})
+    state = dict(task=task, policy_hash=fingerprint(config), runtime_hash=runtime_fingerprint(),
+                 run_id="bounds", effect_epoch=1, model_calls=0)
+    engine = SimpleNamespace(repo=repo, task=task, state=state, policy=config, verification=verifier,
+                             store=Store(root / "guard-state", state), advance=lambda: task.update(phase="reviewer"))
+    if not project_evidence.start(engine):
+        raise SystemExit("Expected two new guards")
+    project_evidence.step(engine)
+    if task["phase"] != "independent_verify":
+        raise SystemExit("Review opened before checking both guards")
+    project_evidence.step(engine)
+    project_evidence.require(engine)
+    checks = [(row["status"], row["failed"]) for row in task["guard_checks"]]
+    if (checks != [("detected", [bound]), ("survived", [])] or task["phase"] != "reviewer"
+            or set(project_evidence.unresolved(task)) != {"G2"}
+            or state["model_calls"] or repo.resolve("HEAD") != head or repo.text("status", "--porcelain")):
+        raise SystemExit(f"Unexpected guard evidence or checkout change: {checks}")
+    print("Verified Podman guard checks: one bound assertion detected a change, one survived for review.")
+
+
 def check_project_setup(root, product, configuration):
     """Run the public setup and approval commands against the test product."""
     cli = ROOT / "scripts" / "agentctl"
@@ -177,6 +243,7 @@ def main():
         assert evidence["independent_baseline"]["junit"]["failed_identities"] == ["TASK1:test_value"]
         assert evidence["postmerge_evidence"]["passed"]
         print("Verified actual rootless Podman baseline, negative control, candidate and merge execution. Model transport: test protocol peer.")
+        check_guard_trials(root, args.image)
         check_project_setup(root, product, configuration)
         check_project_commands(root, product, args.image)
     subprocess.run([str(ROOT / "scripts" / "agentctl"), "pilot", "--image", args.image],

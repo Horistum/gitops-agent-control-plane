@@ -13,6 +13,7 @@ from .context import context_revision
 from .git import EXCERPT, EXCERPT_LINES
 from .io import canonical, digest
 from .project_probe_runner import preamble
+from .project_repairs import repaired, separate
 
 
 def reviewer_reads(state, task, phase):
@@ -37,17 +38,38 @@ def reviewer_reads(state, task, phase):
         extra = task.get("supplement") or {}
         if extra.get("frozen_hash") != fingerprint(tests):
             return {}
-        head = extra.get("unfixed_head")
+        # A testing-only finding retains the same production tree. There is
+        # no distinct unfixed revision or prior red/green claim to transfer.
+        head = extra.get("unfixed_head", head if separate(policy) else None)
     elif phase == "reviewer" and not task.get("context_rounds"):
         proof = task.get("repair_proof") or {}
-        if not task.get("repairs") or proof.get("test_hash") != tests["hash"]:
+        if not repaired(task):
             return {}
-        head = proof.get("unfixed_head")
+        if proof.get("test_hash") == tests["hash"]:
+            head = proof.get("unfixed_head")
+        elif separate(policy) and task.get("test_repairs") and len(edits) > 1:
+            # apply_tester records the exact parent of the append-only
+            # supplement. Reuse only observations on that exact revision.
+            head = task.get("production_head")
+        else:
+            return {}
     if not head or prior.get("revision") != context_revision(dict(task, head=head), state["policy_hash"]):
         return {}
-    return {path: row["sha256"] for path, row in prior.get("sources", {}).items()
-            if row.get("sha256") and row["sha256"] == row.get("observed_sha256")
-            and not row.get("excerpt") and not row.get("truncated")}
+    return {path: row for path, row in prior.get("sources", {}).items()
+            if row.get("sha256") and row.get("observed_sha256") and not row.get("truncated")
+            and (not row.get("excerpt") or separate(policy))}
+
+
+def reviewed(seen, path, sha, parts=None):
+    """A complete read or every exact current excerpt, never a partial overlap."""
+    row = seen.get(path, {})
+    if sha and not row.get("excerpt") and sha == row.get("sha256") == row.get("observed_sha256"):
+        return True
+    return bool(sha and parts and all(
+        seen.get(query, {}).get("sha256") == sha == part["sha256"]
+        and seen[query].get("excerpt") == part["excerpt"]
+        and seen[query]["observed_sha256"] == digest(part["content"].encode())
+        for query, part in parts.items()))
 
 
 def explicit(task):
@@ -84,7 +106,7 @@ def _other_regressions(task, path, text):
                 yield node.lineno - 1, node.end_lineno, identity
 
 
-def _parts(path, text, spans, sha):
+def _parts(path, text, spans, sha, *, retain_blank=False):
     lines = text.splitlines(keepends=True)
     parts = {}
     start = 0
@@ -92,7 +114,7 @@ def _parts(path, text, spans, sha):
         for first in range(start, end, EXCERPT_LINES):
             last = min(first + EXCERPT_LINES, end)
             part = "".join(lines[first:last])
-            if part.strip():
+            if retain_blank or part.strip():
                 parts[f"{path}#L{first + 1}-L{last}"] = dict(
                     sha256=sha, content=part, excerpt=dict(start=first + 1, end=last, total_lines=len(lines)))
         start = after
@@ -100,22 +122,25 @@ def _parts(path, text, spans, sha):
 
 
 def focus_frozen(policy, task, payload, seen, *, forecast=False):
-    """Keep authored checks in every review and all dispatch and helper code on supplements."""
+    """Keep all authored checks on v1 and every generated probe dispatch."""
     if not seen:
         return
     sources = payload["sources"]
     pinned = explicit(task)
     index = {}
     wrapper = preamble(policy)
-    for edit in task["frozen_tests"]["edits"]:
+    edits = task["frozen_tests"]["edits"]
+    # V1 supplements import the adapter from the primary. A copy of its
+    # template inside a supplement can only be authored content.
+    for edit in edits[:1] if separate(policy) else edits:
         path, text = edit["path"], edit["content"]
         source = sources.get(path, {})
         if (path in pinned or not 8000 <= len(text.encode()) <= 100_000
-                or source.get("content") != text or path not in seen
+                or source.get("content") != text
                 or text.count(wrapper) != 1 or re.search(r"[\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)):
             continue
         sha = digest(text.encode())
-        if seen[path] != sha or (not forecast and source.get("sha256") != sha):
+        if not forecast and source.get("sha256") != sha:
             continue
         # The controller appends this exact block. Keep all tester-authored
         # setup, assertions and the generated calls mapping methods to probes.
@@ -124,15 +149,16 @@ def focus_frozen(policy, task, payload, seen, *, forecast=False):
             continue
         first = before.count("\n")
         spans = []
-        if payload["phase"] == "tester":
+        if payload["phase"] == "tester" and not separate(policy):
             try:
                 spans = list(_other_regressions(task, path, before))
             except (SyntaxError, RecursionError, ValueError, OverflowError):
                 continue
         spans.append((first, first + wrapper.count("\n"), "generated assertion adapter"))
-        parts = _parts(path, text, spans, sha)
+        parts = _parts(path, text, spans, sha, retain_blank=separate(policy))
         lines = [[start + 1, end, label] for start, end, label in spans]
-        if (not parts or len(sources) + len(parts) - 1 > policy["limits"]["context_files"]
+        if (not parts or not reviewed(seen, path, sha, parts)
+                or len(sources) + len(parts) - 1 > policy["limits"]["context_files"]
                 or not parts.keys().isdisjoint(sources)
                 or len(canonical(parts)) + len(canonical(lines)) + 400 >= len(canonical(source))):
             continue
@@ -144,6 +170,11 @@ def focus_frozen(policy, task, payload, seen, *, forecast=False):
             omitted_lines=index,
             note="Frozen Git excerpts. Omitted lines give first, last and name. The generated adapter "
                  "requires case.assert* per probe. Request the full path if needed or block.")
+        if separate(policy):
+            payload["retrieval"]["frozen_excerpts"]["note"] = (
+                "Only the generated adapter is omitted. Paired probes require a successful case.control "
+                "and a subsequent case.assert*. All authored tests and dispatches are present. "
+                "Request full paths if needed or block.")
 
 
 def reserve_frozen(state, task, payload):

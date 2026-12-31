@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from control_plane_core import (CoreError, evidence_status_valid, fingerprint,
                                 repair_target, test_criteria, validate_bindings)
-from . import project_checks
+from . import project_checks, project_repairs
 from .change_review import REVIEW_ROLES
 from .contracts import criteria
 from .io import Closed
@@ -18,9 +18,7 @@ def repair(engine, target, feedback):
     task = engine.task
     if task.get("merge_sha"):
         raise Closed("Merged candidate requires explicit remediation authority")
-    if task["repairs"] >= engine.policy["limits"]["repairs"]:
-        raise Closed("Bounded repair budget exhausted")
-    task["repairs"] += 1
+    project_repairs.charge(engine.policy, task, target)
     task["feedback"].append(feedback)
     transition(engine, {"kind": "repair", "target": target})
 
@@ -112,11 +110,17 @@ def role_step(engine):
                         "head": task["head"], "findings_hash": fingerprint(severe),
                         "severities": sorted({row["severity"] for row in severe}),
                         "kinds": sorted({row["kind"] for row in severe})})
+    # A risk escalation can invalidate the trial evidence. Interpret the
+    # response against what was actually sent, never against the next plan.
+    reviewed = dict(task) if phase in REVIEW_ROLES and project_repairs.separate(policy) else None
     routed = transition(engine, {"kind": "risk", "risk": output["risk"]})
     if risk_exceeded(engine.state):
         raise Closed(f"Assessed change risk {task['risk']} exceeds hard goal ceiling "
                      f"{engine.goal['risk_ceiling']}. Cancel and review scope before a new run.",
                      code="RISK_CEILING")
+    if reviewed is not None:
+        from .project_evidence import review
+        output = review(reviewed, output)
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     guarded = project_checks.enabled(policy)
     if guarded and phase in project_checks.CHECK_ROLES:
@@ -164,6 +168,8 @@ def role_step(engine):
             if not project_checks.reviewed(task, output):
                 raise Closed("Independent review must assess every generated probe exactly once.")
             task["role_results"][phase]["checked_probes"] = output["checked_probes"]
+            if "guard_assessments" in output:
+                task["role_results"][phase]["guard_assessments"] = output["guard_assessments"]
         expected = criteria(engine.item())
         rows = output["acceptance_evidence"]
         if len(rows) != len(expected) or {row["criterion_id"] for row in rows} != {row["id"] for row in expected}:
@@ -181,7 +187,7 @@ def role_step(engine):
                 task["edit_regions"] = bind_regions(engine.repo, task, output, maximum=policy["limits"]["edit_bytes"])
                 task.pop("current_regions", None)
             except Closed as exc:
-                if exc.code == "EDIT_SIZE_LIMIT" or task["repairs"] >= policy["limits"]["repairs"]:
+                if exc.code == "EDIT_SIZE_LIMIT" or not project_repairs.available(policy, task, "architect"):
                     raise
                 repair(engine, "architect", {"phase": phase, "kind": "anchor", "detail": str(exc)})
                 return

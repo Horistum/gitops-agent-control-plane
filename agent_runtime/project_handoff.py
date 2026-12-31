@@ -301,6 +301,15 @@ def quality_handoff(engine, payload):
     if (economy and role in REVIEW_ROLES and retrieval.get("codex_profile") == PROJECT_PROFILE
             and "passed_on_current_head" in facts):
         _group_observations(task, payload["task"])
+        check = retrieval.get("independent_checks", {})
+        if check.get("evidence_review"):
+            refs = {r["test_id"]: r["ref"] for r in check["observed"]}
+            # One complete identity per generated probe is in the observed
+            # catalog. Ordinary tests and durable evidence keep their names.
+            accepted = payload["task"].get("acceptance", {})
+            for modes in accepted.get("passed_by_criterion_and_mode", {}).values():
+                for mode, ids in modes.items():
+                    modes[mode] = [refs.get(key, key) for key in ids]
     previous = None
     if role == "tester":
         previous = (task.get("supplement") or {}).get("unfixed_head")

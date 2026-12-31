@@ -9,7 +9,7 @@ from .contracts import criteria
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
 from .verification import ObservationRejected
-from . import project_checks
+from . import project_checks, project_evidence
 from .roles import repair
 from .workflow import require_evidence, transition
 from .authorization import approval_findings, work_gate
@@ -98,6 +98,11 @@ def _reproduce(engine, tests, unfixed):
     revision = {r["test_id"] for r in checks if r["variant"] == "revision"}
     strict = engine.policy["project_workflow"].get("quality_control") == "v2"
     reproduced = (bool(revision) and revision <= failed) if strict else bool(failed & revision)
+    if engine.policy["project_workflow"].get("evidence_review"):
+        # A failing control on the original feature-less base is legitimate.
+        # The same failure on the reviewed defect proves nothing about it.
+        paired = {r["test_id"] for r in checks if r["kind"] == "revision"}
+        reproduced = reproduced and (failed & paired) <= set(junit.get("paired_failures", []))
     if (not junit["error_identities"] and reproduced
             and failed <= {r["test_id"] for r in checks}
             and bound <= executed and not bound.intersection(junit.get("skipped_identities", []))
@@ -185,6 +190,9 @@ def verification_step(engine):
         task["independent_baseline"] = receipt
         engine.advance()
         return
+    if phase == "independent_verify" and "guard_checks" in task:
+        project_evidence.step(engine)
+        return
     receipt = observe(engine, phase, task["head"], external=phase == "independent_verify")
     if phase == "baseline":
         if not receipt["passed"]:
@@ -215,6 +223,8 @@ def verification_step(engine):
         if not task["obligations"]["passed"]:
             repair(engine, "developer", {"phase": phase, "obligations": task["obligations"]})
             return
+        if project_evidence.start(engine):
+            return
     engine.advance()
 
 
@@ -238,6 +248,11 @@ def candidate_gate(engine):
         if task.get("supplement") or any(not project_checks.reviewed(task, row)
                 for role, row in task["role_results"].items() if role in project_checks.REVIEW_ROLES):
             raise Closed("Independent coverage review is incomplete.")
+        if engine.policy["project_workflow"].get("evidence_review"):
+            _, evidence = observations(engine, receipt, "candidate")
+            if evidence != task.get("acceptance"):
+                raise Closed("Reviewed test bindings differ from the observed candidate.")
+            project_evidence.require(engine)
     require_evidence(engine)
     current = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
     if current != task["base"] or task.get("base_refresh"):

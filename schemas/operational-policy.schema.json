@@ -636,6 +636,12 @@
           "enum": [
             "v1"
           ]
+        },
+        "evidence_review": {
+          "type": "string",
+          "enum": [
+            "v1"
+          ]
         }
       },
       "required": [

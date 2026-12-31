@@ -41,6 +41,8 @@ def context_limit(task, limits, message):
                "context_requests": sum(event["kind"] == "need_context" for event in activity),
                "invalid_requests": sum(event["kind"] == "context_protocol" for event in activity),
                "provider_protocol_errors": sum(event["kind"] == "protocol" for event in activity)}
+    if "test_repairs" in task:
+        details.update(test_repairs_used=task["test_repairs"], test_repair_limit=limits["repairs"])
     if activity:
         details["last_round"] = activity[-1]
     return Closed(message, code="CONTEXT_LIMIT", details=details)
@@ -194,13 +196,13 @@ def role_view(task, phase):
     if phase == "chief_plan" and task.get("consultation"):
         # No cross-review conclusions or private proposal bodies in the referral.
         keys = ("id", "attempt", "turn", "phase", "head", "base", "spec_hash", "risk", "repairs",
-                "resume_phase", "hold_kind", "approvable", "retryable")
+                "test_repairs", "resume_phase", "hold_kind", "approvable", "retryable")
         result = {key: task[key] for key in keys if key in task}
         result["plan"] = _sample(task.get("plan", []), 2500)
         result["working_set"] = _sample(task.get("working_set", []), 2500)
         return result
     fields = ("id", "goal_id", "goal_hash", "phase", "base", "head", "spec_hash", "risk", "context",
-              "attempt", "repairs", "turn", "context_rounds", "working_set", "critical", "completed_phases",
+              "attempt", "repairs", "test_repairs", "turn", "context_rounds", "working_set", "critical", "completed_phases",
               "requested_files", "search_results", "external_facts", "production_head", "candidate_critical_paths",
               "resume_phase", "hold_kind", "approvable", "retryable", "last_result")
     if phase != "challenge_review":

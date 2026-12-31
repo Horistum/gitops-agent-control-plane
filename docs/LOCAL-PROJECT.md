@@ -325,7 +325,14 @@ supervisor still waits for the owner before a local merge.
 
 New v2 runs use the `unittest/v1` independent check protocol. Before you
 confirm the run, the preview lists the primary test path and all reserved
-supplemental paths. The default two repairs allow two additional modules.
+supplemental paths. New direct Codex runs using built-in unittest discovery
+bind `evidence_review=v1` to the policy. They have separate allowances for
+production and test-only repairs. The defaults allow two of each and reserve
+four supplemental modules. A correction that changes production and adds a
+test spends a production repair. A return to the tester alone spends a test
+repair. Both draw on the same lifetime model call and token limits.
+The forecast prices both allowances. To leave room for useful lookups, it
+protects up to two affordable recovery cycles at the default settings.
 Each tester proposal can create only the next named file. The developer
 cannot edit any of them. Custom runners, command/v1, brokered workers
 and previously bound policies keep their existing contracts.
@@ -337,7 +344,8 @@ These checks use existing role calls during a successful first pass.
    if a later role disagrees.
 2. The tester proposes ordinary positive methods plus a negative or boundary
    helper per behavior criterion. For external or stored data the controller
-   generates six additional cases per behavior criterion. The tester supplies
+   generates six additional cases per behavior criterion, plus five under
+   `evidence_review=v1`. The tester supplies
    the inputs and expected public behavior. A missing assertion or an
    unrelated assertion error in the fixture cannot demonstrate a defect.
 3. On the original version each declared new behavior must fail by assertion.
@@ -363,6 +371,18 @@ These checks use existing role calls during a successful first pass.
 | `duplicate` | Repeat an identity or operation and check the specified behavior. |
 | `conflict` | Combine individually valid but inconsistent records or fields. |
 | `compatible` | Preserve a valid historical or alternative input. |
+| `nested` | Break a nested value while keeping outer identities and counts valid. |
+| `ownership` | Link a valid record to a different owner. |
+| `discriminator` | Exercise an unsupported state or kind. |
+| `printable` | Try a well-typed label that violates a supported constraint. |
+| `unresolved` | Exercise a record without its backing data. Check for alternate rejection paths. |
+
+For the last five cases and for `revision` and `neighbor`, the tester must
+call `case.control(actual, expected)` on a valid public result, change one
+condition and assert the resulting behavior. A failure at the control itself
+cannot prove the effect of removing a check or reproducing a later defect.
+These cases share the primary test module's assertion adapter. The tester
+can import fixtures by name from earlier modules. It cannot change them.
 
 For scalar inputs, look for repeated calls and a distinct domain boundary
 where record identity or relationships do not apply. Repetition may be valid.
@@ -386,6 +406,26 @@ coverage gaps, exhausted budgets, safety holds and ambiguous observations
 stop advancement. The supervisor never grants itself approval or additional
 funds. Start a fresh run to adopt the new test contract. Keep the matching
 controller for a run already in progress.
+
+### Measuring whether independent tests catch a missing check
+
+With `evidence_review=v1`, a green candidate can trigger up to three extra
+local Podman executions. The controller samples new, simple Python rejection
+conditions in writable production functions. It replaces a single `raise`
+with `pass` in each disposable snapshot. No trial changes a Git object,
+the working tree or the saved candidate. Each execution has a separate
+receipt bound to the exact candidate and frozen tests. It uses no model call.
+
+* **Detected** means a bound independent assertion failed with the same
+  executed and skipped identities. Paired probes must pass their control.
+* **Survived** means the same suite still passed.
+* **Inconclusive** includes a different suite, a harness error or a failure
+  confined to unrelated tests.
+
+Each reviewer must resolve every surviving or inconclusive check independently.
+A gap reopens bounded work. A covered case needs a bound test and a reason
+the behavior remains protected. Inspect those reasons in `agentctl diff`.
+The sample does not cover every expression or path. It grants no approval.
 
 ### Reducing repeated context
 
@@ -451,12 +491,19 @@ lines can end retrieval even when its selectors use different line ranges.
 The controller verifies all frozen test files before producing a smaller
 view. Repeated direct Codex reviews can omit the exact controller-generated
 assertion adapter, while retaining every authored test and the probe calls.
-A supplemental tester may also see an index of unrelated regression
-methods from an earlier module. Every omission names its range and
+Earlier delivery policies can give a supplemental tester an index of
+unrelated regression methods. With evidence review, authored tests stay
+visible. Every omitted adapter names its range and
 requires an earlier full observation with matching content. The entire
 suite runs on every required revision. Verified passing observations may
 group test IDs by criterion and mode under common revision and receipt
 hashes. The full records remain in private state.
+
+For eligible requests, `patch_parts` references exact added lines already
+supplied in the same request. Context and deletions remain literal. The
+controller uses the ordinary representation if the bytes cannot be matched.
+Short references such as `P1` are local to the current probe list. Reviews
+resolve them to full test identities before evaluating coverage.
 
 Before dispatch the controller tries a smaller input locally on eligible
 low or medium risk work. It may drop optional
@@ -710,7 +757,8 @@ considering any upgrade. Never rewrite a runtime hash or edit a receipt.
 | No calls or repairs left | Review the patch before cancelling eligible work. A new run can use a retained draft. Cancellation never refunds an unknown call. |
 | Changed controller | Keep the original installation for the active run or follow the [upgrade procedure](OPERATIONS.md). |
 
-The default is 24 model calls per goal, two repairs and medium risk.
+The defaults are 24 model calls per goal, medium risk and two repairs
+per applicable allowance.
 `--tokens` optionally limits admission using reported usage plus estimates
 for unobserved work. Actual usage can exceed an estimate. Cached input is
 part of input. The table shows partial counter coverage and separates unknown

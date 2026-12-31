@@ -26,7 +26,7 @@ def transition(engine, event, phase=None):
             for role in ("reviewer", "challenge_review", "architect_accept", "chief_accept"):
                 task["role_results"].pop(role, None)
         else:
-            fields = {"candidate": ("candidate_evidence", "acceptance", "obligations"),
+            fields = {"candidate": ("candidate_evidence", "acceptance", "obligations", "guard_checks"),
                       "ci": ("ci_evidence", "integration_evidence", "integration_obligations"),
                       "approval": ("approval", "approval_required"), "baseline": ("baseline", "independent_baseline"),
                       "work_authorization": ("work_approval", "work_approval_required"),

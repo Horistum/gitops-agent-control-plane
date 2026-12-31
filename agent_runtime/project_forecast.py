@@ -163,9 +163,12 @@ def status_forecast(state, budget):
 def _show_contingency(state, budget, rows, base, context):
     """Keep discretionary headroom separate from the mandatory route and ledger."""
     room = capacity(state, budget, [(row.role, row.base) for row in rows])
-    if not room or not room.repairs:
+    if not room or not (room.repairs or room.test_repairs):
         return
-    print("Recovery target | repairs", room.repairs, "| chief advice", int(room.chief),
+    targets = f"repairs {room.repairs}"
+    if state["policy"].get("project_workflow", {}).get("evidence_review") == "v1":
+        targets = f"production repairs {room.repairs} | test repairs {room.test_repairs}"
+    print("Recovery target |", targets, "| chief advice", int(room.chief),
           "| additional calls", room.extra_calls, "| estimated additional tokens", room.extra_tokens)
     print("With recovery | base", base + room.extra_tokens, "| context plus recovery", context + room.extra_tokens)
     print("Protected from optional lookups at base | calls", room.protected_calls,

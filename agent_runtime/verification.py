@@ -29,7 +29,7 @@ def junit(root, patterns):
     for pattern in patterns:
         files.update(root.glob(pattern))
     executed, failures, errors, skipped, identities = set(), set(), set(), set(), set()
-    details = {}
+    details, paired = {}, set()
     if len(files) > 2048:
         raise Closed("Too many JUnit reports")
     for path in sorted(files):
@@ -58,11 +58,14 @@ def junit(root, patterns):
             executed.add(identity)
             if case.find("failure") is not None:
                 failures.add(identity)
+                if case.get("paired") == "1":
+                    paired.add(identity)
             if case.find("error") is not None:
                 errors.add(identity)
             if identity in failures | errors and len(details) < 128:
                 details[identity] = "".join(case.itertext())[-1000:]
-    return {"executed_identities": sorted(executed), "failed_identities": sorted(failures),
+    return {**({"paired_failures": sorted(paired)} if paired else {}),
+            "executed_identities": sorted(executed), "failed_identities": sorted(failures),
             "error_identities": sorted(errors), "skipped_identities": sorted(skipped),
             "assertion_failures": len(failures), "errors": len(errors), "details": details}
 

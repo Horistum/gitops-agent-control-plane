@@ -18,7 +18,8 @@ PYTHONPATH="$PWD:$PWD/tests" python3 -B -S -m unittest -v \
   test_project_compaction test_project_delivery_reserve \
   test_project_capacity test_project_economy test_project_repeats test_project_family_checks \
   test_architect_delivery test_project_budget test_project_context_report \
-  test_project_forecast test_history_usage
+  test_project_forecast test_history_usage test_project_repair_limits \
+  test_project_mutations test_project_evidence test_project_evidence_views
 ```
 
 Run `./scripts/agentctl validate` for the full repository checks.
@@ -33,6 +34,8 @@ on a model to make a particular mistake.
 | Reviewer reports an unexplained gap | Chief can route to independent tests without a source edit |
 | Two distinct defects under one criterion | Preserve three modules and reproduce each defect on its own earlier revision |
 | Old proof offered for a later repair | Reject the proof before acceptance |
+| Independent tests miss a changed input guard | Check isolated alternatives against the same tests. Record which guards survive and review the missing proof. |
+| Only the independent proof needs correction | Keep the production revision and all frozen checks. Charge the test repair allowance. |
 | Proposed advice would displace delivery | Record the skip and retain the ordinary repair checks |
 | Request too large after a repair | Try a smaller verified view once, then stop before dispatch if still over budget |
 | Unknown outcome during a consultation | Retain the charge and require a named owner decision |
@@ -40,27 +43,45 @@ on a model to make a particular mistake.
 
 ## 2. Repeat a fixed product benchmark
 
-This optional exercise uses a local copy of the earlier history feature
-with repeated status filters and **without** usage history. Set `PRODUCT`
-to a trusted checkout holding that local branch. Run in Bash from the
-controller root. Ensure `CODEX_HOME` selects your intended login and
-`codex` on PATH is the version you want to measure. Rootless Podman needs
-the Python image available locally. These preparation steps do not request
-model generation.
+Start Bash at the root of the **new trusted controller** checkout. Keep
+that revision fixed until export. The source below is the original local
+`history-multi-status` branch from the previous trial. It has repeated
+status filters and lacks usage history. Set `previous` to a trusted checkout
+holding that same branch and commit. Set `CODEX_HOME` to the intended profile
+if you do not use the CLI default.
+
+Keep the previous run and its supervisor untouched. The new trial has a
+fresh product, private state and budget. Run every block in the same shell
+from the controller directory. Use only its `agentctl` with an explicit
+`--product`. Do not launch the product's copy of the controller.
+
+Choose the same trusted Codex CLI on PATH as in the comparison run. Check
+its printed version and login before proceeding. The original Python image
+must be available in rootless Podman. Preparation and preview request no
+model generation. Stop at any failed command.
 
 ```bash
-controller="$PWD"
+controller=$(pwd -P)
+: "${previous:?Set previous to the existing trusted product checkout}"
+base=d0759e4e6aa5024eedf4b4b161605c2dd137467b
+image=docker.io/library/python@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
+export XDG_STATE_HOME="$HOME/.local/state"
 export PATH="$controller/scripts:$PATH"
 hash -r
-lab=$(mktemp -d "$HOME/agentctl-quality.XXXXXXXX") &&
-git clone --no-local --single-branch --branch history-multi-status \
-  "${PRODUCT:?set PRODUCT to the original local checkout}" "$lab/product" &&
-cd "$lab/product" &&
-test "$(git rev-parse HEAD)" = d0759e4e6aa5024eedf4b4b161605c2dd137467b &&
+
 test "$(command -v agentctl)" = "$controller/scripts/agentctl" &&
+git -C "$controller" rev-parse HEAD &&
 codex --version &&
 codex login status &&
-agentctl init \
+podman image exists "$image" &&
+test "$(git -C "$previous" rev-parse refs/heads/history-multi-status)" = "$base" &&
+lab=$(mktemp -d "$HOME/agentctl-evidence.XXXXXXXX") &&
+product="$lab/product" &&
+git clone --no-local --no-tags --single-branch --branch history-multi-status \
+  "$previous" "$product" &&
+test "$(git -C "$product" rev-parse HEAD)" = "$base" &&
+printf 'New product %s\n' "$product" &&
+agentctl init --product "$product" --image "$image" \
   --allow agent_runtime/project.py \
   --allow agent_runtime/project_cli.py \
   --allow agent_runtime/project_status.py \
@@ -69,25 +90,26 @@ agentctl init \
   --test-pattern 'test_usage_*.py' --no-related-tests \
   --test-file 'tests/test_history_usage_{id}.py' \
   --min-tests 32 --risk medium --model-calls 20 --tokens 450000 &&
-agentctl doctor
+agentctl doctor --product "$product"
 ```
 
-Stop if a command fails. Expect 32 original tests with no failures, errors
-or skips. The explicit patterns keep the baseline comparable across runs
-in the slim image. For general projects keep related tests enabled and
-select an image that supports their dependencies.
+Record the new product path for later inspection. Expect 32 original
+tests with zero failures, errors and skips. The explicit patterns keep
+this baseline comparable. For general projects keep related tests enabled
+and select an image that supports their dependencies.
 
 ```bash
 goal='Add agentctl history --usage so operators can compare reported model consumption across local runs and see a combined total. Separate CLI options, project selection and presentation across the three authorized modules. Reuse the existing validated usage_report without changing it.'
 accept='With --usage apply the existing exact status union, ordering and limit before reading usage. Check all run identities as before. Use the same validated snapshot per run. Read receipts only for selected runs. Invalid selected evidence must return exit 2 with empty stdout and no private data. JSON must contain only runs and totals. Each run has run_id, updated_at, status and these six metrics: reserved_calls, recorded_calls, unknown_outcomes, not_dispatched, reported_tokens, partial. Totals have only the same six metrics over selected runs. Sum observed input plus output once. Never add cache or estimates. Use null when neither counter was observed and preserve reported zero. Partial is true for unknown outcomes or any recorded call missing input or output. Not-dispatched alone is not partial. Empty selection gives runs=[], zero counts, null tokens and partial=false. Text shows the same metrics per run and a Total row, with - for null and a visible partial marker. Exclude objectives, prompts, raw receipts and provider metadata. Test the public CLI with temporary records, including filtered totals, zero, incomplete usage and corrupt evidence. Assert exit status before parsing JSON so unsupported options fail by assertion on the base.'
 keep='Without --usage preserve history text and JSON, repeated status filters, ordering and limits. Preserve standalone usage output, read-only inspection, private directory and project/run identity checks. No Git, model, network or writes during inspection.'
-agentctl run "$goal" --accept "$accept" --keep "$keep" --dry-run
+agentctl run "$goal" --product "$product" --accept "$accept" --keep "$keep" --background --dry-run
 ```
 
-Check the product path, revision, writable files, primary test, two
-reserved test paths, quality checks and forecast. Look for `Economy`,
-`Recovery target` and `Protected from optional lookups`. Keep the product free of
-the controller's extra tests, previous candidates and previous model traces.
+Check the product path and revision, three writable modules, primary test
+and reserved test paths. Confirm 20 calls, 450,000 tokens, owner approval
+and the `Evidence`, `Economy` and `Recovery target` lines. Names of generated
+tests are fresh for each run. Keep earlier diffs, findings and model traces
+out of the product and prompts.
 
 ## 3. Start once and observe
 
@@ -97,59 +119,85 @@ the host and WSL running. The supervisor advances eligible work, including
 repairs and consultations, until a decision or a hard stop.
 
 ```bash
-agentctl run "$goal" --accept "$accept" --keep "$keep" --background
+agentctl run "$goal" --product "$product" --accept "$accept" --keep "$keep" --background
 ```
 
-Use the same shell in the new product to inspect progress without generation.
+Record the run ID. These commands inspect progress without generation.
 
 ```bash
-agentctl status
-agentctl context --summary
-agentctl usage
-agentctl budget
+agentctl status --product "$product"
+agentctl context --product "$product" --summary
+agentctl usage --product "$product"
+agentctl budget --product "$product"
 ```
 
-For a referral inspect `agentctl context --role chief_plan`. A successful
-first pass can have zero referrals. For a hold, record the reason before
-taking any action. Keep the limits fixed for the benchmark. A token hold,
-unknown outcome or owner intervention during development counts separately
-from reaching the final approval gate unaided.
+- Compare `Production repairs` and `Test repairs`. A correction confined
+  to additional independent checks should spend only a test repair.
+- Inspect `agentctl context --product "$product" --role chief_plan` after
+  a referral. A successful first pass can have zero referrals.
+- For a hold, preserve the reason, counters and candidate. Keep both
+  limits fixed. Record any manual recovery separately. A stopped run
+  cannot establish successful autonomous delivery.
 
-For this fixed 450,000-token exercise use 200,000 at the first successful
+For this fixed exercise use 200,000 tokens at the first successful
 review, 280,000 after one correction or 350,000 after two as evaluation
-targets. They leave contingency for context and advice. They are neither
-enforced sublimits nor a claim about future consumption. A run that stops
-early, skips evidence or requires extra authority fails the autonomy check
-regardless of its cost. Compare lookup tokens, repeated bytes and complete
-reported input plus output at the same milestone. A prior run blocked
-before its second correction is a partial comparison only.
+targets. These estimates leave contingency for context and advice. They
+are separate from the configured limit. Compare complete reported input
+plus output at the **same milestone** and count cached input only once.
+Report unknown outcomes and estimates separately. Compare lookup tokens
+and repeated source bytes by role. Removed bytes alone do not measure
+token savings. The previous trial paused at 363,001 reported tokens and
+14 calls before its second test correction. After a manual budget increase
+it reached owner review at 532,922 tokens and 19 calls. Keep this trial at
+450,000. Reaching the approval screen alone does not demonstrate correctness.
 
 ## 4. Review the actual result
 
-At `NEEDS_DECISION` check the stop reason and phase. Use `agentctl diff` to
-inspect every source change, independent assertion and reproduction. Check
-that valid historical inputs succeed and invalid selected evidence is
-rejected without disclosure. Review the complete diff even after a focused
-repair. A test count by itself does not establish correctness.
-For the owner's offline review, include an unresolved model request with a
-valid matching ID but a wrong nested payload type. Independently vary
-request ownership and dispatch metadata. Check positive historical controls
-and both output modes. Keep these cases out of the model goal and product
-checkout so the experiment still measures independent discovery.
+Wait for `NEEDS_DECISION` with `APPROVAL_REQUIRED` at `merge`. An earlier
+request for a decision needs separate inspection. Check that the run ID
+and candidate match the result under review.
 
-Only the owner can approve the reviewed candidate with
-`agentctl approve --full`. This authorizes a merge in the private local
-repository. With an active supervisor wait for `COMPLETED` and postmerge
-evidence. Export with `agentctl export verified-history-usage` to a new
-local branch. Inspect `git diff --stat HEAD verified-history-usage`.
-The original checkout stays on its current branch. No push is required.
+```bash
+agentctl diff --product "$product"
+```
 
-Compare runs at the same milestone. Record the controller and product
-revisions, CLI version, model, image digest, original and postmerge test
-counts, independent checks, repairs, decisions, calls and token admission.
-Record unknown outcomes and estimated charges separately. Cached input is
-already included in input. Bytes removed from a request are measured before
-the diagnostic label and cannot establish actual token savings. Repeat
-with unrelated tasks before drawing conclusions about reliability.
+Inspect the complete production patch, independent assertions and any
+reproductions. Under `Guard checks`, compare detected, survived and
+inconclusive results. Each alternative removes one rejection in an
+isolated snapshot. A survivor can expose a missing assertion or a second
+guard covering the same input. An inconclusive or unselected case provides
+no proof. Review any gaps before authorizing a merge. Check retained
+tests and recorded repairs alongside the final test count.
+
+For the owner's review, keep these checks out of the model prompt.
+
+- Confirm a distinct valid pending model ID succeeds with balanced
+  reservations. Changing only that ID to an invalid path-like value must
+  fail even when the target is absent. Also check a present target.
+  Observing file opens alone cannot establish whether a path was probed.
+- Check an unresolved model request with a matching ID and wrong nested
+  payload type. Independently vary request ownership and dispatch metadata.
+  Retain valid historical inputs and check both output modes for exit 2,
+  empty stdout and sanitized stderr on invalid selected evidence.
+- Check historical text and JSON, status union and limits, cache accounting,
+  observed zero versus missing values and the original standalone usage view.
+
+Only the owner can authorize the reviewed candidate with
+`agentctl approve --product "$product" --full`. This authorizes a merge in
+the private local repository. Wait for `COMPLETED` with a verified local
+merge and postmerge tests. To export that result to a new local branch,
+run the following from the controller checkout.
+
+```bash
+agentctl export verified-history-usage --product "$product" &&
+git -C "$product" diff --stat "$base" verified-history-usage &&
+test "$(git -C "$product" rev-parse HEAD)" = "$base"
+```
+
+The original checkout stays untouched. Export neither switches branches
+nor pushes to GitHub. Record controller and product revisions, CLI version,
+model, image digest, original and postmerge test counts, independent checks,
+repairs, decisions, calls and token admission. Repeat with unrelated tasks
+before drawing conclusions about reliability.
 
 See [local projects](LOCAL-PROJECT.md) and [token planning](TOKEN-PLANNING.md).

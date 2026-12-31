@@ -7,6 +7,7 @@ from .git import GitRepository, sha
 from .io import Closed, canonical, digest
 from .paths import edit_scope, may_write
 from .project_context import is_project
+from .project_repairs import repaired
 from .store import validate_authority
 
 REVIEW_ROLES = {"reviewer", "architect_accept", "challenge_review", "chief_accept"}
@@ -154,7 +155,7 @@ def add_review_context(engine, payload):
         has_draft = draft is not None or "draft_digest" in engine.policy["project_workflow"]
         if has_draft and task["head"] == task["base"]:
             retrieval["change_review"] = _draft(engine, draft)
-        elif task.get("repairs") and task["head"] != task["base"]:
+        elif repaired(task) and task["head"] != task["base"]:
             retrieval["change_review"] = _change_evidence(engine.repo, task)
     elif phase in REVIEW_ROLES or phase == "tester":
         retrieval["change_review"] = _change_evidence(engine.repo, task)

@@ -8,6 +8,7 @@ from __future__ import annotations
 from .git import EXCERPT
 from .io import Closed, canonical
 from .project_focus import focus_sources
+from .project_repairs import repaired, separate
 
 
 def _file(query):
@@ -73,9 +74,8 @@ def compact(engine, payload, previous, original_sources):
     retrieval = dict(payload["retrieval"])
     candidate = dict(payload, retrieval=retrieval, sources=dict(payload["sources"]))
     level = "optional"
-    if payload["phase"] == "reviewer":
-        if not original_sources or not task.get("repairs") or task.get("context_rounds"):
-            return None
+    phase = payload["phase"]
+    if phase == "reviewer" and original_sources and repaired(task) and not task.get("context_rounds"):
         # All original windows are reconstructed before applying the narrower
         # view. The complete patch, frozen tests and every changed function
         # remain visible, including the code inside unrelated dispatch arms.
@@ -85,8 +85,12 @@ def compact(engine, payload, previous, original_sources):
         focus_sources(engine, candidate, targeted=True)
         review["source_note"] = ("Only unchanged functions in reviewed files may be omitted. "
                                  "Check the complete patch and all tests. Block if evidence is missing.")
-    else:
+    elif phase != "reviewer":
         _optional(engine, candidate, previous)
+    if (phase in {"tester", "reviewer", "architect_accept"} and separate(engine.policy)
+            and engine.policy["reasoning"]["kind"] == "codex" and engine.policy["reasoning"].get("worker") is None):
+        from .project_patch_view import share_additions
+        share_additions(task, candidate)
     saved = len(canonical(payload)) - len(canonical(candidate))
     if saved <= 128:
         return None
