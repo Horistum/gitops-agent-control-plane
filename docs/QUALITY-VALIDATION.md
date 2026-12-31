@@ -17,7 +17,8 @@ PYTHONPATH="$PWD:$PWD/tests" python3 -B -S -m unittest -v \
   test_project_supplement_contract test_project_checks test_project_consult \
   test_project_compaction test_project_delivery_reserve \
   test_project_capacity test_project_economy test_project_repeats test_project_family_checks \
-  test_project_context_report test_project_forecast test_history_usage
+  test_architect_delivery test_project_budget test_project_context_report \
+  test_project_forecast test_history_usage
 ```
 
 Run `./scripts/agentctl validate` for the full repository checks.
@@ -27,6 +28,8 @@ on a model to make a particular mistake.
 | Situation | Required observation |
 | --- | --- |
 | First pass with sufficient evidence | No extra consultation |
+| Architect asks for complementary ranges after reading a dependency | Exact edit anchors and the dependency remain together after a restart. No extra request is dispatched. |
+| Owner observes the budget during dispatch | Reading works during the active step. A concurrent change still requires exclusive access. |
 | Reviewer reports an unexplained gap | Chief can route to independent tests without a source edit |
 | Two distinct defects under one criterion | Preserve three modules and reproduce each defect on its own earlier revision |
 | Old proof offered for a later repair | Reject the proof before acceptance |

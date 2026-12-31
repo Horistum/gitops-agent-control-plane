@@ -55,10 +55,14 @@ def requested_windows(requests, slots):
     return list(dict.fromkeys(paths)), split, rejected
 
 
-def _recent_reads(previous, exclude):
+def _recent_reads(previous, exclude, *, priority=()):
     """Reopen recent evidence from this role and revision, never old text or omissions."""
     seen = set(exclude)
     remaining = 40_000
+    for path in priority:
+        seen.add(path)
+        remaining -= previous["sources"][path]["observed_bytes"]
+        yield path
     for entry in reversed(previous.get("entries", [])):
         for path in entry["source_paths"]:
             row = previous["sources"].get(path, {})
@@ -74,6 +78,19 @@ def _planning_targets(policy):
     scope = edit_scope(policy, tester=False)
     return [p for p in policy["allowed_paths"]
             if not any(c in p for c in "*?[") and "#L" not in p and may_write(p, **scope)]
+
+
+def planning_reads(policy, task, objective, previous):
+    """Use one ordering for selection and compaction of verified planner reads."""
+    from .project_handoff import planning_dependencies
+
+    seen = previous["sources"]
+    targets = [p for p in _planning_targets(policy) if seen.get(p, {}).get("observed_sha256")]
+    seeds = targets[:PLAN_SEED_FILES]
+    priority = ()
+    if policy.get("project_workflow", {}).get("delivery_economy") == "v1":
+        priority = planning_dependencies(policy, task, objective, previous, seeds)
+    return seeds, priority
 
 
 def project_seeds(policy, task, phase, previous, retained, *, repo=None, objective="", policy_hash=None):
@@ -102,14 +119,23 @@ def project_seeds(policy, task, phase, previous, retained, *, repo=None, objecti
         if phase == "test_design" and not previous and not fresh:
             return seeds, min(maximum, PLAN_SEED_BYTES + SEED_BYTES)
         return seeds + list(_recent_reads(previous, seeds + fresh)), maximum
+    if (phase == "architect" and not previous and task.get("requested_files")
+            and task.get("consultations") and policy.get("project_workflow", {}).get("delivery_economy") == "v1"):
+        # A chief referral clears the planner checkpoint. Its explicit reads
+        # take priority, but the new session still needs the original anchors.
+        referral = task["consultations"][-1]
+        if (referral["target"] == phase and referral["head"] == task["head"]
+                and referral["turn"] == task["turn"]):
+            from .project_repeats import explicit
+            supplied = explicit(task)
+            targets = [p for p in _planning_targets(policy) if p not in supplied]
+            return targets[:PLAN_SEED_FILES], maximum
     if phase == "architect" and previous:
         # Keep observed edit targets together with dependencies. The caller
         # binds previous to this role and revision, and packs fresh paths first.
         fresh = task.get("context", []) + task.get("requested_files", [])
-        seen = previous["sources"]
-        targets = [p for p in _planning_targets(policy) if seen.get(p, {}).get("observed_sha256")]
-        seeds = targets[:PLAN_SEED_FILES]
-        return seeds + list(_recent_reads(previous, seeds + fresh)), maximum
+        seeds, priority = planning_reads(policy, task, objective, previous)
+        return seeds + list(_recent_reads(previous, seeds + fresh, priority=priority)), maximum
     if (previous or task.get("context") or task.get("requested_files")
             or phase not in {"architect", "test_design", "chief_plan"}):
         return retained, maximum
@@ -139,7 +165,18 @@ def compact_memory(previous, sources):
     """Send notes and provenance, not duplicate file metadata. Keep the durable checkpoint intact."""
     if not previous:
         return previous
-    visible = {k: v for k, v in previous["sources"].items() if "content" not in sources.get(k, {})}
+    visible = {}
+    for query, prior in previous["sources"].items():
+        if "content" in sources.get(query, {}):
+            continue
+        if prior.get("excerpt") and prior.get("observed_sha256"):
+            # A full Git read already supplies the exact lines. Retain the
+            # original selector in the checkpoint, not as a missing source.
+            full = sources.get(query.rsplit("#L", 1)[0], {})
+            if ("content" in full and not full.get("excerpt") and prior.get("sha256")
+                    and prior["sha256"] == full.get("sha256")):
+                continue
+        visible[query] = prior
     return {**previous, "sources": visible}
 
 

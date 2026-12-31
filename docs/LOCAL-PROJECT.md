@@ -230,6 +230,17 @@ from the same revision when they fit. This does not expand edit permissions.
 If a lookup returns only known text, the architect can get one final turn
 to supply a plan with the required anchors or explain what is missing.
 
+For projects with delivery economy, asking for a small range in an edit
+target does not evict the earlier parser, dispatch or validation code.
+The controller packs fresh reads first and reopens previously observed
+literal targets from Git when they fit. The full file can cover an explicit
+range. Up to two recent implementation reads sharing at most 24,000 bytes
+take priority over optional examples within the existing 40,000-byte
+recent-read window. An incidental dependency gets one subsequent turn.
+An owner-named module can remain relevant longer. A chief architect can
+request new reads and send the planner back to the original edit targets.
+The same limits and independent checks apply after the referral.
+
 Line excerpts use one-based inclusive ranges such as `module.py#L1-L100`.
 Each excerpt can cover at most 400 lines. When space permits, the controller
 splits a longer model request into adjacent excerpts before reading Git.
@@ -690,6 +701,7 @@ considering any upgrade. Never rewrite a runtime hash or edit a receipt.
 | Temporary dependency failure | Restore the dependency and resume after the displayed deadline. A proven unsent call keeps its original reservation. |
 | Unknown model outcome | Use `agentctl retry` to inspect the available recovery. A present receipt requires reconciliation. A replacement needs explicit `retry-effect` consent and may incur another charge. |
 | Provider rate limit | Wait until the displayed local retry time. This does not guarantee quota renewal. Check provider availability before authorizing a replacement. |
+| `PLANNING_BLOCKED` | Inspect `agentctl context --role architect` and `agentctl diff`. Planning stopped before candidate verification. Check missing evidence or a severe finding before replanning. |
 | `TEST_PROPOSAL_BLOCKED` | Inspect `agentctl context --role tester` or `--role test_design` and the reason in `agentctl status`. No new tests were accepted at this step. Verify the configured suite before replanning or reusing the draft. |
 | Failed verification or exhausted technical retries | Resolve the cause and use `agentctl retry` if offered. It shows the exact action before asking for confirmation. Then resume. |
 | Unrelated edit or incomplete fix | Inspect `agentctl diff`. Use `agentctl revise "correction"` when offered and resume after confirming. |
@@ -710,6 +722,12 @@ outcomes from unsent requests, including runs without recorded calls.
 [planning estimates](TOKEN-PLANNING.md). Compare the remaining route,
 including acceptance after review, with the current allowance. Check the
 effect of an extra context request before deciding whether to increase it.
+
+Plain `agentctl budget` can observe a background step while the supervisor
+owns the writer lock. During a pending step it shows the receipt-based
+balance and defers the forecast. A confirmed unknown outcome still has
+a separate replacement estimate. Changing the limit requires exclusive
+access and a fresh check of the reviewed decision after confirmation.
 
 Planners receive a bounded selection of explicitly authorized filenames.
 Directory permissions do not preload entire trees. Developers can look up

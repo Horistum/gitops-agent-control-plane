@@ -20,6 +20,11 @@ def _path(query):
     return match[1] if match else query
 
 
+def _terms(objective):
+    text = objective.casefold()
+    return set(re.findall(r"\w+", text)) | set(re.findall(r"[^\W_]+", text))
+
+
 def _dependencies(policy, task, objective, seen, supplied, design, followup):
     """Prefer a module named in the objective, then nearby implementation dependencies."""
     working = {PurePosixPath(p) for p in task["working_set"]}
@@ -35,7 +40,7 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup):
         entries = entries[-1:]
     else:
         excluded.update(active)
-    terms = set(re.findall(r"\w+", objective.casefold())) | set(re.findall(r"[^\W_]+", objective.casefold()))
+    terms = _terms(objective)
     protected = policy["protected_paths"] + policy["test_paths"]
     roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
     ranks = {}
@@ -61,6 +66,43 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup):
             ranks[query] = not named
     # Stable ties preserve controller-recorded read order, even after JSON key sorting.
     return sorted(ranks, key=ranks.get)
+
+
+def planning_dependencies(policy, task, objective, previous, targets):
+    """Keep up to two implementation reads together with the planner's anchors.
+
+    Reopen only this planner's observations on this revision. An incidental
+    read lasts one follow-up. Retain owner-named APIs across that boundary.
+    The returned selectors still pass through Git, window and admission checks.
+    """
+    entries = previous.get("entries", [])
+    if not targets or not entries:
+        return []
+    fresh = task.get("context", []) + task.get("requested_files", [])
+    candidates = _dependencies(policy, {"working_set": targets}, objective,
+                               previous, fresh, design=False, followup=False)
+    earlier = {_path(q) for entry in entries[:-1] for q in entry["source_paths"]}
+    names = _terms(objective)
+    # A full read and one of its excerpts cannot displace a second
+    # dependency. Prefer the verified whole read within the shared cap.
+    remaining = 24_000
+    chosen = []
+    whole = set(candidates)
+    for query in candidates:
+        path = _path(query)
+        if path in earlier and PurePosixPath(path).stem.casefold() not in names:
+            continue
+        if path in whole and previous["sources"][path]["observed_bytes"] <= remaining:
+            query = path
+        if any(_path(selected) == path for selected in chosen):
+            continue
+        size = previous["sources"][query]["observed_bytes"]
+        if size <= remaining:
+            chosen.append(query)
+            remaining -= size
+            if len(chosen) == 2:
+                break
+    return chosen
 
 
 def _verified(repo, head, query, observed):

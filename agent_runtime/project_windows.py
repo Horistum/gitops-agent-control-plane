@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 
-def prefer_requested_windows(task, phase, retained, previous):
+def prefer_requested_windows(task, phase, retained, previous, *, planning_targets=()):
     """Do not promote a narrow follow-up back to the full file through optional retention."""
     from .git import EXCERPT
     if (phase not in {"architect", "test_design", "tester"} or not previous
@@ -14,6 +14,11 @@ def prefer_requested_windows(task, phase, retained, previous):
     seen = previous["sources"]
     narrowed = {m[1] for query in task.get("requested_files", [])
                 if (m := EXCERPT.fullmatch(query)) and seen.get(m[1], {}).get("observed_sha256")}
+    # An architect needs more than the lines it just requested. The earlier
+    # full edit targets carry the exact anchors for a plan. The explicit
+    # window still packs first and survives if the full file will not fit.
+    if phase == "architect":
+        narrowed.difference_update(planning_targets)
     narrowed.difference_update(task.get("working_set", []))
     return [q for q in retained if q not in narrowed]
 

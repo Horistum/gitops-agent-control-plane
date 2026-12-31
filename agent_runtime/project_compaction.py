@@ -36,8 +36,11 @@ def _optional(engine, payload, previous):
         payload["retrieval"].pop("inventory", None)
     if not previous:
         return
+    dependencies = ()
     if engine.policy["project_workflow"].get("delivery_economy") == "v1":
         if phase == "architect":
+            from .project_context import planning_reads
+            _, dependencies = planning_reads(engine.policy, task, engine.goal["objective"], previous)
             from .project_navigation import planning_repeats
             planning_repeats(engine, payload, previous)
             # The first read established the placement of these edit targets.
@@ -49,7 +52,7 @@ def _optional(engine, payload, previous):
     pinned.update(engine.policy["test_paths"])
     pinned.update(task.get("working_set", []))
     pinned.update(payload["retrieval"].get("change_review", {}).get("changed", []))
-    removed = [q for q, row in sources.items() if _file(q) not in pinned
+    removed = [q for q, row in sources.items() if q not in dependencies and _file(q) not in pinned
                and row.get("content") and _known(q, row, previous["sources"])]
     if removed and any(q not in removed and row.get("content") for q, row in sources.items()):
         for q in removed:

@@ -136,6 +136,9 @@ def provider_request(payload):
     elif payload.get("retrieval", {}).get("can_consult"):
         role += (" If genuinely blocked, describe the exact obstacle, evidence and decision needed in "
                  "the blocked summary for the chief architect. Use normal retrieval for simple reads.")
+        if phase == "architect" and payload["retrieval"].get("delivery_economy") == "v1":
+            role += (" Name missing files and line ranges in the summary. Missing context alone is a "
+                     "retrieval obstacle. Base finding severities on actual defects and risks.")
     handoff = payload.get("retrieval", {}).get("quality_handoff", {})
     if "repair_delta" in handoff:
         role += (" Use repair_delta [first line, added count, removed count] to check the correction and "

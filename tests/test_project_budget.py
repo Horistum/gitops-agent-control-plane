@@ -4,6 +4,7 @@ from io import StringIO
 import unittest
 from unittest.mock import patch
 
+from agent_runtime import project_budget
 from agent_runtime.actions import action
 from agent_runtime.backup import backup, restore
 from agent_runtime.controller import Controller
@@ -36,7 +37,8 @@ class ProjectBudgetTests(unittest.TestCase):
         files = [self.project.settings, root / "state.json", root / TOKEN_FILE]
         before = [f.read_bytes() for f in files]
         with patch("subprocess.Popen", side_effect=AssertionError("unexpected external process")):
-            self.assertIn("0 / 320000", self.invoke("budget"))
+            with patch("agent_runtime.project_budget.locked", side_effect=AssertionError("writer lock")):
+                self.assertIn("0 / 320000", self.invoke("budget"))
             for answer in ("", "increase", "increase 450000"):
                 self.assertIn("unchanged", self.invoke("budget", "--tokens", "500000", answer=answer))
             for total in (1, 320000, 10**12 + 1):
@@ -165,7 +167,64 @@ class ProjectBudgetTests(unittest.TestCase):
         self.assertTrue(Store(root).state["paused"])
         self.assertEqual(RunService(root).usage()["token_budget"]["limit"], 320000)
         with locked(root):
-            self.assertIn("Another writer", self.invoke("budget", expected=2))
+            self.assertIn("0 / 320000", self.invoke("budget"))
+            self.assertIn("Another writer", self.invoke("budget", "--tokens", "500000", expected=2))
+
+    def test_watch_during_model_dispatch_receipt_settlement_and_baseline(self):
+        engine = self.start()
+        root = engine.root
+        execute = engine.reasoning.execute
+        observations = []
+
+        def watch():
+            state = Store(root).state
+            budget = RunService(root).usage()["token_budget"]
+            files = [root / "state.json", root / TOKEN_FILE]
+            before = [f.read_bytes() for f in files]
+            with patch("subprocess.Popen", side_effect=AssertionError("unexpected external process")):
+                text = self.invoke("budget")
+            self.assertIn(f"Token admission {budget['charged']} / 320000", text)
+            self.assertIn("Pending effect", text)
+            self.assertNotIn("Estimated replacement", text)
+            self.assertNotIn("Planning total", text)
+            self.assertNotIn("increase", text.lower())
+            self.assertEqual([f.read_bytes() for f in files], before)
+            observations.append((state["pending"]["kind"], budget["unknown"]))
+
+        def discovery(payload):
+            watch()
+            return dict(execute(payload), usage={"input_tokens": 130, "output_tokens": 20})
+
+        engine.store.after_receipt = lambda _: watch()
+        with patch.object(engine.reasoning, "execute", side_effect=discovery):
+            self.assertEqual(engine.tick()["phase"], "baseline")
+        self.assertEqual(engine.tick()["phase"], "architect")
+        self.assertEqual(observations, [("model", 1), ("model", 0), ("verify", 0)])
+        self.assertIn("Planning total", self.invoke("budget"))
+        self.assertIn("Token admission 150 / 320000", self.invoke("budget"))
+
+    def test_observation_reloads_only_if_a_writer_advanced_the_snapshot(self):
+        engine = self.start()
+        check = project_budget._checked_budget
+        attempts = []
+
+        def concurrent_tick(store, **kwargs):
+            attempts.append(store.state["revision"])
+            if len(attempts) == 1:
+                engine.tick()
+            return check(store, **kwargs)
+
+        with patch.object(project_budget, "_checked_budget", side_effect=concurrent_tick):
+            text = self.invoke("budget")
+        self.assertEqual(len(attempts), 2)
+        self.assertGreater(attempts[1], attempts[0])
+        self.assertIn("Model calls 1 /", text)
+        self.assertEqual(text.count("Token admission"), 1)
+
+        (engine.root / TOKEN_FILE).unlink()
+        with locked(engine.root):
+            self.assertIn("missing", self.invoke("budget", expected=2))
+        self.assertFalse((engine.root / TOKEN_FILE).exists())
 
     def test_atomic_failure_then_chained_increases_survive_backup_and_detect_corruption(self):
         root = self.start().root
@@ -194,6 +253,7 @@ class ProjectBudgetTests(unittest.TestCase):
         root = self.start().root
         before = (root / "state.json").read_bytes()
         with patch("agent_runtime.project_budget.runtime_fingerprint", return_value="0" * 64):
+            self.assertIn("Runtime changed", self.invoke("budget", expected=2))
             self.assertIn("Runtime changed", self.invoke("budget", "--tokens", "500000",
                                                         answer="increase 500000", expected=2))
         (root / TOKEN_FILE).unlink()

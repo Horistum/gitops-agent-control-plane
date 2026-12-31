@@ -7,6 +7,7 @@ from agent_runtime import project_consult
 from agent_runtime.contracts import response_schema
 from agent_runtime.controller import Controller
 from agent_runtime.io import Closed, Unavailable
+from agent_runtime.project_context import project_seeds
 from agent_runtime.recovery import pending_model_frame
 from agent_runtime.reasoning import provider_request
 from agent_runtime.store import Store
@@ -147,6 +148,72 @@ class Consultations(TestCase):
         first = delivered.index("developer")
         self.assertEqual(delivered[first + 1:first + 5], ["architect", "architect", "test_design", "developer"])
         self.assertEqual(self.trial.state()["task"]["consultations"][0]["target"], "architect")
+
+    def test_returning_planner_sees_both_owner_anchors_and_chief_reads(self):
+        self.role, self.paths = "architect", ["tests/test_base.py"]
+        self.assertIn("NEEDS_DECISION", self.start())
+        chief, = self.consults()
+        retry = self.requests[self.requests.index(chief) + 1]
+        self.assertEqual(retry["phase"], "architect")
+        self.assertFalse(retry["memory"])
+        self.assertFalse(retry["retrieval"].get("can_consult"))
+        for path in ["app.py", *self.paths]:
+            self.assertIn(path, retry["sources"])
+            self.assertEqual(retry["sources"][path]["content"],
+                             (self.trial.case.product / path).read_text())
+        self.assertEqual(retry["authority"]["allowed_paths"], ["app.py"])
+        task = self.trial.state()["task"]
+        self.assertEqual(task["working_set"], ["app.py"])
+        self.assertEqual(task["repairs"], 1)
+
+    def test_referral_seeds_preserve_explicit_ranges_and_require_a_current_decision(self):
+        policy = dict(allowed_paths=["app.py", "lib/**", "data.py", "private.py"],
+                      protected_paths=["private.py"], test_paths=["tests/test_case.py"],
+                      limits={"context_bytes": 60_000}, project_workflow={"delivery_economy": "v1"})
+        referral = dict(turn=4, head="a" * 40, target="architect")
+        task = dict(turn=4, head="a" * 40, consultations=[referral], requested_files=["data.py#L1-L5"])
+
+        def seeds():
+            return project_seeds(policy, task, "architect", {}, [])[0]
+
+        self.assertEqual(seeds(), ["app.py"])
+        for key, changed in (("turn", 3), ("head", "b" * 40), ("target", "developer")):
+            with patch.dict(referral, {key: changed}):
+                self.assertEqual(seeds(), [])
+        policy["project_workflow"].clear()
+        self.assertEqual(seeds(), [])
+
+    def test_severe_planner_finding_stops_before_consultation_and_verification(self):
+        self.role = "architect"
+        original = self.trial.reply
+
+        def severe(payload):
+            answer = original(payload)
+            if payload["phase"] == "architect":
+                answer["result"].update(requested_files=[], requested_searches=[], findings=[
+                    dict(severity="high", kind="scope", description="Plan would need forbidden paths.")])
+            return answer
+
+        with patch.object(self.trial, "reply", side_effect=severe):
+            out = self.start()
+        self.assertIn("PLANNING_BLOCKED", out)
+        self.assertIn("requires owner review", out)
+        self.assertNotIn("VERIFICATION_FAILED", out)
+        self.assertEqual(self.consults(), [])
+        state = self.trial.state()
+        self.assertEqual(state["status"], "FAILED")
+        self.assertEqual(state["task"]["resume_phase"], "architect")
+        self.assertEqual(state["task"]["repairs"], 0)
+        self.assertEqual(state["approval_findings"]["TASK-1"][0]["severities"], ["high"])
+        self.assertIn("agentctl context --role architect", state["diagnostic"]["next_steps"][0])
+        self.assertEqual(self.trial.observed, ["discovery", "architect"])
+
+    def test_chief_declining_a_plan_reports_the_actual_hold(self):
+        self.role, self.result = "architect", "blocked"
+        self.assertIn("PLANNING_BLOCKED", self.start())
+        self.assertEqual(len(self.consults()), 1)
+        self.assertEqual(self.trial.state()["task"]["resume_phase"], "architect")
+        self.assertNotIn("test_design", self.trial.observed)
 
     def test_same_role_cannot_loop(self):
         self.repeat = True

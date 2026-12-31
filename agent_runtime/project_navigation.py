@@ -79,20 +79,27 @@ def _named_lines(text, terms):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         tree = ast.parse(text)
+    switches = {term for term in terms if term.startswith("--")}
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in terms or (not node.name.startswith("_") and node.name.rsplit("_", 1)[-1] in terms):
+            # A public entry point and related operations can carry the
+            # error boundary and output contract for a requested switch.
+            public_match = (not node.name.startswith("_") and
+                            (node.name.rsplit("_", 1)[-1] in terms or "--" + node.name.split("_", 1)[0] in switches))
+            if node.name in terms or public_match or (switches and node.name == "main"):
                 yield node.lineno - 1
         elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
-              and node.value.startswith("--") and node.value in terms):
+              and node.value in switches):
             yield node.lineno - 1
         elif isinstance(node, ast.Compare) and any(
                 isinstance(value, ast.Constant) and value.value in terms for value in node.comparators):
             yield node.lineno - 1
         elif isinstance(node, ast.Call) and isinstance(node.func, (ast.Name, ast.Attribute)):
             target = node.func.id if isinstance(node.func, ast.Name) else node.func.attr
-            if target in terms or (node.args and isinstance(node.args[0], ast.Constant)
-                                   and node.args[0].value in terms):
+            # New switches have no exact literal yet. Retain the parser
+            # declarations, without pulling in unrelated process arguments.
+            if (target in terms or (switches and target in {"add_argument", "add_option"})
+                    or (node.args and isinstance(node.args[0], ast.Constant) and node.args[0].value in terms)):
                 yield node.lineno - 1
 
 

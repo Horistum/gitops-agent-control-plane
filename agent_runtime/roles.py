@@ -127,9 +127,14 @@ def role_step(engine):
         if not severe and project_consult.request(engine, phase, output["summary"]):
             return
         blocker = None
-        if phase in {"test_design", "tester"} and is_project(engine.state):
-            blocker = Closed(output["summary"], code="TEST_PROPOSAL_BLOCKED")
-        engine.hold(output["summary"], kind="FAILED", exc=blocker)
+        reason = output["summary"]
+        if phase == "architect" and is_project(engine.state):
+            if severe:
+                reason = "A high or critical finding requires owner review. " + reason
+            blocker = Closed(reason, code="PLANNING_BLOCKED")
+        elif phase in {"test_design", "tester"} and is_project(engine.state):
+            blocker = Closed(reason, code="TEST_PROPOSAL_BLOCKED")
+        engine.hold(reason, kind="FAILED", exc=blocker)
         return
     if guarded and phase in project_checks.CHECK_ROLES:
         if (phase in REVIEW_ROLES and (project_consult.enabled(policy)

@@ -25,7 +25,7 @@ from .usage import usage_report
 class _Review:
     store: Store
     budget: dict
-    decision: str
+    decision: str | None
     estimate: int | None
     reserve: int
 
@@ -68,14 +68,16 @@ def _blocked_estimate(state):
     return details["estimated"]
 
 
-def _checked_budget(store):
+def _checked_budget(store, *, pending_view=False):
     """Verify both the journal and receipt projection before quoting an allowance."""
     ledger = TokenBudget.for_run(store.root, store.state)
     if ledger is None:
         return None, None
     ledger.check_run(store.state)
-    budget = ledger.report()
-    if budget != usage_report(store)["token_budget"]:
+    budget = usage_report(store)["token_budget"]
+    # A durable receipt can precede ledger settlement. The same projection
+    # as agentctl usage is safe for observation, never for a grant or retry.
+    if not pending_view and budget != ledger.report():
         raise Closed("Reconcile pending reservations before changing the token limit.")
     return ledger, budget
 
@@ -109,8 +111,8 @@ def replacement_budget(store):
     return cost, budget, _replacement_reserve(ledger, store.state, cost, strict=True)
 
 
-def _snapshot(root):
-    """Check current project identity, run authority and accounting under the writer lock."""
+def _snapshot(root, *, read_only=False):
+    """Only callers holding the writer lock may request an actionable review."""
     store = Store(root)
     state = store.state
     validate_authority(state)
@@ -121,20 +123,35 @@ def _snapshot(root):
         raise runtime_mismatch(state, current)
     if state["status"] in TERMINAL or state.get("owner_intent"):
         raise Closed("Budget changes require an active run without a pending owner action.")
-    ledger, budget = _checked_budget(store)
+    pending = state.get("pending")
+    replacement = (state["status"] == "BLOCKED_POLICY"
+                   and (state.get("diagnostic") or {}).get("code") == "MODEL_OUTCOME_UNKNOWN")
+    pending_view = bool(read_only and pending and not replacement)
+    ledger, budget = _checked_budget(store, pending_view=pending_view and pending["kind"] == "model")
     if not is_project(state) or ledger is None:
         raise Closed("This run has no local token admission limit.")
-    pending = state.get("pending")
     # Allow inspection of a role hold while keeping _increase fail-closed.
     estimate = None if _role_hold(state) else _blocked_estimate(state)
     reserve = 0
-    if pending:
-        if (state["status"] != "BLOCKED_POLICY"
-                or (state.get("diagnostic") or {}).get("code") != "MODEL_OUTCOME_UNKNOWN"):
+    if pending and not pending_view:
+        if not replacement:
             raise Closed("Resolve the pending effect before changing the token limit.")
         estimate = _replacement_cost(state, ledger)
         reserve = _replacement_reserve(ledger, state, estimate, strict=False)
-    return _Review(store, budget, decision_document(state)["decision_hash"], estimate, reserve)
+    decision = None if read_only else decision_document(state)["decision_hash"]
+    return _Review(store, budget, decision, estimate, reserve)
+
+
+def _observe(root):
+    """Read without competing with a tick. Retry once across an atomic state change."""
+    path = root / "state.json"
+    before = path.lstat()
+    try:
+        return _snapshot(root, read_only=True)
+    except Closed:
+        if path.lstat() == before:
+            raise
+    return _snapshot(root, read_only=True)
 
 
 def _position(state):
@@ -167,8 +184,11 @@ def _increase(review, total):
 
 def budget_command(root, total=None):
     """Review or raise one run cap. Never hold the writer lock during owner input."""
-    with locked(root):
-        review = _snapshot(root)
+    if total is None:
+        review = _observe(root)
+    else:
+        with locked(root):
+            review = _snapshot(root)
     state, budget, estimate = review.store.state, review.budget, review.estimate
     limit, charged = budget["limit"], budget["charged"]
     print("Run", state["run_id"], "|", state["status"], "|", state["phase"])
@@ -182,6 +202,9 @@ def budget_command(root, total=None):
         row = budget["by_role"][role]
         print("Role", role, "| charged", row["charged"], "/", row["limit"],
               "| remaining", row["remaining"], "| estimated portion", row["estimated_tokens"])
+    if total is None and state.get("pending") and estimate is None:
+        print("Pending effect. Forecast deferred until the step settles. Check agentctl status.")
+        return 0
     if estimate is not None:
         label = "Estimated replacement" if state.get("pending") else "Estimated next admission"
         reserve = (state.get("diagnostic") or {}).get("details", {}).get("delivery_reserve", 0)

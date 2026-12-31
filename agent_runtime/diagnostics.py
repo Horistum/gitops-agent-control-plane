@@ -108,6 +108,8 @@ def recovery_steps(code, state):
     if code in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT", "VERIFICATION_RESULT_TOO_LARGE"} and not pending:
         return ["Inspect the verifier limits and reduce output or split the suite. A rejected observation cannot prove success. Reverify only when offered and the external cause has been resolved."]
     hints = {
+        "PLANNING_BLOCKED": "Inspect agentctl context --role architect and the findings in agentctl diff. "
+                            "Resolve the planning blocker before an authorized replan.",
         "TEST_PROPOSAL_BLOCKED": "No test proposal was accepted. Inspect agentctl context for missing test inputs before replanning.",
         "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
         "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. No model call was reserved during preparation.",

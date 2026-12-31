@@ -378,7 +378,8 @@ def decide(engine):
     if risk_exceeded(engine.state):
         raise Closed("Chief assessment exceeds the goal risk ceiling.", code="RISK_CEILING")
     if not target:
-        engine.hold(answer["summary"], kind="FAILED")
+        blocker = Closed(answer["summary"], code="PLANNING_BLOCKED") if role == "architect" else None
+        engine.hold(answer["summary"], kind="FAILED", exc=blocker)
         return
     # Preserve the remedy even if risk increased. After a repair the normal
     # phase entry check recalculates any missing planning gates before work.

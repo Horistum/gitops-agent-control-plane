@@ -213,7 +213,9 @@ class Controller:
             edit_context, retained, maximum = edit_context_for(self, phase, retained, maximum)
             if quality:
                 from .project_windows import prefer_requested_windows
-                retained = prefer_requested_windows(task, phase, retained, previous)
+                economy = self.policy["project_workflow"].get("delivery_economy") == "v1"
+                retained = prefer_requested_windows(task, phase, retained, previous,
+                    planning_targets=self.policy["allowed_paths"] if economy else ())
         paths, omitted = context_files(required, task.get("requested_files", []),
                                        retained, limits["context_files"])
         if project:
