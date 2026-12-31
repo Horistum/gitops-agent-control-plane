@@ -13,7 +13,8 @@ from .diagnostics import runtime_mismatch
 from .io import Closed, locked
 from .project import Project
 from .project_context import is_project, reserve_tokens
-from .project_forecast import print_remaining_forecast
+from .project_forecast import policy_hold, print_remaining_forecast
+from .project_repair_report import allowances
 from .reasoning import provider_request
 from .recovery import TERMINAL, pending_model_frame
 from .store import Store, runtime_fingerprint, validate_authority
@@ -197,6 +198,9 @@ def budget_command(root, total=None):
     maximum = state["policy"]["limits"]["model_calls"]
     print("Model calls", state["model_calls"], "/", maximum,
           "| unknown outcomes", budget["unknown"])
+    if state.get("task"):
+        for label, amount in allowances(state["policy"], state["task"]):
+            print(label, amount)
     caps = state["policy"]["limits"]["tokens"]["limits"]
     for role in sorted(caps):
         row = budget["by_role"][role]
@@ -214,6 +218,10 @@ def budget_command(root, total=None):
         else:
             print(label, estimate, "| estimated total needed for this step", charged + estimate)
     planning_total = print_remaining_forecast(state, budget, estimate)
+    if total is None and policy_hold(state):
+        # A normal-path sample or increase hint would imply a return to the
+        # rejected request. The separate replan quote includes prior charges.
+        return 0
     if total is None and state["policy"]["project_workflow"].get("delivery_economy") == "v1":
         from .project_history_cost import print_sample
         print_sample(state, budget["charged"])

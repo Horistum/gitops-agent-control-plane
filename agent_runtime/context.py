@@ -42,7 +42,9 @@ def context_limit(task, limits, message):
                "invalid_requests": sum(event["kind"] == "context_protocol" for event in activity),
                "provider_protocol_errors": sum(event["kind"] == "protocol" for event in activity)}
     if "test_repairs" in task:
-        details.update(test_repairs_used=task["test_repairs"], test_repair_limit=limits["repairs"])
+        shift = int(task.get("proof_reserve_used") is True)
+        details.update(test_repairs_used=task["test_repairs"], test_repair_limit=limits["repairs"] + shift,
+                       repair_limit=limits["repairs"] - shift)
     if "baseline_repairs" in task:
         details.update(baseline_repairs_used=task["baseline_repairs"], baseline_repair_limit=1)
     if activity:
@@ -211,13 +213,13 @@ def role_view(task, phase):
     if phase == "chief_plan" and task.get("consultation"):
         # No cross-review conclusions or private proposal bodies in the referral.
         keys = ("id", "attempt", "turn", "phase", "head", "base", "spec_hash", "risk", "repairs",
-                "test_repairs", "baseline_repairs", "resume_phase", "hold_kind", "approvable", "retryable")
+                "test_repairs", "proof_reserve_used", "baseline_repairs", "resume_phase", "hold_kind", "approvable", "retryable")
         result = {key: task[key] for key in keys if key in task}
         result["plan"] = _sample(task.get("plan", []), 2500)
         result["working_set"] = _sample(task.get("working_set", []), 2500)
         return result
     fields = ("id", "goal_id", "goal_hash", "phase", "base", "head", "spec_hash", "risk", "context",
-              "attempt", "repairs", "test_repairs", "baseline_repairs", "turn", "context_rounds",
+              "attempt", "repairs", "test_repairs", "proof_reserve_used", "baseline_repairs", "turn", "context_rounds",
               "working_set", "critical", "completed_phases",
               "requested_files", "search_results", "external_facts", "production_head", "candidate_critical_paths",
               "resume_phase", "hold_kind", "approvable", "retryable", "last_result")
@@ -238,6 +240,8 @@ def role_view(task, phase):
                                    "paths": _sample([e["path"] for e in tests["edits"]]),
                                    "bindings": _sample(tests["bindings"])}
     feedback = task.get("feedback", [])
+    if phase == "architect_accept" and (task.get("coverage_review") or task.get("review_checkpoint")):
+        feedback = [row for row in feedback if row.get("phase") == phase and row.get("kind") == "context_protocol"]
     if phase in {"reviewer", "challenge_review", "tester"}:
         visible = {"tester", "independent_baseline"} if phase == "tester" else {phase}
         feedback = [row for row in feedback if row.get("phase") in visible]

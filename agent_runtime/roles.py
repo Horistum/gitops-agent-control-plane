@@ -127,12 +127,18 @@ def role_step(engine):
     if reviewed is not None:
         from .project_evidence import review
         output = review(reviewed, output, batch=project_repairs.autonomous(policy))
-    blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     guarded = project_checks.enabled(policy)
     if guarded and phase in project_checks.CHECK_ROLES:
         boundaries = task.setdefault("check_boundaries", {})
         if boundaries.get(phase) not in {"external", "stored"}:
             boundaries[phase] = output["data_boundary"]
+    if reviewed is not None and project_repairs.coordinated(policy):
+        from .project_coordination import collect, combine
+        if task.get("coverage_review"):
+            output = combine(task, phase, output)
+        elif routed["phase"] == phase and collect(engine, phase, output):
+            return
+    blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     if output["verdict"] == "blocked":
         # A severe finding remains on the approval record. Only a bounded
         # repair route may take an eligible blocker back to work.
@@ -278,5 +284,7 @@ def apply_step(engine):
         task["proposed_tests"] = {"edits": combined, "bindings": output["bindings"], "hash": fingerprint(combined)}
         if "checks" in output:
             task["proposed_tests"]["checks"] = output["checks"]
+        if output.get("case_bindings"):
+            task["proposed_tests"]["case_bindings"] = output["case_bindings"]
     task.pop("proposal")
     engine.advance(role)

@@ -1,0 +1,217 @@
+"""Narrow a repeated reviewer read only after one append-only test commit."""
+from __future__ import annotations
+
+import ast
+from collections import Counter
+
+from control_plane_core import fingerprint
+
+from .io import Closed, canonical, digest
+from .project_repeats import explicit, reviewed, reviewer_reads
+from .project_repairs import coordinated
+
+
+def _prior_input(engine, review):
+    """Bind the preceding reviewer input, without carrying forward its output."""
+    task, state = engine.task, engine.state
+    prior = task.get("review_checkpoint") or {}
+    edits = task["frozen_tests"]["edits"]
+    parent = task.get("production_head")
+    key = prior.get("reviewer_effect")
+    if (len(edits) < 2 or not parent or parent == task["head"] or parent != prior.get("head")
+            or any(not task.get(k) or prior.get(k) != task[k] for k in ("base", "spec_hash", "attempt"))
+            or prior.get("tests") != [e["path"] for e in edits[:-1]]
+            or prior.get("edits_hash") != fingerprint(edits[:-1])
+            or not isinstance(key, str) or state.get("receipts", {}).get(key, {}).get("kind") != "model"):
+        return {}
+    try:
+        receipt = engine.store.read_receipt(key)
+    except Closed:
+        # An optional reduction must not supply authority or replace lost evidence.
+        return {}
+    request = receipt["request"]
+    payload = request["payload"]
+    frame = payload.get("task", {})
+    old = payload.get("retrieval", {}).get("change_review", {})
+    if (request.get("kind") != "model" or payload.get("phase") != "reviewer"
+            or receipt["output_hash"] != state["receipts"][key].get("output_hash")
+            or any(request.get(k) != state[k] for k in ("policy_hash", "runtime_hash"))
+            or request.get("item") != task["id"] or request.get("attempt") != task["attempt"]
+            or any(frame.get(k) != prior[k] for k in ("head", "base", "spec_hash", "attempt"))
+            or not prior.get("frozen_hash")
+            or frame.get("proposed_tests", {}).get("proposal_hash") != prior["frozen_hash"]
+            or old.get("head") != parent or old.get("base") != task["base"]
+            or old.get("truncated") is not False or old.get("patch_sha256") != review["patch_sha256"]
+            or engine.repo.parents(task["head"]) != [parent]
+            or engine.repo.changed(parent, task["head"]) != [edits[-1]["path"]]
+            or engine.repo.read(parent, edits[-1]["path"]) is not None):
+        return {}
+    return payload.get("sources", {})
+
+
+def _arguments(statement):
+    """Recognize standalone, literal option declarations on a named parser."""
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        return None
+    call = statement.value
+    if (not isinstance(call.func, ast.Attribute) or call.func.attr not in {"add_argument", "add_option"}
+            or not isinstance(call.func.value, ast.Name) or not call.args
+            or not all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in call.args)):
+        return None
+    return call.func.value.id
+
+
+def _other_options(fn, edits, lines):
+    """Keep the affected command, its factory, shared defaults and dynamic setup."""
+    owners = set()
+    covered = set()
+    for stmt in fn.body:
+        touched = edits.intersection(range(stmt.lineno - 1, stmt.end_lineno))
+        if touched:
+            receiver = _arguments(stmt)
+            if not receiver:
+                return
+            owners.add(receiver)
+            covered.update(touched)
+    if covered != edits or not owners:
+        return
+    # Only sibling parsers initialized by the same factory under distinct
+    # literal names qualify. Keep aliases and receivers used outside the
+    # declarations, including any shared or conditional configuration.
+    uses = Counter(n.id for n in ast.walk(fn) if isinstance(n, ast.Name))
+    parsers = {}
+    for stmt in fn.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                and isinstance(stmt.value, ast.Call) and stmt.value.args
+                and isinstance(stmt.value.func, (ast.Name, ast.Attribute))
+                and isinstance(stmt.value.args[0], ast.Constant) and isinstance(stmt.value.args[0].value, str)):
+            parsers[stmt.targets[0].id] = ast.dump(stmt.value.func), stmt.value.args[0].value
+    if not owners <= parsers.keys():
+        return
+    groups = {}
+    for stmt in fn.body:
+        name = _arguments(stmt)
+        if name in parsers and name not in owners:
+            groups.setdefault(name, []).append(stmt)
+    for name, calls in groups.items():
+        factory, label = parsers[name]
+        start, end = calls[0].lineno - 1, calls[-1].end_lineno
+        if (uses[name] != len(calls) + 1 or len(calls) < 2
+                or any(parsers[owner][0] != factory or parsers[owner][1] == label for owner in owners)
+                or any(a.end_lineno + 1 != b.lineno for a, b in zip(calls, calls[1:]))
+                or any(not _static_keyword(kw) for stmt in calls for kw in stmt.value.keywords)
+                or any(";" in line for line in lines[start:end])
+                or len("".join(lines[start:end])) < 512):
+            continue
+        yield start, end, {label, *(a.value for stmt in calls for a in stmt.value.args)}
+
+
+def _static_keyword(kw):
+    node = kw.value
+    if not kw.arg:
+        return False
+    if isinstance(node, ast.Name):
+        return kw.arg == "type"
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(isinstance(item, ast.Constant) for item in node.elts)
+    return isinstance(node, ast.Constant)
+
+
+def _other_arms(fn, edits, lines):
+    """Keep every guard and shared path. Consider only simple, terminating siblings."""
+    from .project_focus import _selector
+
+    arms = []
+    for stmt in fn.body:
+        if not isinstance(stmt, ast.If) or stmt.orelse or not isinstance(stmt.body[-1], (ast.Return, ast.Raise)):
+            continue
+        selector = _selector(stmt.test)
+        if not selector or stmt.body[0].lineno <= stmt.test.end_lineno:
+            continue
+        arms.append((*selector, stmt.body[0].lineno - 1, stmt.end_lineno))
+    changed = {}
+    for name, labels, first, last in arms:
+        if not edits.isdisjoint(range(first, last)):
+            changed.setdefault(name, set()).update(labels)
+            edits.difference_update(range(first, last))
+    if edits or len(changed) != 1:
+        return  # The selector, a guard or a common path also changed.
+    key, = changed
+    first_guard = min(first for name, _, first, _ in arms if name == key)
+    if any(n.lineno > first_guard and isinstance(n.ctx, (ast.Store, ast.Del))
+           for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == key):
+        return
+    for name, labels, first, last in arms:
+        if name == key and labels.isdisjoint(changed[key]) and len("".join(lines[first:last])) >= 512:
+            yield first, last, labels
+
+
+def sibling_spans(tree, hunks, lines, appended_test):
+    """Omit whole unrelated groups only when every edit is in a known arm or declaration."""
+    if any(h.new_start == h.new_end for h in hunks):
+        return []  # A deletion boundary cannot identify the former receiver or branch.
+    changed = {i for h in hunks for i in range(h.new_start, h.new_end)}
+    skipped = []
+    for fn in tree.body:
+        if not isinstance(fn, ast.FunctionDef) or fn.decorator_list:
+            continue
+        edits = changed.intersection(range(fn.lineno - 1, fn.end_lineno))
+        if edits:
+            skipped.extend(_other_options(fn, edits, lines))
+            skipped.extend(_other_arms(fn, edits, lines))
+    # A new regression can deliberately exercise an unchanged neighbor.
+    # Reopen the ordinary view rather than hiding that evidence.
+    if any(label in appended_test for _, _, labels in skipped for label in labels):
+        return []
+    return [(start, end) for start, end, _ in skipped]
+
+
+def narrow_review(engine, payload, originals):
+    """Use only the current Git sources and require exact observations on the prior input."""
+    from .project_focus import _excerpts, _verified_repair
+
+    task = engine.task
+    review = payload["retrieval"]["change_review"]
+    patch = review.get("modified_patch", "")
+    if (not coordinated(engine.policy)
+            or not task.get("test_repairs") or not task.get("review_checkpoint")
+            or task.get("revision_hunks") or task.get("supplement") or task.get("requested_files")
+            or payload.get("omitted_paths") or not patch or review.get("truncated") is not False
+            or review.get("base") != task["base"] or review.get("head") != task["head"]
+            or review.get("patch_sha256") != digest(patch.encode())
+            or not _verified_repair(task, review, originals)
+            or task["acceptance"].get("baseline_receipt_hash") != fingerprint(task["independent_baseline"])
+            or task["acceptance"].get("candidate_receipt_hash") != fingerprint(task["candidate_evidence"])):
+        return
+    seen = reviewer_reads(engine.state, task, "reviewer")
+    prior = _prior_input(engine, review) if seen else {}
+    if not prior:
+        return
+    sources = payload["sources"]
+    pinned = explicit(task) | set(engine.policy["test_paths"])
+    extra = task["frozen_tests"]["edits"][-1]
+    trimmed = []
+    for path in review["modified_originals"]:
+        if path in pinned or path not in task["working_set"] or not path.endswith(".py") or "#L" in path:
+            continue
+        source = originals[path]
+        sha = source["sha256"]
+        rows = {k: v for k, v in sources.items() if k == path or v.get("excerpt") and k.startswith(path + "#L")}
+        parts = _excerpts(engine, path, source, targeted=True, appended_test=extra["content"])
+        if (not parts or len(sources) - len(rows) + len(parts) > engine.policy["limits"]["context_files"]
+                or len(canonical(parts)) + 512 >= len(canonical(rows))):
+            continue
+        # The previous review may itself have used the exact smaller view.
+        if not ((prior.get(path) == source and reviewed(seen, path, sha))
+                or all(prior.get(q) == row for q, row in parts.items()) and reviewed(seen, path, sha, parts)):
+            continue
+        for key in rows:
+            del sources[key]
+        sources.update(parts)
+        trimmed.append(path)
+    if trimmed:
+        review["focused_files"] = list(dict.fromkeys(review.get("focused_files", []) + trimmed))
+        review["incremental"] = dict(added_test=extra["path"], paths=trimmed)
+        review["source_note"] = ("Only a test module was added since the preceding review. Excerpts omit "
+                                 "unchanged functions, unrelated dispatch bodies and option declarations. Recheck the "
+                                 "complete patch and all tests. Request full paths if needed or block.")

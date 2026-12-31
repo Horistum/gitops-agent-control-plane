@@ -648,6 +648,12 @@
           "enum": [
             "v1"
           ]
+        },
+        "coordinated_review": {
+          "type": "string",
+          "enum": [
+            "v1"
+          ]
         }
       },
       "required": [

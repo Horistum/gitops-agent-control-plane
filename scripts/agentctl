@@ -20,8 +20,11 @@ Usage: scripts/agentctl <command> [args...]
        --keep "behavior"   Require tests preserving existing behavior (repeatable)
        --background        Run unattended, waiting for required decisions (also on resume)
        --review-code       Stop before independent testing to inspect or revise
+       --coordinate        Combine review findings and permit one chief-authorized repair transfer
        --from-run ID       Reuse a previous source diff as a draft in a fresh run
+  recover ID --correct DEFECT  Recheck a cancelled candidate and its tests in a fresh run
   status | usage | history    Inspect runs, costs and next steps
+       usage --repairs [--json]  Group reported tokens by attempt, repair and role
        history --status STATUS --limit N --json    Filter recent runs (repeat --status)
        history --usage       Compare consumption and selected totals
   context [--role ROLE]  Inspect requested, delivered and omitted sources per turn
@@ -97,7 +100,7 @@ main() {
         *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
       esac
       ;;
-    status|usage|limits|history|context|budget|revise|restore|diff|approve|reject|resume|pause|continue|retry|replan|cancel|doctor|export)
+    status|usage|limits|history|context|budget|recover|revise|restore|diff|approve|reject|resume|pause|continue|retry|replan|cancel|doctor|export)
       exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
       ;;
     local-adapter)

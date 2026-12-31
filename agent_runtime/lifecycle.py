@@ -95,7 +95,9 @@ def _reproduce(engine, tests, unfixed):
     executed = set(junit["executed_identities"])
     bound = {row["test_id"] for row in tests["bindings"]}
     checks = tests["checks"][len(prior["checks"]):]
-    revision = {r["test_id"] for r in checks if r["variant"] == "revision"}
+    required = task["supplement"].get("reproduce_criteria")
+    revision = {r["test_id"] for r in checks if r["variant"] == "revision"
+                and (required is None or r["criterion_id"] in required)}
     strict = engine.policy["project_workflow"].get("quality_control") == "v2"
     reproduced = (bool(revision) and revision <= failed) if strict else bool(failed & revision)
     if engine.policy["project_workflow"].get("evidence_review"):
@@ -131,7 +133,9 @@ def verification_step(engine):
                     or len(tests["edits"]) != len(old["edits"]) + 1
                     or tests["edits"][-1]["path"] != project_checks.test_path(engine.policy, task)
                     or tests["hash"] != fingerprint(tests["edits"])
-                    or any(tests[key][:len(old[key])] != old[key] for key in ("edits", "bindings", "checks"))):
+                    or any(tests[key][:len(old[key])] != old[key] for key in ("edits", "bindings", "checks"))
+                    or tests.get("case_bindings", [])[:len(old.get("case_bindings", []))]
+                    != old.get("case_bindings", [])):
                 raise Closed("Supplement changed frozen independent tests or their bindings.")
             unfixed = task["supplement"].get("unfixed_head")
             proof = task["supplement"].get("proof", task.get("repair_proof", {}))

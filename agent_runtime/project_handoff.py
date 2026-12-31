@@ -8,6 +8,7 @@ from .context import context_revision
 from .git import EXCERPT, EXCERPT_LINES
 from .io import digest
 from .paths import _matches, valid_path
+from .project_repairs import coordinated
 from .project_test_sources import SEED_BYTES, SEED_FILES
 from .project_windows import developer_window, named_declaration
 
@@ -288,6 +289,14 @@ def shared_sources(engine, payload):
             chosen[name] = row
             paths.add(_path(name))
             remaining -= size
+    if (retain and editable and coordinated(policy)
+            and not task.get("frozen_tests") and not task.get("supplement")):
+        from .project_dependency_windows import developer_dependencies
+        # A dependency may consist of several methods. Share the same two
+        # dependency allowances across them, plus the usual continuations.
+        used = sum(len(row["content"].encode()) for row in chosen.values())
+        room = CONTINUATION_BYTES + len(chosen) * DEPENDENCY_BYTES - used
+        return developer_dependencies(engine, seen, sources, chosen, slots, min(room, remaining))
     if not followup and chosen and editable and len(task["working_set"]) > 1 and len(chosen) < slots and remaining:
         extra = _continuations(engine.repo, task, sources, seen["sources"], remaining)
         for name, row in extra.items():
@@ -346,6 +355,15 @@ def quality_handoff(engine, payload):
     if not task or role not in {"test_design", "developer", "tester", *REVIEW_ROLES}:
         return
     economy = engine.policy["project_workflow"].get("delivery_economy") == "v1"
+    if (coordinated(engine.policy)
+            and role in {"developer", "test_design", "tester"} and not task.get("repairs")
+            and not task.get("supplement") and not task.get("frozen_tests")):
+        from .project_navigation import _eligible
+        from .project_test_sources import planning_test_paths
+        if _eligible(engine):
+            examples = planning_test_paths(engine.repo.tree(task["base"]), engine.policy, engine.goal["objective"])
+            if examples:
+                payload["retrieval"]["existing_test_paths"] = examples
     if economy and role == "developer" and task.get("supplement"):
         from .project_checks import FAMILY_GUIDANCE
         payload["retrieval"]["repair_scope"] = FAMILY_GUIDANCE

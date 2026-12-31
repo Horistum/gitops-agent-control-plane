@@ -124,14 +124,22 @@ def _local(policy, product):
         raise Closed("Project settings require this checkout, isolated tests and owner-approved local Git.")
 
 
-def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
+def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=(), reserved=()):
     """Expand a fresh test name and bind only explicit authority to the selected branch."""
     policy = dict(settings["policy"], base_branch=checkout.branch, project_workflow={"review_code": False})
     _local(policy, checkout.directory)
     if not objective.strip() or (acceptance is not None and not acceptance.strip()):
         raise Closed("Describe a concrete behavior and its expected outcome.")
     template, = policy["test_paths"]
-    test = template.replace("{id}", uuid.uuid4().hex[:12])
+    def next_test(pattern, index):
+        if not reserved:
+            return pattern.replace("{id}", uuid.uuid4().hex[:12])
+        expected = re.escape(pattern).replace(re.escape("{id}"), "[0-9a-f]{12}")
+        if index >= len(reserved) or not re.fullmatch(expected, reserved[index]):
+            raise Closed("Retained test name does not match the current project template.")
+        return reserved[index]
+
+    test = next_test(template, 0)
     policy["test_paths"] = [test]
     directory = settings["unittest"]
     patterns = settings.get("test_patterns", [])
@@ -163,11 +171,9 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
                 policy["project_workflow"].update(evidence_review="v1", autonomous_repair="v1")
             # Bind every possible supplement to the original policy and test
             # command. A new review can never grant another write location.
-            for _ in range(supplement_slots(policy)):
-                suffix = uuid.uuid4().hex[:12]
-                extra = (template.replace("{id}", suffix) if "{id}" in template else
-                         str(path.with_name(f"{path.stem}_extra_{suffix}.py")))
-                policy["test_paths"].append(extra)
+            for index in range(1, supplement_slots(policy) + 1):
+                pattern = template if "{id}" in template else str(path.with_name(path.stem + "_extra_{id}.py"))
+                policy["test_paths"].append(next_test(pattern, index))
         if not patterns and policy["project_workflow"].get("evidence_review"):
             # A saved project can predate the paired failure marker. Only
             # refresh built-in discovery for fresh runs, never a bound run.
@@ -317,7 +323,7 @@ class Project:
         if self.current.exists() and self._run()[1]["status"] not in TERMINAL:
             raise Closed("The current run is unfinished. Use agentctl status, resume or cancel first.")
 
-    def start(self, policy, goal, head, *, draft=None):
+    def start(self, policy, goal, head, *, draft=None, recovery=None):
         """Publish the pointer only after initialization and before the first model call."""
         with locked(self.home):
             self.available()
@@ -329,6 +335,9 @@ class Project:
                 engine = Controller.start(Path(stage) / "run", policy, goal)
                 if engine.state["base"] != head:
                     raise Closed("Product moved during setup. No request was sent.")
+                if recovery is not None:
+                    from .project_recovery import install
+                    install(engine, draft, recovery)
                 if draft is not None:
                     engine.state["project_draft"] = draft
                     engine.store.save()

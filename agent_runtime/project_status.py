@@ -12,7 +12,8 @@ from .explain import action_guidance
 from .formatting import table
 from .io import Closed
 from .observations import latest_completed
-from .project_repairs import autonomous, separate
+from .project_repair_report import allowances, summaries
+from .project_repairs import autonomous
 from .project_usage import reported
 from .store import Store
 from .usage import TOKEN_FIELDS, usage_report
@@ -70,7 +71,7 @@ def usage_table(report):
     return "\n".join(lines)
 
 
-def _next(state, decision, actions, root, *, supervised=False):
+def _next(state, decision, actions, root, *, supervised=False, replan=None):
     from .project_revision import can_revise
 
     enabled = {row["id"] for row in actions if row["enabled"]}
@@ -104,7 +105,8 @@ def _next(state, decision, actions, root, *, supervised=False):
     if phase in {"architect", "test_design", "tester"} or (failed and phase in {"developer", "chief_plan"}):
         commands.append("agentctl context --role " + phase)
     if "tokens" in state["policy"]["limits"] and (
-            code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"} or (failed and "replan" in enabled)):
+            code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"} or (failed and "replan" in enabled)
+            or (replan and replan.tokens_only)):
         commands.append("agentctl budget")
     rate_limit = (decision["diagnostic"] or {}).get("details", {}).get("category") == "RATE_LIMIT"
     if "retry-effect" in enabled and rate_limit and state["policy"]["reasoning"]["kind"] == "codex":
@@ -117,7 +119,7 @@ def _next(state, decision, actions, root, *, supervised=False):
         commands.append(restore)
     if revision:
         commands.append(revision)
-    if "replan" in enabled and code != "TOKEN_BUDGET_EXHAUSTED":
+    if "replan" in enabled and (replan is None or replan.fits) and code != "TOKEN_BUDGET_EXHAUSTED":
         from .planning import replan_minimum
         if state["model_calls"] + replan_minimum(state) <= state["policy"]["limits"]["model_calls"]:
             commands.append("agentctl replan")
@@ -208,14 +210,7 @@ def print_status(root, *, historical=False, limits=None):
         rows.append(("Candidate", decision["head"]))
     task = state.get("task")
     if task:
-        cap = state["policy"]["limits"]["repairs"]
-        if separate(state["policy"]):
-            if autonomous(state["policy"]):
-                rows.append(("Initial test repair", f"{task.get('baseline_repairs', 0)} / {int(cap > 0)}"))
-            rows.append(("Production repairs", f"{task['repairs']} / {cap}"))
-            rows.append(("Test repairs", f"{task.get('test_repairs', 0)} / {cap}"))
-        else:
-            rows.append(("Repairs", f"{task['repairs']} / {cap}"))
+        rows.extend(allowances(state["policy"], task))
         if task.get("phase") == "await_human":
             rows.append(("Stopped at", task.get("resume_phase")))
         for key, label in (("baseline", "Original tests"), ("candidate_evidence", "Candidate tests")):
@@ -226,7 +221,6 @@ def print_status(root, *, historical=False, limits=None):
         rows.extend([("Verified local merge", task["merge_sha"]),
                      ("Postmerge tests", len(task["postmerge_evidence"]["junit"]["executed_identities"]))])
     if task:
-        from .project_repair_report import summaries
         rows.extend(("Repair reason", text) for text in summaries(task))
     if task and "guard_checks" in task:
         checks = task["guard_checks"]
@@ -246,6 +240,8 @@ def print_status(root, *, historical=False, limits=None):
                      f"{last['target'] or 'owner'}"))
     if task and task.get("consultation_skips"):
         rows.append(("Advice skipped", f"{len(task['consultation_skips'])} | reserved capacity for required work"))
+    if task and task.get("coverage_review"):
+        rows.append(("Coverage", "Architect review pending before independent test correction."))
     if task and task.get("supplement"):
         rows.append(("Coverage", "Additional independent tests required. Frozen tests retained."))
     elif task and (task.get("frozen_tests") or {}).get("checks"):
@@ -275,6 +271,7 @@ def print_status(root, *, historical=False, limits=None):
         deadline = value.get("retry_at") or value.get("next_attempt")
         if type(deadline) in (float, int):
             rows.append((name + " retry after", _local_time(deadline)))
+    replan = None
     try:
         report = usage_report(store)
         rows.extend(_accounting(report))
@@ -282,8 +279,12 @@ def print_status(root, *, historical=False, limits=None):
         if budget:
             rows.append(("Token admission", f"{budget['charged']} / {budget['limit']}"))
             rows.append(("Remaining tokens", budget["remaining"]))
-            from .project_forecast import status_forecast
-            rows.extend(status_forecast(state, budget))
+            from .project_forecast import policy_hold, policy_recovery, replan_quote, status_forecast
+            if policy_hold(state) and diagnostic.get("code") not in {"AUTHORITY_CHANGED", "RUNTIME_CHANGED"}:
+                replan = replan_quote(state, budget)
+                rows.extend(policy_recovery(state, replan))
+            else:
+                rows.extend(status_forecast(state, budget))
     except (Closed, ValueError, OSError) as exc:
         rows.append(("Usage unavailable", exc))
     if limits is not None:
@@ -294,4 +295,4 @@ def print_status(root, *, historical=False, limits=None):
     else:
         if Path(state["policy"]["product"]) != Path.cwd():
             print("Run these commands from", shlex.quote(state["policy"]["product"]))
-        print("Next:", _next(state, decision, actions, root, supervised=supervised))
+        print("Next:", _next(state, decision, actions, root, supervised=supervised, replan=replan))

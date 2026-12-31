@@ -22,7 +22,9 @@ PYTHONPATH="$PWD:$PWD/tests" python3 -B -S -m unittest -v \
   test_project_mutations test_project_evidence test_project_evidence_views \
   test_project_autonomous test_project_baseline_repair test_project_guard_sites \
   test_project_developer_windows test_project_severe_repair \
-  test_project_guard_repairs test_project_design_repeats test_project_recovery_costs
+  test_project_guard_repairs test_project_design_repeats test_project_recovery_costs \
+  test_project_coordination test_project_incremental_review \
+  test_project_dependency_windows test_project_cost_report
 ```
 
 Run `./scripts/agentctl validate` for the full repository checks.

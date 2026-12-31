@@ -46,11 +46,11 @@ class HistoryUsageGaps(unittest.TestCase):
         folder.mkdir(mode=0o700, exist_ok=True)
         atomic_json(folder / "state.json", state)
 
-    def invoke(self, *flags, code=0):
+    def invoke(self, *flags, code=0, command=("history", "--usage")):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             try:
-                status = main(["history", "--usage", "--product", str(self.product), *flags])
+                status = main([*command, "--product", str(self.product), *flags])
             except SystemExit as exc:
                 self.fail(f"CLI parser exited before inspection ({exc.code})")
         stdout, stderr = out.getvalue(), err.getvalue()
@@ -256,6 +256,58 @@ class HistoryUsageGaps(unittest.TestCase):
                 expected = {**self.counts(0, None, True), "reserved_calls": 1, "unknown_outcomes": 1}
                 self.assertEqual(json.loads(self.invoke("--json"))["totals"], expected)
                 self.assertEqual(self.invoke().splitlines()[-1], "Total - - 1 0 1 0 - (partial)")
+
+    def consumed(self, kind, payload, output):
+        request = dict(kind=kind, payload=payload, run_id=self.valid["run_id"])
+        identity, checksum = fingerprint(request), fingerprint(output)
+        atomic_json(self.runs / request["run_id"] / "receipts" / (identity + ".json"),
+                    dict(request=request, output=output, output_hash=checksum))
+        self.save(dict(self.valid, model_calls=int(kind == "model"),
+                       receipts={identity: dict(kind=kind, output_hash=checksum)}))
+
+    def test_rekeyed_receipt_payload_is_checked_even_for_non_model_calls(self):
+        for kind in ("model", "verify"):
+            with self.subTest(kind=kind):
+                output = dict(passed=True)
+                self.consumed(kind, {}, output)
+                self.assertEqual(json.loads(self.invoke("--json"))["totals"]["recorded_calls"], int(kind == "model"))
+                self.invoke()
+                # Recompute both the filename and consumed key. The verify
+                # case does not exercise any model-only usage handling.
+                self.consumed(kind, ["PRIVATE_PAYLOAD"], output)
+                for flags in ((), ("--json",)):
+                    with self.subTest(flags=flags):
+                        self.invoke(*flags, code=2)
+
+    def test_codex_detail_checks_with_consistent_consumed_hashes(self):
+        portable = dict(input_tokens=13, output_tokens=4, cached_input_tokens=7)
+        data = dict(portable, reasoning_output_tokens=1)
+        for valid, invalid in ((dict(usage=portable, provider={}), dict(usage=portable, provider=["PRIVATE_KEY"])),
+                               (dict(usage=data), dict(usage=dict(data, reasoning_output_tokens=-1))),
+                               (dict(usage=data), dict(usage={"reasoning_output_tokens": 1}))):
+            with self.subTest(invalid=invalid):
+                self.consumed("model", {}, valid)
+                self.assertEqual(json.loads(self.invoke("--json"))["totals"], self.counts(1, 17))
+                self.assertTrue(self.invoke().rstrip().endswith("1 1 0 0 17"))
+                self.consumed("model", {}, invalid)
+                for flags in ((), ("--json",)):
+                    self.invoke(*flags, code=2)
+
+    def test_verify_intent_cannot_carry_model_dispatch_or_a_malformed_payload(self):
+        intent = dict(kind="verify", id="f" * 64)
+        self.save(dict(self.valid, pending=intent))
+        self.assertEqual(json.loads(self.invoke("--json"))["totals"], self.counts(0, None))
+        self.reject(pending=dict(intent, dispatch_state="dispatched"))
+        request = dict(kind="verify", run_id=self.valid["run_id"], payload=["PRIVATE_DATA"])
+        self.reject(pending=dict(intent, request=request, id=fingerprint(request)))
+
+    def test_selected_receipt_conflicts_with_not_started_dispatch(self):
+        self.consumed("model", {}, dict(usage=dict(input_tokens=0, output_tokens=0)))
+        intent = dict(kind="model", id=fingerprint(dict(kind="model", payload={}, run_id=self.valid["run_id"])))
+        self.save(dict(self.valid, model_calls=1, pending=dict(intent, dispatch_state="dispatched")))
+        self.assertEqual(json.loads(self.invoke("--json"))["totals"], self.counts(1, 0))
+        self.reject(model_calls=1, pending=dict(intent, dispatch_state="not_started"))
+        self.invoke("--run-id", self.valid["run_id"], command=("usage", "--repairs"), code=2)
 
     def test_all_or_nothing_after_limit(self):
         self.save({**self.valid, "run_id": "b" * 32, "updated_at": "2026-04-01T10:00:00+00:00",

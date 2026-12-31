@@ -78,13 +78,22 @@ def parser():
     start.add_argument("--accept", help="Behavior to assert independently (default same as goal)")
     start.add_argument("--keep", action="append", default=[], metavar="BEHAVIOR",
                        help="Require a regression test that passes before and after the change. Repeatable.")
+    start.add_argument("--coordinate", action="store_true",
+                       help="Combine independent reviews. Allow the chief to transfer one unused "
+                            "production repair to tests within the same limits.")
     start.add_argument("--from-run", metavar="ID",
                        help="Offer a cancelled run's production diff to the developer as an untrusted draft")
     start.add_argument("--omit-hunk", action="append", metavar="ID",
                        help="Exclude this change from a --from-run draft. Repeat for more.")
     start.add_argument("--dry-run", action="store_true", help="Preview scope and budget offline")
     resume = add("resume", "Advance the current run with the original permissions and remaining budget.")
-    for sub in (start, resume):
+    recover = add("recover", "Rebuild a candidate as a negative control and retain its independent tests "
+                  "for a new coordinated run. Review the preview before cancelling the old run.")
+    recover.add_argument("source_run", metavar="ID")
+    recover.add_argument("--correct", required=True, metavar="DEFECT", help="Observed failure of the original goal")
+    recover.add_argument("--dry-run", action="store_true", help="Check eligibility without cancelling or generating")
+    recover.set_defaults(coordinate=True, from_run=None, omit_hunk=None)
+    for sub in (start, resume, recover):
         sub.add_argument("--background", action="store_true",
                          help="Supervise this run after terminal exit. Wait at owner decisions.")
         sub.add_argument("--one", action="store_true", help="Advance one controller step at most")
@@ -97,6 +106,9 @@ def parser():
         if name == "status":
             sub.add_argument("--limits", action="store_true",
                              help="Also query current Codex account windows. May use the network, no generation.")
+        else:
+            sub.add_argument("--repairs", action="store_true",
+                             help="Group reported tokens by attempt, repair and role, including initial work.")
     context = add("context", "Inspect requested and supplied sources without printing file contents.", historical=True)
     context.add_argument("--role", choices=sorted(ROLE_SCHEMAS), help="Show only this role")
     display = context.add_mutually_exclusive_group()
@@ -209,8 +221,10 @@ def _drive(engine, one, review_code=False):
         if summary["status"] != "RUNNING" or summary["paused"]:
             break
         checkpoint = engine.policy.get("project_workflow", {}).get("review_code")
+        # A recovered first pass already has frozen tests from the previous run.
+        first_check = not frame.get("frozen_tests") or bool((frame.get("supplement") or {}).get("reproduce_criteria"))
         if (before == "verify" and summary["phase"] == "tester"
-                and (review_code or (checkpoint and not frame.get("frozen_tests")))):
+                and (review_code or (checkpoint and first_check))):
             print("Original tests passed. Inspect with agentctl diff before resuming independent checks.")
             break
     print_status(engine.root)
@@ -236,9 +250,15 @@ def _advance(root, args, engine=None):
 
 def _start(project, args):
     doctor = args.command_name == "doctor"
-    checkout, head, policy, goal, plan = project.inputs(
-        "Check project readiness" if doctor else args.objective, None if doctor else args.accept,
-        keep=() if doctor else args.keep)
+    recovery = draft = None
+    if args.command_name == "recover":
+        from .project_recovery import prepare
+        checkout, head, policy, goal, plan, draft, recovery = prepare(
+            project, args.source_run, args.correct, preview=args.dry_run)
+    else:
+        checkout, head, policy, goal, plan = project.inputs(
+            "Check project readiness" if doctor else args.objective, None if doctor else args.accept,
+            keep=() if doctor else args.keep)
     _describe(policy, plan.get("test_patterns"))
     if plan.get("related_tests") is not None:
         print("Related tests", ", ".join(map(repr, plan["related_tests"])) or "(none)")
@@ -259,7 +279,12 @@ def _start(project, args):
     if doctor:
         _doctor(checkout, head, policy, goal)
         return 0
-    draft = None
+    if args.coordinate:
+        if policy["project_workflow"].get("autonomous_repair") != "v1":
+            raise Closed("--coordinate requires direct Codex and built-in unittest discovery.")
+        policy["project_workflow"]["coordinated_review"] = "v1"
+        print("Review    Combine independent findings on the same candidate before correcting tests.")
+        print("Reserve   Chief may transfer one unused production repair to tests. Limits stay fixed.")
     policy["project_workflow"]["review_code"] = args.review_code
     if args.background:
         print("Background supervision continues after terminal exit within the displayed limits.")
@@ -271,6 +296,7 @@ def _start(project, args):
     if args.from_run is not None:
         from .change_review import read_draft
         draft = read_draft(project, args.from_run, policy, head, preview=args.dry_run, omit=args.omit_hunk)
+    if draft is not None:
         policy["project_workflow"]["draft_digest"] = draft["digest"]
         print("Draft    ", draft["run"], "| candidate", draft["head"])
         print("Draft SHA-256", draft["digest"], "| patch bytes", len(draft["patch"].encode()))
@@ -281,14 +307,22 @@ def _start(project, args):
                 from .terminal_review import _escape
                 for line in draft["patch"].split("\n"):
                     print("|", _escape(line))
-        print("New run and budget. No prior approvals, evidence, tests or pending calls transfer.")
+        if recovery is None:
+            print("New run and budget. No prior approvals, evidence, tests or pending calls transfer.")
+        else:
+            print("Correction", repr(args.correct))
+            if args.dry_run:
+                print("If still active, cancel only with the original controller after checking this preview.")
+            print("Retain   ", len(recovery["tests"]["edits"]), "test modules | hash", recovery["tests"]["hash"])
+            print("New run and budget. Replan, reproduce on the retained tree and rerun all checks.")
+            print("No prior approvals, passing results, pending calls or spending authority transfer.")
     print("Revision ", head)
     print("Objective", repr(goal["objective"]))
     print("Accept   ", repr(goal["items"][0]["acceptance"][0]["text"]))
     for criterion in goal["items"][0]["acceptance"][1:]:
         print("Preserve ", repr(criterion["text"]))
     print(plan_table(plan))
-    print_run_forecast(policy, goal, plan)
+    print_run_forecast(policy, goal, plan, recovery=recovery)
     if args.dry_run:
         return 0
     project.available()
@@ -298,7 +332,7 @@ def _start(project, args):
         print("No action taken.")
         return 0
     _doctor(checkout, head, policy, goal)
-    engine = project.start(policy, goal, head, draft=draft)
+    engine = project.start(policy, goal, head, draft=draft, recovery=recovery)
     return _advance(engine.root, args, engine)
 
 
@@ -316,13 +350,13 @@ def _account_limits(project, root):
 
 def _execute(project, args):
     op = args.command_name
-    if op in {"run", "resume"} and args.background and (args.one or args.review_code):
+    if op in {"run", "resume", "recover"} and args.background and (args.one or args.review_code):
         raise Closed("--background cannot be combined with --one or --review-code.")
     if op == "init":
         _describe(project.configure(args), args.test_pattern)
         print("Saved", project.settings, "\nNext: agentctl doctor")
         return 0
-    if op in ("doctor", "run"):
+    if op in ("doctor", "run", "recover"):
         return _start(project, args)
     if op == "history":
         if args.usage:
@@ -366,6 +400,14 @@ def _execute(project, args):
         else:
             print_status(root, historical=bool(args.run_id), limits=limits)
     elif op == "usage":
+        if args.repairs:
+            from .project_usage import repair_output, repair_usage
+            try:
+                output = repair_output(repair_usage(Store(root)), json_output=args.json)
+            except (OSError, ValueError, RuntimeError, LookupError, TypeError, AttributeError, OverflowError):
+                raise Closed("Unable to validate repair usage evidence.") from None
+            print(output)
+            return 0
         value = RunService(root).usage()
         print(json.dumps(value) if args.json else usage_table(value))
     elif op == "resume":

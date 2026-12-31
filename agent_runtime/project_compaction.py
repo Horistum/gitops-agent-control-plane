@@ -90,6 +90,9 @@ def compact(engine, payload, previous, original_sources):
         focus_sources(engine, candidate, targeted=True)
         review["source_note"] = ("Only unchanged functions in reviewed files may be omitted. "
                                  "Check the complete patch and all tests. Block if evidence is missing.")
+        if separate(engine.policy):
+            from .project_incremental import narrow_review
+            narrow_review(engine, candidate, original_sources)
     elif phase != "reviewer":
         _optional(engine, candidate, previous)
     repair = (phase == "developer" and autonomous(engine.policy) and task.get("repairs")

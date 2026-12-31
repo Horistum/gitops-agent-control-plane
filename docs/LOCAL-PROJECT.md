@@ -8,6 +8,8 @@ checkout. This flow never pushes, deploys or opens a pull request.
 
 Use [Quality validation](QUALITY-VALIDATION.md) to check automatic repairs,
 review evidence and spending limits in a separate checkout.
+See [Coordinated review and recovery](COORDINATED-REVIEW.md) for combined
+feedback, independent test recovery and per-repair usage reports.
 
 ## First use with Codex and Python
 

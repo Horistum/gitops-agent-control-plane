@@ -98,6 +98,8 @@ def _identity(task, *, resume=False):
     if "baseline_repairs" in task:
         keys += ("baseline_repairs",)
     values = [task[key] for key in keys]
+    if task.get("proof_reserve_used"):
+        values.append("proof_reserve_used")
     if resume:
         # A paid correction binds both the authorized regions and all
         # independent proof obligations, including the original suite hash.
@@ -219,6 +221,13 @@ def request(engine, role, reason, *, kind="blocked", review=None):
             issue["supplement_reason"] = project_checks.repair_reason(findings, reason, policy=policy)
         issue["gaps"] = sorted({r["criterion_id"] for r in row.get("acceptance_evidence", [])
                                 if r["status"] == "gap"})
+        if (role in REVIEW_ROLES and project_repairs.coordinated(policy)
+                and (findings or issue["gaps"]) and project_checks.can_extend(policy, task)):
+            from .project_coordination import obligations
+            issue["cases"] = obligations(row, role)
+            if (kinds <= {"testing", "evidence"} and row.get("verdict") != "replan"
+                    and project_repairs.may_exchange(policy, task)):
+                issue["proof_exchange"] = fingerprint(task["frozen_tests"])
         if project_repairs.separate(policy) and row.get("verdict") == "replan":
             issue["requires_replan"] = True
     if project_repairs.autonomous(policy):
@@ -262,7 +271,17 @@ def quality_referral(engine, role, output, blocking):
         prior = {key for row in task.get("feedback", []) + task.get("consultations", [])
                  for key in row.get("causes", [])}
         repeated = not prior.isdisjoint(causes(task, output))
-    if repeated and (kinds or gaps):
+    if (project_repairs.coordinated(engine.policy) and kinds <= {"testing", "evidence"}
+            and project_repairs.available(engine.policy, task, "tester")
+            and any(row["role"] == role for row in task.get("consultations", []))):
+        # Keep the second referral available for a distinct last-chance
+        # transfer. An ordinary proof correction can still run directly.
+        return False
+    if (project_repairs.coordinated(engine.policy) and (kinds or gaps)
+            and (len(output.get("coordinated_cases", [])) > 1 or
+                 (kinds <= {"testing", "evidence"} and project_repairs.may_exchange(engine.policy, task)))):
+        kind = "coverage_gap"
+    elif repeated and (kinds or gaps):
         kind = "repeat_finding"
     elif project_checks.systemic_finding(engine.policy, task, output, blocking):
         kind = "systemic_finding"
@@ -317,6 +336,11 @@ def _return_state(state, action):
                                          guard_repairs=issue.get("guard_repairs"))
     if action != "test":
         amended["supplement"]["unfixed_head"] = task["head"]
+    if issue.get("cases"):
+        from .project_coordination import attach
+        attach(amended["supplement"], issue["cases"])
+    if issue.get("proof_exchange") and action == "test":
+        amended["proof_reserve_used"] = True
     return dict(state, task=amended)
 
 
@@ -347,6 +371,12 @@ def route_options(state):
                 options.pop("fix")
     if issue.get("requires_replan"):
         options = {"replan": "architect"}
+    if issue.get("proof_exchange"):
+        if (options == {"test": "tester"} and project_repairs.may_exchange(policy, task)
+                and project_checks.can_extend(policy, task)
+                and issue["proof_exchange"] == fingerprint(task["frozen_tests"])):
+            return options
+        return {}
     if project_repairs.separate(policy):
         return {action: target for action, target in options.items()
                 if project_repairs.available(policy, task, target)}
@@ -426,7 +456,7 @@ def _payload(engine):
     paths = region_sources(plan.get("spans", [])) or sorted(seen)
     paths = paths[:min(6, limits["context_files"])]
     sources, omitted = read_windows(engine.repo, task["head"], paths, [], min(CONSULT_BYTES, limits["context_bytes"]))
-    private = {"supplement_reason", "causes", "guard_repairs", "retry_bytes", "retry_region_bytes"}
+    private = {"cases", "supplement_reason", "causes", "guard_repairs", "retry_bytes", "retry_region_bytes"}
     visible = {key: value for key, value in issue.items() if key not in private}
     retrieval = {**project_profile(policy), "context_followups_remaining": 0,
                  "architect_consultation": dict(routes=routes, issue=visible, seen=sorted(seen)[:24])}
@@ -610,5 +640,9 @@ def decide(engine):
             task["supplement"] = returning["task"]["supplement"]
             task.get("memory", {}).pop("tester", None)
             task["role_results"].pop("tester", None)
+        if issue.get("proof_exchange"):
+            if action != "test" or target != "tester" or not returning["task"].get("proof_reserve_used"):
+                raise Closed("Invalid transfer of production repair capacity.")
+            task["proof_reserve_used"] = True
         repair(engine, target, advice)
     _reset_context(task, role, target, reads)

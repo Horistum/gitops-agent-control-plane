@@ -248,6 +248,10 @@ def downstream_roles(state, phase):
     policy = state["policy"]
     task = state.get("task") or {}
     item, = state["goal"]["items"]
+    if phase == "architect_accept" and task.get("coverage_review"):
+        # An advisory review cannot advance the candidate. A supplement
+        # and a full review of that new candidate are still required.
+        return ["tester", *downstream_roles(state, "tester")]
     # A consultation borrows chief_plan for one call. It does not replace
     # the original blocked role, or a later mandatory chief plan review.
     resume = (task.get("consultation") or {}).get("role") if phase == "chief_plan" else None
@@ -279,6 +283,9 @@ def reserve_request(state, role, *, consultation=False):
             key = state["goal"]["items"][0]["id"]
             task = dict(state.get("carried_checks", {}).get(key, {}),
                         frozen_tests=state["carried_tests"].get(key))
+        if role == "tester" and task.get("coverage_review") and not task.get("supplement"):
+            from .project_coordination import preview_extension
+            task = preview_extension(state, task)
         retrieval = dict(project_profile(state["policy"]))
         if role in {"architect", "developer"} and scoped_provider(state["policy"]):
             retrieval["edit_protocol"] = "regions/v1"
@@ -335,6 +342,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if autonomous:
         limit_followups(retrieval[key])
     frame = engine.task or state.get("discovery") or {}
+    if frame.get("coverage_review") and phase == "architect_accept":
+        limit_followups(0)
     from .project_windows import developer_window, synthesis_ready
     bounded = economy and developer_window(engine.policy, frame, phase)
     if ((economy or phase == "architect" or phase in TEST_ROLES)

@@ -24,6 +24,8 @@ def _require_revision(state, root, *, restoring=False):
     """Same eligibility check for status, terminal preview and locked dispatch."""
     task = state.get("task") or {}
     policy = state["policy"]
+    if task.get("coverage_review"):
+        raise Closed("Complete the independent review before revising this candidate.")
     if (not task or not task.get("working_set") or task["base"] == task["head"]
             or state.get("paused") or state.get("owner_intent") or state.get("technical_recovery")
             or policy["publication"]["kind"] != "local" or state["goal"]["auto_merge_ceiling"] != "none"

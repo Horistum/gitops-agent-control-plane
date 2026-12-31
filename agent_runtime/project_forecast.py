@@ -254,14 +254,37 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     return total
 
 
-def print_run_forecast(policy, goal, plan):
+def print_run_forecast(policy, goal, plan, *, recovery=None):
     item, = plan["items"]
-    _print_forecast({"policy": policy, "goal": goal}, item["roles"])
+    state = {"policy": policy, "goal": goal}
+    if recovery is not None:
+        from .project_recovery import carried
+        state.update(carried(goal, policy, recovery, "0" * 40))
+    _print_forecast(state, item["roles"])
 
 
-def _replan_quote(state, budget):
+def policy_hold(state):
+    """A policy failure has no automatic return to the interrupted role."""
+    return (state.get("status") == "BLOCKED_POLICY" and not state.get("pending")
+            and (state.get("diagnostic") or {}).get("code") != "TOKEN_BUDGET_EXHAUSTED")
+
+
+@dataclass(frozen=True)
+class _Replan:
+    summary: str
+    details: tuple[str, ...]
+    fits: bool
+    total: int
+    tokens_only: bool = False
+
+
+def replan_quote(state, budget):
     """Project the actual retirement path, independently of the failed request."""
     from .planning import replan_roles
+    from .recovery import can_replan
+
+    if not can_replan(state):
+        return _Replan("Owner replan unavailable for this run.", (), False, budget["charged"])
 
     task = state.get("task") or {}
     # Only independently bound obligations survive the new attempt. A failed
@@ -276,32 +299,61 @@ def _replan_quote(state, budget):
     measured = sum(observed_cost(row.role, row.base, budget["by_role"]) for row in rows)
     context = sum(row.context for row in rows)
     available = state["policy"]["limits"]["model_calls"] - state["model_calls"]
-    print("Owner replan | fresh attempt | minimum calls", len(rows), "| available", available)
-    print("  " + " -> ".join(roles))
-    print("  Additional tokens | base", base, "| observed role costs", measured, "| with context", context)
-    print("  Total with prior charges | base", base + budget["charged"], "| with context", context + budget["charged"])
+    total = context + budget["charged"]
+    summary = f"Owner replan | fresh attempt | minimum calls {len(rows)} | available {available} | base {base}"
+    details = ["  " + " -> ".join(roles),
+               f"  Additional tokens | base {base} | observed role costs {measured} | with context {context}",
+               f"  Total with prior charges | base {base + budget['charged']} | with context {total}"]
     warning = _shortfall(state, rows, budget)
     if warning:
-        print("Replan constraint |", warning)
+        summary += " | " + warning
     elif available == len(rows):
-        print("Replan leaves no spare calls for lookups or repairs.")
-    if base > budget["remaining"]:
-        print("Replan short at base by", base - budget["remaining"], "tokens.")
-    elif measured > budget["remaining"] or context > budget["remaining"]:
-        print("Replan may exceed the token limit. No quota or capacity is guaranteed.")
-    return context + budget["charged"]
+        details.append("Replan leaves no spare calls for lookups or repairs.")
+    short = base + budget.get("overrun", 0) - budget["remaining"]
+    if short > 0:
+        summary += f" | short at base by {short} tokens"
+    elif not warning:
+        summary += " | fits at base"
+        if max(measured, context) > budget["remaining"]:
+            summary += " | may exceed the token limit"
+    return _Replan(summary, tuple(details), not warning and short <= 0, total,
+                   tokens_only=not warning and short > 0 and base + budget["charged"] <= 10**12)
+
+
+def policy_recovery(state, quote, *, detailed=False):
+    """Do not present a rejected role as the next payable step."""
+    from .reverification import recovery_binding
+
+    yield "Current candidate", "Policy hold. Raising tokens cannot resume this attempt."
+    yield "Recovery", quote.summary
+    if detailed:
+        for line in quote.details:
+            yield "", line
+    if quote.tokens_only:
+        yield "Replan funding", "A higher run limit could fund a separate owner replan. The hold would remain."
+    elif (not quote.fits and not state.get("owner_intent") and not recovery_binding(state)
+          and not (state.get("technical_recovery") or {}).get("exhausted")):
+        yield "Options", "No viable recovery within current limits. Inspect agentctl diff. Only agentctl cancel remains."
+        task = state.get("task") or {}
+        if task.get("frozen_tests") and not task.get("supplement") and not task.get("repair_proof"):
+            yield "New run", "For a reproducible defect, preview agentctl recover ID --correct DEFECT --dry-run before cancelling."
 
 
 def print_remaining_forecast(state, budget, estimate):
+    if policy_hold(state):
+        quote = replan_quote(state, budget)
+        for label, message in policy_recovery(state, quote, detailed=True):
+            print(f"{label} | {message}" if label else message)
+        return quote.total
     held = (state.get("status") == "FAILED" and not state.get("pending")
             and state["policy"].get("project_workflow", {}).get("autonomous_repair") == "v1")
     if held:
         print("Current candidate | hypothetical continuation only. Raising the limit does not resume a failed run.")
     total = _print_forecast(state, remaining_roles(state), budget, estimate)
     if held:
-        from .recovery import can_replan
-        if can_replan(state):
-            total = _replan_quote(state, budget)
-        else:
-            print("Owner replan unavailable for this run.")
+        quote = replan_quote(state, budget)
+        print(quote.summary)
+        for detail in quote.details:
+            print(detail)
+        total = quote.total
     return total

@@ -130,6 +130,10 @@ def _review(store, decision, *, full=True):
             changed = sum(row["mode"] == "new_behavior" for row in checks)
             print("  Test bindings | new behavior", changed, "| preserved behavior", len(checks) - changed)
             tests = task.get("frozen_tests") or {}
+            if full:
+                for link in tests.get("case_bindings", []):
+                    print("  Repair case", _text(link["case_hash"][:12]), _text(link["criterion_id"]),
+                          _text(link["test_id"]))
             for row in tests.get("checks", []):
                 print("  Independent check", _text(row["criterion_id"]), _text(row["variant"]),
                       _text(row["mode"]), _text(row["test_id"]))

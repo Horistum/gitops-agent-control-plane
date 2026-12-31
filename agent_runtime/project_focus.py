@@ -11,7 +11,7 @@ from control_plane_core import fingerprint
 from .git import EXCERPT_LINES
 from .io import Closed, canonical, digest
 from .project_repeats import _parts, explicit, focus_frozen, reviewed, reviewer_reads
-from .project_repairs import autonomous, repaired, separate
+from .project_repairs import autonomous, coordinated, repaired, separate
 from .project_restore import Hunk, line_hunks
 
 
@@ -75,8 +75,8 @@ def _helper_references(tree, hunks, lines):
     return references
 
 
-def _windows(text, hunks, *, targeted=False, margin=3):
-    """Omit only entire, unchanged functions. Never parse Git patch text as source."""
+def _windows(text, hunks, *, targeted=False, margin=3, appended_test=None):
+    """Keep local dependencies and changed sites. Never parse Git patch text as source."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         tree = ast.parse(text)
@@ -103,11 +103,16 @@ def _windows(text, hunks, *, targeted=False, margin=3):
         for start, stop in helpers.pop(names.pop(), ()):
             keep.update(range(start, stop))
             names.update(word for word in re.findall(r"\w+", "".join(references[start:stop])) if word in helpers)
+    skipped = [(start, stop) for start, stop, _ in functions if keep.isdisjoint(range(start, stop))]
+    if appended_test is not None:
+        from .project_incremental import sibling_spans
+        siblings = sibling_spans(tree, hunks, lines, appended_test)
+        if not siblings:
+            return []
+        skipped.extend(siblings)
     windows = []
     left = 0
-    for start, stop, _ in functions:
-        if not keep.isdisjoint(range(start, stop)):
-            continue
+    for start, stop in sorted(skipped):
         if start > left:
             windows.append((left, start))
         left = stop
@@ -125,7 +130,7 @@ def _window_rows(path, sha, windows):
         for start, stop, total, part in windows}
 
 
-def _excerpts(engine, path, source, *, targeted=False):
+def _excerpts(engine, path, source, *, targeted=False, appended_test=None):
     text = source.get("content")
     if not text or not 8000 <= len(text.encode()) <= 100_000 or source.get("excerpt"):
         return {}
@@ -138,7 +143,7 @@ def _excerpts(engine, path, source, *, targeted=False):
         hunks = line_hunks(path, original.decode(), text)
         if not hunks or len(hunks) > 64:
             return {}
-        windows = _windows(text, hunks, targeted=targeted)
+        windows = _windows(text, hunks, targeted=targeted, appended_test=appended_test)
     except (Closed, SyntaxError, UnicodeError, RecursionError, ValueError, OverflowError):
         # Optional navigation must never hide an edit on an ambiguous input.
         return {}
@@ -310,6 +315,13 @@ def _repeat_paths(engine, payload, seen):
             parts = _excerpts(engine, path, source, targeted=True)
             if reviewed(seen, path, sha, parts):
                 repeated[path] = parts
+            elif coordinated(engine.policy):
+                # The last reviewer could have received a narrower input.
+                # Verify every one of those excerpts before reopening the
+                # ordinary, wider view for this role from the live Git blob.
+                smaller = _excerpts(engine, path, source, targeted=True, appended_test="")
+                if reviewed(seen, path, sha, smaller):
+                    repeated[path] = parts
     return repeated
 
 

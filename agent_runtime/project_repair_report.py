@@ -1,5 +1,6 @@
 """Explain repair charges without printing model text in the status summary."""
 from .contracts import ROLE_SCHEMAS
+from .project_repairs import autonomous, remaining, separate
 
 
 _COUNTERS = {"baseline_repairs": "initial tests", "test_repairs": "independent tests", "repairs": "production"}
@@ -13,6 +14,23 @@ _MISMATCHES = {"bindings_not_executed": "unexecuted bindings",
                "unexpected_failures": "unexpected failures", "baseline_failures": "original regressions",
                "baseline_not_executed": "missing original tests", "bound_skipped": "skipped bindings",
                "execution_errors": "test errors"}
+
+
+def allowances(policy, task):
+    """Use the same attempt-local limits as dispatch, including a spent proof reserve."""
+    limit = policy["limits"]["repairs"]
+    if not separate(policy):
+        yield "Repairs", f"{task['repairs']} / {limit}"
+        return
+    if autonomous(policy):
+        yield "Initial test repair", f"{task.get('baseline_repairs', 0)} / {int(limit > 0)}"
+    for label, key, target in (("Production repairs", "repairs", "developer"),
+                               ("Test repairs", "test_repairs", "tester")):
+        used = task.get(key, 0)
+        left = remaining(policy, task, target)
+        yield label, f"{used} / {used + left}" + (" (exhausted)" if not left else "")
+    if task.get("proof_reserve_used"):
+        yield "Proof reserve", "One production repair used for independent tests."
 
 
 def _entries(task):

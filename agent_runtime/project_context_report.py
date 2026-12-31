@@ -128,6 +128,13 @@ def _row(request, output, status, reasoning):
         row["lookup_limit"] = reason
     if "test_correction" in retrieval:
         row["test_corrections"] = len(response.get("corrections", [])) if response else None
+    incremental = retrieval.get("change_review", {}).get("incremental")
+    if incremental is not None:
+        paths = incremental.get("paths")
+        if (role != "reviewer" or not isinstance(paths, list) or not paths
+                or not all(valid_path(path) for path in paths) or len(set(paths)) != len(paths)):
+            raise Closed("Invalid incremental review observation")
+        row["incremental_paths"] = len(paths)
     adjustments = retrieval.get("excerpt_adjustments", {})
     compact = retrieval.get("delivery_compaction")
     if compact is not None:
@@ -243,6 +250,9 @@ def _summary(rows):
     if reduced:
         print("Compacted requests", len(reduced), "| input bytes removed before label",
               sum(r["saved_bytes"] for r in reduced), "| token savings unmeasured")
+    incremental = [r["incremental_paths"] for r in rows if "incremental_paths" in r]
+    if incremental:
+        print("Incremental reviews", len(incremental), "| narrowed paths across requests", sum(incremental))
     for row in rows:
         _print_referral(row)
 
@@ -297,6 +307,8 @@ def print_context(root, *, role=None, json_output=False, summary=False):
         if "compaction" in row:
             compact = row["compaction"]
             print("   compacted", compact["level"], "| input bytes removed before label", compact["saved_bytes"])
+        if "incremental_paths" in row:
+            print("   incremental review | narrowed paths", row["incremental_paths"])
         if row["split_ranges"] or row["rejected_ranges"]:
             print("   prior ranges split", row["split_ranges"], "| rejected", row["rejected_ranges"])
         if row["searches"]:

@@ -105,6 +105,9 @@ def response_schema(payload):
             fields["probes"] = array(obj({"criterion_id": text(128, 1),
                 "kind": enum(*kinds),
                 "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), min(count, 256))
+            if check.get("cases"):
+                ids = [row["id"] for row in check["cases"]]
+                fields["coverage_links"] = array(obj(dict(id=enum(*ids), test=text(500, 1))), len(ids))
             if "test_correction" in retrieval:
                 # The controller owns the single draft path and appends the generated probes.
                 del fields["edits"]
@@ -189,6 +192,7 @@ PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
 PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["evidence_review"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["autonomous_repair"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["coordinated_review"] = enum("v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -235,6 +239,8 @@ def validate_configuration(policy, goal):
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
     quality = workflow.get("quality_control") == "v2"
+    if "coordinated_review" in workflow and workflow.get("autonomous_repair") != "v1":
+        raise Closed("Coordinated review requires autonomous repair.")
     if "autonomous_repair" in workflow and workflow.get("evidence_review") != "v1":
         raise Closed("Autonomous repair requires evidence review.")
     if "evidence_review" in workflow and (workflow.get("delivery_economy") != "v1"

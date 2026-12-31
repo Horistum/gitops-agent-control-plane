@@ -7,8 +7,9 @@ import re
 
 from . import unittest_runner
 from .context import context_revision
-from .io import digest
-from .project_repairs import autonomous
+from .io import canonical, digest
+from .paths import _matches, valid_path
+from .project_repairs import autonomous, coordinated
 
 
 SEED_FILES = 4
@@ -19,14 +20,20 @@ def _words(text):
     return set(re.findall(r"[^\W_]+", text.casefold()))
 
 
-def _suite(commands, tree, working, terms):
+def _runner(commands):
     """Recognize only the bundled runner. Custom argv has no discovery contract."""
     if len(commands) != 1 or len(commands[0]) < 7:
-        return {}
+        return None
     argv, = commands
     if argv[:3] != unittest_runner.command(".", "report.xml")[:3]:
+        return None
+    return argv[3:]
+
+
+def _suite(runner, tree, working, terms):
+    if not runner:
         return {}
-    directory, _, extra, *patterns = argv[3:]
+    directory, _, extra, *patterns = runner
     # The first extra path is reserved for the new independent test, or ".".
     related = set(extra.split("\n")[1:])
     stems = {PurePosixPath(p).stem for p in working}
@@ -45,10 +52,40 @@ def _suite(commands, tree, working, terms):
 
 
 def planning_test_paths(tree, policy, objective):
-    """Offer existing test names to the planner without loading test bodies or expanding scope."""
-    suite = _suite(policy["execution"]["commands"], tree, policy["allowed_paths"], _words(objective))
+    """Offer example names without loading bodies or changing execution selectors."""
+    runner = _runner(policy["execution"]["commands"])
+    suite = _suite(runner, tree, policy["allowed_paths"], _words(objective))
     eligible = suite.keys() - set(policy["test_paths"])
     paths = sorted(eligible, key=lambda p: tuple(-score for score in suite[p]) + (p,))
+    if coordinated(policy) and runner:
+        # A narrowly selected run can still use examples of a named switch
+        # or API from elsewhere in the same suite. Only list tracked names.
+        terms = _words(" ".join(re.findall(r"--[\w-]+|\b\w+_\w+\b", objective)))
+        terms = {word for word in terms if len(word) >= 3}
+        excluded = policy["protected_paths"] + policy["test_paths"] + policy.get("critical_paths", [])
+
+        def safe(path):
+            return (valid_path(path) and len(path.encode()) <= 500 and "#L" not in path
+                    and not any(p.startswith(".") for p in PurePosixPath(path).parts)
+                    and not _matches(path, excluded, policy["path_syntax"]))
+
+        paths = [p for p in paths if safe(p)]
+        extra = {}
+        if terms:
+            for name in unittest_runner.discoverable_files(runner[0], tree):
+                path = str(name)
+                if path in suite or not name.name.startswith("test_") or not safe(path):
+                    continue
+                words = _words(name.stem[5:])
+                matches = words & terms
+                if matches:
+                    extra[path] = (-len(matches), len(words), path)
+        paths[4:4] = sorted(extra, key=extra.get)[:4]
+        # Bound repeated navigation even for unusually long repository paths.
+        paths = paths[:8]
+        while len(canonical(paths)) > 1_000:
+            paths.pop()
+        return paths
     return [p for p in paths if len(p.encode()) <= 500][:8]
 
 
@@ -71,7 +108,7 @@ def test_sources(repo, policy, task, *, objective, policy_hash):
     tree = repo.tree(head)
     excluded = set(task["working_set"]) | set(policy["test_paths"])
     terms = _words(objective)
-    suite = _suite(policy["execution"]["commands"], tree, task["working_set"], terms)
+    suite = _suite(_runner(policy["execution"]["commands"]), tree, task["working_set"], terms)
     seen = _design_sources(task, policy_hash)
     available = tree.keys() - excluded
     test_roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}

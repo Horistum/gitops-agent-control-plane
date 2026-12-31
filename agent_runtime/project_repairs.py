@@ -28,7 +28,10 @@ def counter(policy, target):
 
 
 def remaining(policy, task, target):
-    return max(0, policy["limits"]["repairs"] - task.get(counter(policy, target), 0))
+    key = counter(policy, target)
+    shift = int(coordinated(policy) and task.get("proof_reserve_used") is True)
+    limit = policy["limits"]["repairs"] + (shift if key == "test_repairs" else -shift)
+    return max(0, limit - task.get(key, 0))
 
 
 def available(policy, task, target):
@@ -47,3 +50,15 @@ def charge(policy, task, target, *, initial=False):
     key = counter(policy, target)
     task[key] = task.get(key, 0) + 1
     return key
+
+
+def coordinated(policy):
+    return policy.get("project_workflow", {}).get("coordinated_review") == "v1"
+
+
+def may_exchange(policy, task):
+    """One owner-authorized exchange. Only a chief decision can commit it."""
+    return (coordinated(policy) and separate(policy) and not task.get("proof_reserve_used")
+            and not task.get("supplement") and not task.get("revision_hunks")
+            and not task.get("merge_sha") and not available(policy, task, "tester")
+            and available(policy, task, "developer"))
