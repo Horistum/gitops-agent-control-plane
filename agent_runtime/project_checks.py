@@ -163,6 +163,15 @@ def add_contract(state, payload):
         if "authority" in payload:
             payload["authority"]["test_paths"] = [path]
         required = requirements(task, criteria)
+        if check.get("evidence_review") and "sources" in payload:
+            # Price only mandatory methods. A possible future data classification
+            # cannot disqualify an otherwise admissible proposal or forecast.
+            ordinary = (len(task["frozen_tests"]["bindings"]) if extra else
+                        sum(row["kind"] in {"behavior", "compatibility"} for row in criteria))
+            minimum = ordinary + sum(len(_variants(policy, kind)) for _, kind in required)
+            if minimum > 256:
+                raise Closed(f"Independent coverage needs at least {minimum} test bindings. "
+                             "The suite supports 256. Split the objective before requesting tests.")
         check["required"] = [dict(criterion_id=c, kind=k) for c, k in sorted(required)]
         if_data = requirements(task, criteria, data=True) - required
         if if_data:

@@ -128,6 +128,12 @@ def probe_refs(frozen):
     return {f"P{i}": row["test_id"] for i, row in enumerate(frozen.get("checks", []), 1)}
 
 
+def _resolved(row, tests, allow_gap):
+    return bool(row["reason"].strip()) and (
+        (allow_gap and row["status"] == "gap")
+        or (row["status"] == "covered" and row["test_id"] in tests))
+
+
 def review(task, output):
     """Route gaps through normal bounded coverage repair. Never infer equivalence from a pass."""
     if output["verdict"] not in {"ready", "fix", "replan"}:
@@ -139,9 +145,21 @@ def review(task, output):
     if rows:
         output["guard_assessments"] = rows
     pending = unresolved(task)
-    if output["verdict"] == "ready":
-        validate_assessments(task, rows, allow_gap=True)
     gaps = []
+    if output["verdict"] == "ready":
+        # A schema-valid response can still omit or duplicate a disposition.
+        # Keep the receipt unmodified and demand proof through the bounded
+        # test path. Never synthesize a favourable assessment for a reviewer.
+        tests = {row["test_id"] for row in task["frozen_tests"]["bindings"]}
+        for key, guard in pending.items():
+            matches = [row for row in rows if row["id"] == key]
+            if len(matches) != 1 or not _resolved(matches[0], tests, allow_gap=True):
+                gaps.append(dict(kind="testing", severity="medium", description=(
+                    f"{guard['path']}:{guard['line']} isolated guard check {guard['status']}. "
+                    "Review did not establish coverage. Isolate this condition with a valid control, "
+                    "keeping all other checks satisfied.")))
+        if not gaps:
+            validate_assessments(task, rows, allow_gap=True)
     for row in rows:
         guard = pending.get(row["id"])
         if guard and row["status"] == "gap":
@@ -159,8 +177,7 @@ def validate_assessments(task, rows, *, allow_gap=False):
         raise Closed("Review must resolve every surviving or inconclusive guard check once.")
     tests = {row["test_id"] for row in task["frozen_tests"]["bindings"]}
     for row in rows:
-        gap = allow_gap and row["status"] == "gap"
-        if not row["reason"].strip() or not (gap or (row["status"] == "covered" and row["test_id"] in tests)):
+        if not _resolved(row, tests, allow_gap):
             raise Closed("A guard review needs a bound executed test and rationale or an explicit gap.")
 
 

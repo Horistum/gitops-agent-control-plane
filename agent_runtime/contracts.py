@@ -97,12 +97,19 @@ def response_schema(payload):
             # A feature missing from the base may fail every variant. Keep
             # the previous request shape for existing and pending v1 turns.
             maximum = max(len(choices[k]) for k in kinds) if strict else 3
+            # One helper per required pair, even for a multi-criterion
+            # supplement. The total binding contract still caps the suite.
+            count = 32
+            if check.get("evidence_review"):
+                count = max(count, len(check.get("required", [])) + len(check.get("additional_if_data", [])))
             fields["probes"] = array(obj({"criterion_id": text(128, 1),
                 "kind": enum(*kinds),
-                "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), 32)
+                "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), min(count, 256))
         elif phase not in {"architect", "test_design"}:
-            fields["checked_probes"] = array(text(500, 1), 128)
-            guards = retrieval["independent_checks"].get("guard_checks", [])
+            check = retrieval["independent_checks"]
+            count = len(check.get("observed", [])) if check.get("evidence_review") else 0
+            fields["checked_probes"] = array(text(500, 1), min(256, max(128, count)))
+            guards = check.get("guard_checks", [])
             pending = [row["id"] for row in guards if row["status"] != "detected"]
             if pending:
                 fields["guard_assessments"] = array(obj({"id": enum(*pending), "status": enum("gap", "covered"),

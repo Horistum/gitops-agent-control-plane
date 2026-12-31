@@ -8,7 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runtime import project_evidence as evidence
+from agent_runtime import project_checks, project_evidence as evidence
+from agent_runtime.contracts import response_schema
 from agent_runtime.controller import Controller
 from agent_runtime.io import Closed
 from agent_runtime.lifecycle import candidate_gate
@@ -146,6 +147,25 @@ class IsolatedChecks(unittest.TestCase):
         self.assertEqual(self.trial.state()["status"], "COMPLETED")
         self.assertIn("Guard checks | isolated alternatives 1", self.invoke("diff", "--run-id", state["run_id"]))
 
+    def test_incomplete_review_reopens_only_independent_coverage(self):
+        engine = self.start()
+        self.assertEqual(engine.tick()["phase"], "reviewer")
+        head = engine.task["head"]
+        calls = engine.state["model_calls"]
+
+        def incomplete(payload):
+            response = self.answer(payload)
+            response["result"]["guard_assessments"] = []
+            return response
+
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=incomplete):
+            state = engine.tick()
+        self.assertEqual((state["status"], state["phase"]), ("RUNNING", "tester"))
+        self.assertEqual(state["model_calls"], calls + 1)
+        self.assertEqual((engine.task["head"], engine.task["repairs"], engine.task["test_repairs"]), (head, 0, 1))
+        self.assertIn("Review did not establish coverage", engine.task["supplement"]["reason"])
+        self.assertNotIn("approval", engine.task)
+
 
 class GuardContracts(unittest.TestCase):
     def setUp(self):
@@ -209,6 +229,35 @@ class GuardContracts(unittest.TestCase):
                     [dict(row, test_id="original")], [dict(row, status="gap")]):
             with self.assertRaises(Closed):
                 evidence.validate_assessments(self.task, bad)
+
+    def test_omission_duplicate_and_unbound_coverage_are_actionable_but_never_approved(self):
+        row = dict(id="G1", test_id="new", reason="Later validation", status="covered")
+        for rows in ([], [row, row], [dict(row, reason=" ")], [dict(row, test_id="other")]):
+            raw = dict(verdict="ready", guard_assessments=rows, checked_probes=[], findings=[])
+            routed = evidence.review(self.task, raw)
+            self.assertEqual(raw["findings"], [])
+            self.assertEqual(routed["findings"][0]["kind"], "testing")
+            self.assertIn("m.py:3", routed["findings"][0]["description"])
+            with self.assertRaises(Closed):
+                evidence.validate_assessments(self.task, routed["guard_assessments"])
+
+    def test_large_suites_fit_both_contracts_and_impossible_suites_stop_before_dispatch(self):
+        workflow = dict(independent_checks="unittest/v1", evidence_review="v1", quality_control="v2",
+                        architect_consultation="v1")
+        task = dict(check_boundaries={"architect": "stored"})
+        criteria = [dict(id=str(n), kind="behavior") for n in range(19)]
+        state = dict(policy=dict(project_workflow=workflow, test_paths=["tests/test_first.py"]),
+                     goal={"items": [dict(acceptance=criteria)]}, task=task)
+        tester = dict(phase="tester", sources={})
+        project_checks.add_contract(state, tester)
+        self.assertEqual(response_schema(tester)["properties"]["probes"]["maxItems"], 38)
+        criteria.append(dict(id="extra", kind="behavior"))
+        with self.assertRaisesRegex(Closed, "260 test bindings"):
+            project_checks.add_contract(state, dict(phase="tester", sources={}))
+        task["frozen_tests"] = dict(checks=[dict(test_id=str(i)) for i in range(132)])
+        reviewer = dict(phase="reviewer", sources={})
+        project_checks.add_contract(state, reviewer)
+        self.assertEqual(response_schema(reviewer)["properties"]["checked_probes"]["maxItems"], 132)
 
     def test_successful_control_and_subsequent_assertion_are_both_required(self):
         namespace = {}

@@ -424,7 +424,10 @@ receipt bound to the exact candidate and frozen tests. It uses no model call.
 
 Each reviewer must resolve every surviving or inconclusive check independently.
 A gap reopens bounded work. A covered case needs a bound test and a reason
-the behavior remains protected. Inspect those reasons in `agentctl diff`.
+the behavior remains protected. An omitted or duplicate assessment or a
+reference to an unbound test also creates a gap. When this is the only issue,
+the controller requests independent evidence within the test repair allowance.
+An unresolved gap still blocks approval. Inspect the reasons in `agentctl diff`.
 The sample does not cover every expression or path. It grants no approval.
 
 ### Reducing repeated context
