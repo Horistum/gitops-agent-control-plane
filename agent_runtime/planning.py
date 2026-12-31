@@ -30,11 +30,11 @@ def model_roles(policy, risk):
     return ["discovery", *(phase for phase in route if phase in ROLE_SCHEMAS)]
 
 
-def replan_minimum(state):
-    """Count one fresh route per unfinished item, crediting retained tests only."""
+def replan_roles(state):
+    """Derive a fresh route per unfinished item, crediting retained tests only."""
     active = state.get("task") or {}
     completed = set(state["completed"])
-    minimum = 0
+    roles = []
     for item in state["goal"]["items"]:
         key = item["id"]
         if key in completed:
@@ -43,8 +43,12 @@ def replan_minimum(state):
         risk = current.get("risk") or state.get("carried_risks", {}).get(key) or item["risk"]
         frozen = current.get("frozen_tests") or state.get("carried_tests", {}).get(key)
         extra = current.get("supplement") or state.get("carried_checks", {}).get(key, {}).get("supplement")
-        minimum += sum(1 for role in model_roles(state["policy"], risk) if role != "tester" or not frozen or extra)
-    return minimum
+        roles.extend(role for role in model_roles(state["policy"], risk) if role != "tester" or not frozen or extra)
+    return roles
+
+
+def replan_minimum(state):
+    return len(replan_roles(state))
 
 
 def delivery_plan(policy, goal):

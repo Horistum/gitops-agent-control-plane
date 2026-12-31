@@ -7,6 +7,7 @@ from .contracts import COMMON, ROLE_SCHEMAS
 from .diagnostics import safe_text
 from .io import Closed, digest
 from .paths import valid_path
+from .project_context import LOOKUP_LIMITS
 from .store import Store
 from .usage import model_observations, receipt_usage
 
@@ -120,6 +121,11 @@ def _row(request, output, status, reasoning):
                requested_files=[_path(name) for name in response.get("requested_files", [])],
                requested_searches=len(response.get("requested_searches", [])),
                edits=len(response.get("edits", [])) if response else None)
+    if "lookup_limit" in retrieval:
+        reason = retrieval["lookup_limit"]
+        if not isinstance(reason, str) or reason not in LOOKUP_LIMITS:
+            raise Closed("Invalid context limit observation")
+        row["lookup_limit"] = reason
     if "test_correction" in retrieval:
         row["test_corrections"] = len(response.get("corrections", [])) if response else None
     adjustments = retrieval.get("excerpt_adjustments", {})
@@ -224,6 +230,10 @@ def _summary(rows):
     print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
     print("Repeated bytes count identical source lines by path and blob within each role and attempt.")
     print("Lookup tokens count reported input plus output on need_context replies only.")
+    lookups = [r["usage"] for r in rows if r["verdict"] == "need_context"]
+    values = [usage[k] for usage in lookups for k in ("input_tokens", "output_tokens") if k in usage]
+    partial = " (partial)" if len(values) < 2 * len(lookups) else ""
+    print("All lookup tokens", str(sum(values) if values or not lookups else "-") + partial)
     linked = [r["lookup_result"] for r in rows if r.get("lookup_result")]
     if linked:
         print("Observed lookup returns", len(linked), "| no new nonblank lines",
@@ -266,6 +276,8 @@ def print_context(root, *, role=None, json_output=False, summary=False):
             flags += " | stalled"
         if row["synthesis_turn"]:
             flags += " | synthesis turn"
+        if row.get("lookup_limit"):
+            flags += " | limited by " + LOOKUP_LIMITS[row["lookup_limit"]]
         print(row["role"], "| attempt", row["attempt"] or "-", "| round", row["round"],
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
               "| new", row["unique_source_bytes"], "| repeated", row["repeated_source_bytes"],

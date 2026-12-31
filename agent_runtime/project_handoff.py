@@ -132,6 +132,26 @@ def planning_dependencies(policy, task, objective, previous, targets):
     return chosen
 
 
+def design_dependency(engine, previous, sources):
+    """Keep the one small, named contract from this designer's initial view."""
+    entries = previous.get("entries")
+    if not entries:
+        return ()
+    initial = dict(previous, entries=entries[:1])
+    queries = _dependencies(engine.policy, engine.task, engine.goal["objective"], initial, [],
+                            design=True, followup=False)
+    for query in queries:
+        source = sources.get(query, {})
+        seen = previous["sources"][query]
+        text = source.get("content", "")
+        if (text and source.get("sha256") == seen.get("sha256")
+                and source.get("excerpt") == seen.get("excerpt")
+                and len(text.encode()) == seen["observed_bytes"] <= DEPENDENCY_BYTES
+                and digest(text.encode()) == seen["observed_sha256"]):
+            return (query,)
+    return ()
+
+
 def _verified(repo, head, query, observed, *, objective=None):
     """Check both the entire blob and the precise range the role actually saw."""
     row = repo.context(head, [query], observed["observed_bytes"])[query]

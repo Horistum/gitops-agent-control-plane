@@ -8,6 +8,7 @@ import re
 from . import unittest_runner
 from .context import context_revision
 from .io import digest
+from .project_repairs import autonomous
 
 
 SEED_FILES = 4
@@ -79,6 +80,14 @@ def test_sources(repo, policy, task, *, objective, policy_hash):
         return path.rsplit("#L", 1)[0] if seen.get(path, {}).get("excerpt") else path
 
     candidates = {p for p in suite.keys() | seen.keys() if filename(p) in available}
+    # A designer can see a complete example and then a focused read of
+    # that same blob. Let independent fixtures use the allowance first.
+    # Keep the excerpt as fallback if the complete file no longer fits.
+    fallbacks = set()
+    if (autonomous(policy) and task.get("risk") in {"low", "medium"} and not task.get("critical")
+            and not task.get("candidate_critical_paths")):
+        fallbacks = {p for p in candidates if filename(p) != p and filename(p) in seen
+                     and seen[p].get("sha256") == seen[filename(p)].get("observed_sha256")}
 
     def rank(path):
         source = filename(path)
@@ -91,7 +100,7 @@ def test_sources(repo, policy, task, *, objective, policy_hash):
         # Prefer observed launchers and fixture helpers to unrelated source reads.
         launcher = tree[source][0] == "100755"
         fixture = any(name.is_relative_to(root) for root in test_roots)
-        return (not literal, path not in seen, not launcher, not fixture,
+        return (path in fallbacks, not literal, path not in seen, not launcher, not fixture,
                 -goal, not exact, -common, not related, path)
 
     limits = policy["limits"]
@@ -103,6 +112,8 @@ def test_sources(repo, policy, task, *, objective, policy_hash):
     rows = repo.context(head, paths, min(SEED_BYTES, limits["context_bytes"]))
     chosen = []
     for path, row in rows.items():
+        if path in fallbacks and filename(path) in chosen:
+            continue
         if not row.get("content") or "\0" in row["content"]:
             continue
         if path not in suite:

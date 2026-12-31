@@ -192,6 +192,8 @@ def verification_step(engine):
                 proofs.append(proof)
             if proofs and engine.policy["project_workflow"].get("quality_control") == "v2":
                 tests["repair_proofs"] = proofs
+            if project_repairs.autonomous(engine.policy):
+                project_evidence.retain(task, tests)
             task.pop("supplement")
         task["frozen_tests"] = tests
         task["independent_baseline"] = receipt

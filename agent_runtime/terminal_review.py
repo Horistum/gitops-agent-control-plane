@@ -112,7 +112,8 @@ def _review(store, decision, *, full=True):
         from .project_evidence import report
         for row in report(task):
             site = ["call line", _text(row["call_line"])] if "call_line" in row else []
-            print("  ", _text(row["id"]), _text(row["path"]), "line", _text(row["line"]), *site, _text(row["status"]))
+            origin = ["prior location"] if row.get("prior_location") else []
+            print("  ", _text(row["id"]), *origin, _text(row["path"]), "line", _text(row["line"]), *site, _text(row["status"]))
             if full:
                 for name in row["example_failures"]:
                     print("    Assertion", _text(name))

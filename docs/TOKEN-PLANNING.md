@@ -65,6 +65,15 @@ The hard floor still covers the actual request and downstream checks.
 Only the owner can raise a run cap. A role ceiling and the call limit
 remain fixed. A last review can still block, demand a fix or replan.
 
+Before spending spare turns on repeated design or review lookups, new
+autonomous runs can protect one developer lookup for a future correction.
+The first design lookup keeps priority. When a production repair is already
+under way, one affordable dependency read takes priority over a hypothetical
+later repair. Before acceptance has its own observations, optional work
+uses the measured reviewer mean as a proxy if it exceeds the base. Actual
+dispatch still uses the real envelope, fixed role caps and delivery floor.
+These estimates consume no calls or tokens.
+
 For capped projects, a read-only `agentctl budget` can also compare up to
 three recent completed runs in the same checkout. It checks private project
 and run identities, authority and receipts. Eligible runs share the same
@@ -119,6 +128,13 @@ that route even if the run has 100,000 tokens left.
 Check `agentctl budget` on an active run with a token cap. **Remaining**
 covers the model roles still ahead. **Planning total with context** adds
 the existing charge once. Compare this total with the current run limit.
+
+For a failed autonomous attempt without a pending effect, the candidate
+forecast is hypothetical. Raising its budget cannot restart it. Read
+**Owner replan** for the separate fresh route, including discovery, planning,
+retained tests, outstanding supplements and prior charges. With seven calls
+left, a seven-role replan has no spare turn for a lookup or another repair.
+Inspect the hold before using any recovery action.
 
 * Before a fresh request, including the first call, a repair or a test
   supplement, the controller checks that the request and a base allowance

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import copy, deepcopy
+from pathlib import PurePosixPath
 
 from control_plane_core import fingerprint
 
@@ -37,11 +39,33 @@ def _guards(engine):
     task = engine.task
     scope = edit_scope(engine.policy, tester=False)
     paths = [path for path in task["working_set"] if may_write(path, **scope)]
-    return select(engine.repo, task["base"], task["head"], paths, autonomous=autonomous(engine.policy))
+    automatic = autonomous(engine.policy)
+    pinned = [r["target"] for r in task.get("supplement", {}).get("guard_repairs", [])]
+    pinned.extend(_repairs(task))
+    return select(engine.repo, task["base"], task["head"], paths, autonomous=automatic,
+                  tracked=pinned if automatic else None)
 
 
 def _location(row):
     return {key: row[key] for key in ("path", "line", "call_line") if key in row}
+
+
+def _repairs(task):
+    """Keep earlier disputed paths through later supplements, newest request first."""
+    records = (task.get("frozen_tests") or {}).get("guard_repairs", [])
+    targets = {}
+    for row in reversed(records):
+        targets.setdefault(row["target"], row)
+    return targets
+
+
+def retain(task, tests):
+    """Keep requested sites with the frozen module that must demonstrate detection."""
+    prior = task["frozen_tests"].get("guard_repairs", [])
+    requested = task["supplement"].get("guard_repairs", [])
+    if prior or requested:
+        module = PurePosixPath(tests["edits"][-1]["path"]).stem
+        tests["guard_repairs"] = [*prior, *(dict(row, module=module) for row in requested)]
 
 
 def targets(engine):
@@ -59,9 +83,9 @@ def _request(task, guard):
                 guard={k: v for k, v in guard.items() if k != "content"})
 
 
-def classify(task, result):
+def classify(task, result, *, module=None):
     """Only assertion failures of bound independent tests can demonstrate detection."""
-    if result.get("verification_error"):
+    if result.get("verification_error") or result.get("protocol_error"):
         return "inconclusive", []
     reference = task["candidate_evidence"]
     junit = result["junit"]
@@ -80,16 +104,21 @@ def classify(task, result):
     paired = {row["test_id"] for row in task["frozen_tests"].get("checks", [])
               if row["variant"] in PAIRED}
     detected = (failed & bound) - (paired - set(junit.get("paired_failures", [])))
+    if module:
+        # A previously frozen test turning red cannot prove a new regression.
+        detected = {name for name in detected if name.partition(".")[0] == module}
     if result["passed"] is False and exits == [1] and detected:
         return "detected", sorted(detected)
     return "inconclusive", []
 
 
 def _row(task, guard, result, identity, policy):
-    status, failures = classify(task, result)
+    prior = _repairs(task).get(guard.get("target"))
+    status, failures = classify(task, result, module=prior and prior["module"])
     row = dict(_location(guard), status=status, failed=failures, receipt=identity)
     if autonomous(policy):
-        row.update(original_sha256=guard["original_sha256"], mutated_sha256=guard["mutated_sha256"])
+        row.update(original_sha256=guard["original_sha256"], mutated_sha256=guard["mutated_sha256"],
+                   target=guard["target"])
     return row
 
 
@@ -122,16 +151,31 @@ def step(engine):
 
     result = engine.store.effect("guard-check", request, perform)
     rows.append(_row(task, guard, result, engine.store.last_effect_id, engine.policy))
-    if len(rows) == len(guards):
+    if len(rows) == len(guards) and not _retry_survivors(engine):
         engine.advance()
+
+
+def _observations(task):
+    """A missing or ambiguous site remains a review obligation, never a detection."""
+    current = task.get("guard_checks", [])
+    yield from current
+    seen = {row.get("target") for row in current}
+    for key, row in _repairs(task).items():
+        if key not in seen:
+            yield dict(row, prior_location=True, status="inconclusive", failed=[])
 
 
 def report(task):
     """Only facts are shared. Reviewers cannot see another role's dispositions here."""
     rows = []
-    for index, row in enumerate(task.get("guard_checks", []), 1):
+    repairs = _repairs(task)
+    for index, row in enumerate(_observations(task), 1):
         rows.append(dict(id=f"G{index}", **_location(row),
                          status=row["status"], example_failures=row["failed"][:2]))
+        if row.get("target") in repairs:
+            rows[-1]["repair_module"] = repairs[row["target"]]["module"]
+        if row.get("prior_location"):
+            rows[-1]["prior_location"] = True
     return rows
 
 
@@ -144,37 +188,114 @@ def probe_refs(frozen):
     return {f"P{i}": row["test_id"] for i, row in enumerate(frozen.get("checks", []), 1)}
 
 
-def _resolved(row, tests, allow_gap):
-    return bool(row["reason"].strip()) and (
-        (allow_gap and row["status"] == "gap")
-        or (row["status"] == "covered" and row["test_id"] in tests))
+def _resolved(guard, row, tests, allow_gap):
+    if not row["reason"].strip():
+        return False
+    if allow_gap and row["status"] == "gap":
+        return True
+    if row["test_id"] not in tests:
+        return False
+    if "repair_module" in guard:
+        return (row["status"] == "equivalent"
+                and row["test_id"].partition(".")[0] == guard["repair_module"])
+    return row["status"] == "covered"
 
 
 def _gap(guard, reason):
     call = f" at call line {guard['call_line']}" if "call_line" in guard else ""
+    site = "prior guard location" if guard.get("prior_location") else "isolated guard check"
     return dict(kind="testing", severity="medium", description=(
-        f"{guard['path']}:{guard['line']} isolated guard check{call} {guard['status']}. " + reason))
+        f"{guard['path']}:{guard['line']} {site}{call} {guard['status']}. " + reason))
+
+
+def _target(row):
+    return dict(_location(row), target=row["target"], receipt=row["receipt"])
+
+
+def _affordable(engine):
+    """Reserve nothing. A discretionary retry must leave room for every review."""
+    from .project_capacity import observed_cost
+    from .project_context import downstream_roles, reserve_request
+    from .reasoning import provider_request
+    state = engine.state
+    limits = engine.policy["limits"]
+    steps = ["tester", *downstream_roles(state, "tester")]
+    if len(steps) + state["model_calls"] > limits["model_calls"]:
+        return False
+    # The tester has no prior context after requesting an extension. Price
+    # its actual sources and patch, not just the mandatory frozen modules.
+    try:
+        payload = engine.model_payload("tester", engine.task, {})
+    except Closed as exc:
+        if exc.code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_BUDGET_EXHAUSTED", "CONTEXT_LIMIT"}:
+            return False
+        raise
+    ledger = engine.store.token_budget
+    if ledger is None:
+        return True
+    report = ledger.report()
+    charges = {}
+    for role in steps:
+        request = (provider_request(dict(payload, effect_id="0" * 64)) if role == "tester"
+                   else reserve_request(state, role))
+        cost = ledger.estimate(request)
+        charge = observed_cost(role, cost, report["by_role"])
+        charges[role] = charges.get(role, 0) + charge
+    return (sum(charges.values()) <= report["remaining"] and all(
+        charges.get(role, 0) <= report["by_role"][role]["remaining"] for role in limits["tokens"]["limits"]))
+
+
+def _retry_survivors(engine):
+    """Give the tester one bounded return for a supplement that missed its targets."""
+    from . import project_checks, project_repairs
+    from .roles import repair
+    task, policy = engine.task, engine.policy
+    prior = _repairs(task)
+    if (not prior or not autonomous(policy) or not project_repairs.available(policy, task, "tester")
+            or task.get("revision_hunks") or not project_checks.can_extend(policy, task)):
+        return False
+    tests = task["frozen_tests"]
+    module = PurePosixPath(tests["edits"][-1]["path"]).stem
+    missed = [row for row in task["guard_checks"] if row["status"] == "survived"
+              and prior.get(row["target"], {}).get("module") == module
+              and not prior[row["target"]].get("retry")]
+    if not missed:
+        return False
+    criteria = {row["criterion_id"] for row in tests["checks"] if row["kind"] == "revision"
+                and row["test_id"].partition(".")[0] == module}
+    if not criteria or len(tests["bindings"]) + 2 * len(criteria) > 256:
+        return False
+    findings = [_gap(row, "The added tests still passed without this rejection.") for row in missed]
+    detail = ("Keep the existing suite. Use a valid control and change only this condition, "
+              "so no other validation can reject the example.")
+    reason = project_checks.repair_reason(findings, detail, policy=policy)
+    # Apply the real transition on a private task projection. An unaffordable
+    # return must leave the current evidence and test allowance intact.
+    projected = copy(engine)
+    projected.store = copy(engine.store)
+    projected.store.state = dict(engine.state, task=deepcopy(task))
+    project_checks.request_extension(policy, projected.task, reason, criteria,
+                                     guard_repairs=[dict(_target(row), retry=True) for row in missed])
+    repair(projected, "tester", dict(phase="independent_verify", kind="guard_survived",
+                                     findings=findings, detail=detail))
+    if not _affordable(projected):
+        return False
+    engine.state["task"] = projected.task
+    return True
 
 
 def review(task, output, *, batch=False):
     """Route gaps through normal bounded coverage repair. Never infer equivalence from a pass."""
-    if output["verdict"] == "blocked" and batch:
-        # A partial assessment cannot clear a review. Route explicit gaps
-        # to independent proof even when the reviewer also needs advice.
-        pending = unresolved(task)
-        gaps = [_gap(pending[row["id"]], row["reason"]) for row in output.get("guard_assessments", [])
-                if row["status"] == "gap" and row["id"] in pending]
-        return dict(output, findings=[*output["findings"], *gaps]) if gaps else output
-    if output["verdict"] not in {"ready", "fix", "replan"}:
+    if output["verdict"] not in {"ready", "fix", "replan"} and not (batch and output["verdict"] == "blocked"):
         return output
     refs = probe_refs(task["frozen_tests"])
     rows = [dict(row, test_id=refs.get(row["test_id"], row["test_id"]))
             for row in output.get("guard_assessments", [])]
-    output = dict(output, checked_probes=[refs.get(key, key) for key in output["checked_probes"]])
+    output = dict(output, checked_probes=[refs.get(key, key) for key in output.get("checked_probes", [])])
     if rows:
         output["guard_assessments"] = rows
     pending = unresolved(task)
-    gaps = []
+    gaps = {}
     # Include all unassessed paths in an existing correction. A bare fix
     # verdict must still request a production repair, never a tests-only one.
     correcting = batch and (any(row["severity"] != "low" for row in output["findings"])
@@ -186,17 +307,22 @@ def review(task, output, *, batch=False):
         tests = {row["test_id"] for row in task["frozen_tests"]["bindings"]}
         for key, guard in pending.items():
             matches = [row for row in rows if row["id"] == key]
-            if len(matches) != 1 or not _resolved(matches[0], tests, allow_gap=True):
-                gaps.append(_gap(guard, "Review did not establish coverage. Isolate this condition "
-                                 "with a valid control, keeping all other checks satisfied."))
+            if len(matches) != 1 or not _resolved(guard, matches[0], tests, allow_gap=True):
+                gaps[key] = _gap(guard, "Review did not establish coverage. Isolate this condition "
+                                 "with a valid control, keeping all other checks satisfied.")
         if not gaps and output["verdict"] == "ready":
             validate_assessments(task, rows, allow_gap=True)
     for row in rows:
         guard = pending.get(row["id"])
         if guard and row["status"] == "gap":
-            gaps.append(_gap(guard, row["reason"]))
+            gaps[row["id"]] = _gap(guard, row["reason"])
     if gaps:
-        return dict(output, findings=[*output["findings"], *gaps])
+        if batch:
+            repairs = [_target(row) for i, row in enumerate(_observations(task), 1)
+                       if f"G{i}" in gaps and row.get("target")]
+            if repairs:
+                output["guard_repairs"] = repairs
+        return dict(output, findings=[*output["findings"], *gaps.values()])
     return output
 
 
@@ -206,30 +332,47 @@ def validate_assessments(task, rows, *, allow_gap=False):
         raise Closed("Review must resolve every surviving or inconclusive guard check once.")
     tests = {row["test_id"] for row in task["frozen_tests"]["bindings"]}
     for row in rows:
-        if not _resolved(row, tests, allow_gap):
+        if not _resolved(pending[row["id"]], row, tests, allow_gap):
             raise Closed("A guard review needs a bound executed test and rationale or an explicit gap.")
+
+
+def _receipt(engine, identity):
+    state = engine.state
+    entry = state["receipts"].get(identity, {})
+    value = engine.store.read_receipt(identity)
+    request = value["request"]
+    if (entry.get("kind") != "guard-check" or request.get("kind") != "guard-check"
+            or entry.get("output_hash") != value["output_hash"]
+            or any(request.get(k) != state[k] for k in ("runtime_hash", "policy_hash"))
+            or request.get("item") != engine.task["id"]):
+        raise Closed("Guard trial authority or receipt changed.")
+    return request, value["output"]
 
 
 def require(engine):
     """Rebuild the sample and check every consumed receipt before admitting this exact head."""
     if not separate(engine.policy):
         return
-    task, state = engine.task, engine.state
+    task = engine.task
     guards = _guards(engine)
     rows = task.get("guard_checks")
     if not isinstance(rows, list) or len(guards) != len(rows):
         raise Closed("Guard checks are missing for this candidate.")
+    # A previous attempt can contribute an obligation, never positive proof.
+    # Reconstruct the prior location even when no current site matches.
+    modules = {PurePosixPath(e["path"]).stem for e in task["frozen_tests"].get("edits", [])[1:]}
+    for prior in _repairs(task).values():
+        request, _ = _receipt(engine, prior["receipt"])
+        original = request["payload"]["guard"]
+        if (prior["module"] not in modules or original.get("target") != prior["target"]
+                or request["payload"]["spec_hash"] != task["spec_hash"] or _location(prior) != _location(original)):
+            raise Closed("Prior guard trial does not match the disputed site.")
     for guard, row in zip(guards, rows):
         identity = row["receipt"]
-        entry = state["receipts"].get(identity, {})
-        value = engine.store.read_receipt(identity)
-        request = value["request"]
-        if (entry.get("kind") != "guard-check" or request.get("kind") != "guard-check"
-                or entry.get("output_hash") != value["output_hash"]
-                or any(request.get(k) != state[k] for k in ("runtime_hash", "policy_hash"))
-                or request.get("item") != task["id"] or request.get("attempt") != task["attempt"]
+        request, result = _receipt(engine, identity)
+        if (request.get("attempt") != task["attempt"]
                 or request["payload"] != _request(task, guard)
-                or row != _row(task, guard, value["output"], identity, engine.policy)):
+                or row != _row(task, guard, result, identity, engine.policy)):
             raise Closed("Guard trial does not match the reviewed candidate.")
     from .change_review import REVIEW_ROLES
     for role, result in task["role_results"].items():

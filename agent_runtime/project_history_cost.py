@@ -46,7 +46,16 @@ def _sample(project, run_id, policy, roles):
 def print_sample(state, charged):
     if state.get("pending") or (state.get("task") or {}).get("consultation"):
         return
-    roles = remaining_roles(state)
+    from .project_repairs import autonomous
+    replan = state["status"] == "FAILED" and autonomous(state["policy"])
+    if replan:
+        from .planning import replan_roles
+        from .recovery import can_replan
+        if not can_replan(state):
+            return
+        roles = replan_roles(state)
+    else:
+        roles = remaining_roles(state)
     if not roles:
         return
     try:
@@ -64,5 +73,6 @@ def print_sample(state, charged):
         totals, remaining = zip(*samples)
         forecast = median_low(remaining)
         print("Comparable completed runs", len(samples), "| reported tokens", min(totals), "to", max(totals))
-        print("Historical one-pass estimate | remaining", forecast, "| including charges", charged + forecast)
+        label = "Historical replan estimate" if replan else "Historical one-pass estimate"
+        print(label, "| remaining", forecast, "| including charges", charged + forecast)
         print("Uses the lower median of per-run role estimates. Advisory only. Excludes future extra turns.")

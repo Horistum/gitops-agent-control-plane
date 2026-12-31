@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import re
 import warnings
 
@@ -9,9 +10,9 @@ from control_plane_core import fingerprint
 
 from .git import EXCERPT_LINES
 from .io import Closed, canonical, digest
-from .project_repeats import explicit, focus_frozen, reviewed, reviewer_reads
-from .project_repairs import repaired, separate
-from .project_restore import line_hunks
+from .project_repeats import _parts, explicit, focus_frozen, reviewed, reviewer_reads
+from .project_repairs import autonomous, repaired, separate
+from .project_restore import Hunk, line_hunks
 
 
 def _functions(nodes):
@@ -116,6 +117,14 @@ def _windows(text, hunks, *, targeted=False, margin=3):
             if not keep.isdisjoint(range(i, j)) or any(line.strip() for line in lines[i:j])]
 
 
+def _window_rows(path, sha, windows):
+    if any(stop - start > EXCERPT_LINES for start, stop, _, _ in windows):
+        return {}
+    return {f"{path}#L{start + 1}-L{stop}": dict(
+        content=part, sha256=sha, excerpt=dict(start=start + 1, end=stop, total_lines=total))
+        for start, stop, total, part in windows}
+
+
 def _excerpts(engine, path, source, *, targeted=False):
     text = source.get("content")
     if not text or not 8000 <= len(text.encode()) <= 100_000 or source.get("excerpt"):
@@ -133,12 +142,95 @@ def _excerpts(engine, path, source, *, targeted=False):
     except (Closed, SyntaxError, UnicodeError, RecursionError, ValueError, OverflowError):
         # Optional navigation must never hide an edit on an ambiguous input.
         return {}
-    if any(stop - start > EXCERPT_LINES for start, stop, _, _ in windows):
-        return {}
-    return {f"{path}#L{start + 1}-L{stop}": dict(
-        content=part, sha256=source["sha256"],
-        excerpt=dict(start=start + 1, end=stop, total_lines=total))
-        for start, stop, total, part in windows}
+    return _window_rows(path, source["sha256"], windows)
+
+
+def _examples(text):
+    """Keep the fixture, helpers and one concrete example per class.
+
+    Only ordinary, unreferenced test methods can lose their automatic
+    reread. Keep decorated cases and any method used by another test.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        tree = ast.parse(text)
+    names = Counter(re.findall(r"\w+", text))
+    for cls in tree.body:
+        if not isinstance(cls, ast.ClassDef):
+            continue
+        cases = [node for node in cls.body if isinstance(node, ast.FunctionDef)
+                 and node.name.startswith("test_") and not node.decorator_list]
+        for node in cases[1:]:
+            if names[node.name] == 1:
+                yield node.lineno - 1, node.end_lineno, node.name
+
+
+def _design_blob(source, observed):
+    """A clipped selector can still have delivered the complete Git file."""
+    data = source.get("content", "").encode()
+    if (not 8000 <= len(data) <= 100_000 or observed.get("observed_bytes") != len(data)
+            or observed.get("truncated") or source.get("truncated")):
+        return False
+    part = source.get("excerpt")
+    if part and (part["start"] != 1 or part["end"] != part["total_lines"]
+                 or part["end"] != len(source["content"].splitlines())):
+        return False
+    return (part == observed.get("excerpt") and digest(data) == source.get("sha256")
+            == observed.get("sha256") == observed.get("observed_sha256"))
+
+
+def design_repeats(engine, payload, previous):
+    """Focus only previously delivered, optional reads on a scoped design lookup."""
+    from .context import context_revision
+
+    policy, task = engine.policy, engine.task
+    plan = task.get("edit_regions") or {}
+    if (not autonomous(policy) or not plan or task.get("revision_hunks") or task.get("frozen_tests")
+            or policy["reasoning"]["kind"] != "codex" or policy["reasoning"].get("worker") is not None
+            or task.get("repairs") or plan["head"] != task["head"] or not task.get("context_rounds")
+            or previous.get("revision") != context_revision(task, engine.state["policy_hash"])):
+        return
+    sources = payload["sources"]
+    pinned = explicit(task) | set(policy["test_paths"])
+    index = {}
+    for query in sorted(sources):
+        source = sources[query]
+        text = source.get("content", "")
+        path = query.rsplit("#L", 1)[0] if source.get("excerpt") else query
+        if (path in pinned or not path.endswith(".py") or "#L" in path
+                or not _design_blob(source, previous["sources"].get(query, {}))
+                or re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text)):
+            continue
+        try:
+            if path in task["working_set"]:
+                # The design has no patch yet. Use the actual planned sites,
+                # preserving their neighbors, containing functions and helpers.
+                anchors = [Hunk("", path, 0, 0, span["start"], span["end"], "", "")
+                           for span in plan["spans"] if span["path"] == path]
+                if not anchors:
+                    continue
+                parts = _window_rows(path, source["sha256"], _windows(text, anchors, margin=11))
+                note = "planned sites and local dependencies"
+            elif path.rsplit("/", 1)[-1].startswith("test_"):
+                spans = list(_examples(text))
+                if not spans:
+                    continue
+                parts = _parts(path, text, spans, source["sha256"])
+                note = dict(omitted_examples=[[a + 1, b, name] for a, b, name in spans])
+            else:
+                continue
+        except (SyntaxError, RecursionError, ValueError, OverflowError):
+            continue
+        if (not parts or len(sources) - 1 + len(parts) > policy["limits"]["context_files"]
+                or not parts.keys().isdisjoint(sources)
+                or len(canonical(parts)) + len(canonical(note)) + 1500 >= len(canonical(source))):
+            continue
+        del sources[query]
+        sources.update(parts)
+        index[path] = note
+    if index:
+        payload["retrieval"]["design_excerpts"] = dict(
+            paths=index, note="Previously read files shown in part. Request full paths if needed or block.")
 
 
 def _verified_repair(task, review, sources):

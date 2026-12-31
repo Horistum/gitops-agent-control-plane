@@ -134,8 +134,9 @@ def role_step(engine):
         if boundaries.get(phase) not in {"external", "stored"}:
             boundaries[phase] = output["data_boundary"]
     if output["verdict"] == "blocked":
-        review_result = output if reviewed is not None and project_repairs.autonomous(policy) else None
-        if not severe and project_consult.request(engine, phase, output["summary"], review=review_result):
+        # A severe finding remains on the approval record. Only a bounded
+        # repair route may take an eligible blocker back to work.
+        if project_consult.request(engine, phase, output["summary"], review=output):
             return
         blocker = None
         reason = output["summary"]
@@ -157,7 +158,7 @@ def role_step(engine):
                 feedback = dict(phase=phase, kind="coverage", summary=output["summary"],
                                 findings=output["findings"])
                 if project_repairs.autonomous(policy):
-                    feedback["causes"] = project_consult.causes(task, output)
+                    feedback.update(head=task["head"], causes=project_consult.causes(task, output))
                 repair(engine, target, feedback)
                 return
     if output["verdict"] in {"fix", "replan"} or blocking:

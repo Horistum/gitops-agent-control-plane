@@ -95,7 +95,7 @@ def _candidates(before, after):
     counts = Counter(key for key, _, _ in rows)
     for key, rank, guard in rows:
         if key not in old and counts[key] == 1:
-            yield key[0], rank, guard
+            yield key, rank, guard
 
 
 def _alter(raw, guard):
@@ -180,7 +180,7 @@ def _sites(tree):
         if reads[name] != len(calls) or len({call.lineno for _, call in calls}) != len(calls):
             continue
         owner, fn = helpers[name]
-        predicate = ast.dump(fn.body[0].test)
+        predicate = digest(ast.dump(fn.body[0].test).encode())
         for scope, call in calls:
             yield (owner, name, predicate, scope, ast.dump(call)), fn, call, len(calls)
 
@@ -209,13 +209,19 @@ def _alter_site(raw, fn, call):
     return changed
 
 
-def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False):
-    """Keep the original sample first, then probe distinct uses of shared validators."""
+def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False, tracked=None):
+    """Keep the usual sample order, reserving slots for previously disputed sites.
+
+    Identifiers only help relocate checks. Each alternative still needs a fresh
+    observation on this exact source and suite. Never infer a match from a line
+    number after a source edit, especially for identical calls in sibling loops.
+    """
     cap = MAX_AUTONOMOUS if autonomous else MAX_PROBES
     if type(maximum) is not int or maximum <= 0 or base == head:
         return []
     choices, sites = [], []
     sources = {}
+    tracking = autonomous and tracked is not None
     paths = {p for p in paths if valid_path(p) and p.endswith(".py")
              and not any(part.startswith(".") or part in {"test", "tests"} for part in p.split("/"))
              and not p.rsplit("/", 1)[-1].startswith("test_") and not p.endswith("_test.py")}
@@ -234,38 +240,57 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False)
             continue
         if rows:
             sources[path] = raw
-            choices.extend((rank, path, guard.lineno, scope, guard) for scope, rank, guard in rows)
+            for key, rank, guard in rows:
+                target = digest(repr((path, key)).encode()) if tracking else None
+                choices.append((rank, path, guard.lineno, key[0], guard, target))
         if autonomous:
             try:
                 previous = {key for key, *_ in _sites(old)}
-                extra = [(count, path, fn.lineno, call.lineno, fn, call)
-                         for key, fn, call, count in _sites(new) if key not in previous]
+                extra = [row for row in _sites(new) if row[0] not in previous]
             except (ValueError, SyntaxError, RecursionError, OverflowError):
                 continue
             if extra:
                 sources[path] = raw
-                sites.extend(extra)
+                counts = Counter(row[0] for row in extra)
+                blob = digest(raw)
+                for key, fn, call, count in extra:
+                    # Indistinguishable calls require the exact original blob.
+                    location = (blob, call.lineno) if counts[key] > 1 else None
+                    target = digest(repr((path, key, location)).encode()) if tracking else None
+                    sites.append((count, path, fn.lineno, call.lineno, fn, call, target))
     # Spread the sample across files and functions before revisiting either.
     files, functions, result = set(), set(), []
     sampled = set()
+    limit = min(maximum, cap)
+    available = {row[-1] for row in choices + sites}
+    priority = dict.fromkeys(key for key in tracked or () if key in available) if tracking else {}
     # Invalid syntax in an optional transformation must not produce an
     # unbounded number of retries on an adversarial file.
     site_attempts = 0
-    while (choices or sites) and len(result) < min(maximum, cap):
-        if sites and (len(result) >= MAX_PROBES or not choices):
+    while (choices or sites) and len(result) < limit:
+        # A new higher-ranked check may otherwise evict the very rejection
+        # whose coverage prompted the supplement. Respect the same trial cap.
+        required = next(iter(priority)) if len(priority) >= limit - len(result) else None
+        selected_site = (any(row[-1] == required for row in sites) if required else
+                         (len(result) >= MAX_PROBES or not choices))
+        if sites and selected_site:
             site_attempts += 1
             if site_attempts > 2 * cap:
+                for row in sites:
+                    priority.pop(row[-1], None)
                 sites.clear()
                 continue
-            best = min(sites, key=lambda row: ((row[1], row[2]) in sampled, *row[:4]))
+            best = min(sites, key=lambda row: (row[-1] != required, (row[1], row[2]) in sampled, *row[:4]))
             sites.remove(best)
-            _, path, definition, call_line, fn, call = best
+            _, path, definition, call_line, fn, call, target = best
             line = fn.body[0].lineno
         else:
-            best = min(choices, key=lambda row: (row[1] in files, (row[1], row[3]) in functions, *row[:3]))
+            best = min(choices, key=lambda row: (row[-1] != required, row[1] in files,
+                                                 (row[1], row[3]) in functions, *row[:3]))
             choices.remove(best)
-            _, path, line, scope, guard = best
+            _, path, line, scope, guard, target = best
             call_line = None
+        priority.pop(target, None)
         raw = sources[path]
         try:
             changed = _alter_site(raw, fn, call) if call_line else _alter(raw, guard)
@@ -274,6 +299,8 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False)
         if changed:
             result.append(dict(path=path, line=line, content=changed, original_sha256=digest(raw),
                                mutated_sha256=digest(changed)))
+            if tracking:
+                result[-1]["target"] = target
             if call_line:
                 sampled.add((path, definition))
                 result[-1]["call_line"] = call_line

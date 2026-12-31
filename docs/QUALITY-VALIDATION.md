@@ -21,7 +21,8 @@ PYTHONPATH="$PWD:$PWD/tests" python3 -B -S -m unittest -v \
   test_project_forecast test_history_usage test_project_repair_limits \
   test_project_mutations test_project_evidence test_project_evidence_views \
   test_project_autonomous test_project_baseline_repair test_project_guard_sites \
-  test_project_developer_windows
+  test_project_developer_windows test_project_severe_repair \
+  test_project_guard_repairs test_project_design_repeats test_project_recovery_costs
 ```
 
 Run `./scripts/agentctl validate` for the full repository checks.
@@ -42,6 +43,10 @@ on a model to make a particular mistake.
 | Two callers of one validator lack proof | Verify each caller independently. Address the gaps in one supplement and rerun the trials. |
 | A new issue shares an acceptance criterion with a previous repair | Route the actual finding. A shared criterion alone cannot cause a repeated-finding referral. |
 | A developer lookup adds only blank lines | Mark the last turn, preserving the requested text. Check the observed cost and return in the context report. |
+| A serious defect blocks the developer in a paid repair | Consult once on the same candidate and scope. The developer still owes the edit, the tester owes a regression, and the owner retains the final decision. |
+| A new test misses the rejection it was written to prove | Retain the module. If affordable, return directly to the tester once before another review. Recheck that exact rejection. |
+| The designer sees the same file again | Retain explicit reads and fixtures. Compare the serialized requests and verify interrupted dispatch can reconstruct the exact input. |
+| A failed developer has seven calls left | Quote continuing the candidate separately from discovery and a fresh plan. Never count the four-role tail as the cost of a new attempt. |
 | Proposed advice would displace delivery | Record the skip and retain the ordinary repair checks |
 | Request too large after a repair | Try a smaller verified view once, then stop before dispatch if still over budget |
 | Unknown outcome during a consultation | Retain the charge and require a named owner decision |
@@ -151,6 +156,9 @@ agentctl budget --product "$product"
 - Inspect `agentctl context --product "$product" --role developer` for repeated
   reads, new nonblank lines and search hits. Record requests before the first
   edit separately from any later production repairs.
+- Read `All lookup tokens` in the summary, then compare the `test_design`
+  row and `agentctl context --product "$product" --role test_design`.
+  Record the last `limited by` reason when a role runs out of lookups.
 - Inspect `agentctl context --product "$product" --role chief_plan` after
   a referral. A successful first pass can have zero referrals.
 - For a hold, preserve the reason, counters and candidate. Keep both
@@ -169,6 +177,10 @@ token savings. The previous trial paused at 363,001 reported tokens and
 14 calls before its second test correction. After a manual budget increase
 it reached owner review at 532,922 tokens and 19 calls. A subsequent trial
 spent 92,826 tokens on developer lookups alone and stopped before approval.
+The next comparison stopped at a developer repair after 13 calls and
+317,600 reported tokens. Lookup requests used 104,122 of those tokens,
+including 64,451 for test design. Treat this as a failed run. A lower
+total at an earlier stop is not a successful cost reduction.
 Reaching the approval screen alone does not demonstrate correctness.
 
 ## 4. Review the actual result
@@ -191,6 +203,14 @@ tests and recorded repairs alongside the final test count.
 
 For the owner's review, keep these checks out of the model prompt.
 
+- Check a selected record with a plausible identifier that is not a
+  supported status. Keep all receipts valid. Expect exit 2, empty stdout
+  and no private value on stderr in either mode. Check legitimate status
+  values against their actual producers.
+- Isolate missing output and mismatched request identity from receipt
+  integrity checks. Verify each positive control before changing one
+  relationship. Confirm a supplemental test actually detects removal of
+  the disputed check or examine each reviewer's equivalence rationale.
 - Confirm a distinct valid pending model ID succeeds with balanced
   reservations. Changing only that ID to an invalid path-like value must
   fail even when the target is absent. Also check a present target.

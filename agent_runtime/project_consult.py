@@ -5,6 +5,10 @@ The same model transport, identity, ledger and recovery rules apply.
 """
 from __future__ import annotations
 
+from copy import copy, deepcopy
+from pathlib import PurePosixPath
+import re
+
 from control_plane_core import fingerprint
 from control_plane_core.schema import validate_instance
 
@@ -14,13 +18,13 @@ from .change_review import REVIEW_ROLES
 from .context import role_view
 from .contracts import normalize_role_output, response_schema
 from .git import EXCERPT, EXCERPT_LINES, safe_path
-from .io import Closed
+from .io import Closed, canonical
 from .project_context import downstream_roles, reserve_request
 from .project_edits import region_sources
 from .project_windows import read_windows
 from .prompts import project_profile
 from .reasoning import provider_request
-from .token_budget import BudgetExceeded
+from .token_budget import BudgetExceeded, admission_estimate
 from .workflow import transition
 
 
@@ -30,6 +34,21 @@ ROLES = {"architect", "test_design", "developer", "tester", "reviewer", "challen
 
 def enabled(policy):
     return policy.get("project_workflow", {}).get("architect_consultation") == "v1"
+
+
+def _resume_repair(policy, task, role):
+    """Advice can finish a charged correction only on its original, still-unfixed head."""
+    extra = task.get("supplement") or {}
+    if (role != "developer" or not project_repairs.autonomous(policy)
+            or task.get("revision_hunks") or task.get("merge_sha")
+            or not task.get("head") or extra.get("unfixed_head") != task["head"]
+            or not extra.get("criteria") or not task.get("frozen_tests")
+            or extra.get("frozen_hash") != fingerprint(task["frozen_tests"])
+            or not 0 < task.get("repairs", 0) <= policy["limits"]["repairs"]):
+        return False
+    charge = next((r for r in reversed(task.get("feedback", [])) if r.get("repair_counter")), {})
+    return (charge.get("repair_counter") == "repairs" and charge.get("repair_target") == role
+            and charge.get("head") == task["head"] and charge.get("kind") in {"coverage", "chief_guidance"})
 
 
 def can_consult(policy, task, phase):
@@ -43,6 +62,7 @@ def can_consult(policy, task, phase):
             return False
     return (enabled(policy) and phase in ROLES and not task.get("revision_hunks")
             and (project_repairs.available(policy, task, "developer")
+                 or _resume_repair(policy, task, phase)
                  or ((phase == "tester" or phase in REVIEW_ROLES)
                      and project_repairs.available(policy, task, "tester"))))
 
@@ -71,13 +91,59 @@ def causes(task, output):
     return sorted(keys)
 
 
-def _identity(task):
+def _identity(task, *, resume=False):
     keys = ("id", "attempt", "head", "base", "spec_hash", "repairs")
     if "test_repairs" in task:
         keys += ("test_repairs",)
     if "baseline_repairs" in task:
         keys += ("baseline_repairs",)
-    return fingerprint([task[key] for key in keys])
+    values = [task[key] for key in keys]
+    if resume:
+        # A paid correction binds both the authorized regions and all
+        # independent proof obligations, including the original suite hash.
+        values.extend([task.get("working_set"), task.get("current_regions") or task.get("edit_regions"),
+                       task.get("supplement")])
+    return fingerprint(values)
+
+
+def _advice(issue, target, head, summary):
+    row = dict(phase=target, kind="chief_guidance", head=head, detail=summary)
+    if issue.get("findings") and target != "tester":
+        row["findings"] = issue["findings"]
+    if issue.get("resume_repair"):
+        row["resume_repair"] = True
+    return row
+
+
+def _reset_context(task, role, target, reads):
+    task["role_results"].pop(role, None)
+    for key in ("context_rounds", "context_activity", "search_results", "external_facts"):
+        task.pop(key, None)
+    task["requested_files"] = reads
+    task.get("memory", {}).pop(target, None)
+
+
+def _retry_size(engine, issue):
+    """Price the same edit regions, patch and role view before spending the chief call."""
+    projected = copy(engine)
+    projected.store = copy(engine.store)
+    projected.store.state = dict(engine.state, task=deepcopy(engine.task))
+    # Build the envelope independently of current balances. Admission checks
+    # the complete route and the real ledger, including any later recalibration.
+    projected.store.token_budget = None
+    task = projected.task
+    task["turn"] += 1
+    task.setdefault("consultations", []).append(dict(issue, target="developer", head=task["head"], turn=task["turn"]))
+    task["feedback"].append(_advice(issue, "developer", task["head"], "."))
+    _reset_context(task, "developer", "developer", [])
+    payload = projected.model_payload("developer", task, {})
+    # The chief's selections can displace optional windows. Omit those and
+    # count only the minimum one-character guidance until the real retry.
+    payload.update(sources={}, omitted_paths=[], effect_id="0" * 64)
+    payload["retrieval"].pop("delivery_compaction", None)
+    regions = payload["retrieval"]["editable_regions"]
+    return dict(retry_bytes=len(canonical(provider_request(payload))),
+                retry_region_bytes=sum(len(row["content"].encode()) for row in regions))
 
 
 def request(engine, role, reason, *, kind="blocked", review=None):
@@ -89,7 +155,10 @@ def request(engine, role, reason, *, kind="blocked", review=None):
             or task.get("context_retrieval") or risk_exceeded(state)):
         return False
     # A referral is not another lookup. It never renews the repair allowance.
-    issue = dict(role=role, kind=kind, reason=reason[:1200], binding=_identity(task))
+    resume = _resume_repair(policy, task, role)
+    issue = dict(role=role, kind=kind, reason=reason[:1200], binding=_identity(task, resume=resume))
+    if resume:
+        issue["resume_repair"] = True
     row = review if review is not None else task.get("role_results", {}).get(role, {})
     if kind == "stalled":
         entries = task.get("memory", {}).get(role, {}).get("entries", [])
@@ -101,6 +170,22 @@ def request(engine, role, reason, *, kind="blocked", review=None):
         findings = [f for f in row.get("findings", []) if f["severity"] in {"medium", "high", "critical"}]
         # Bound the text, never the kinds that constrain the routes.
         issue["kinds"] = sorted({f["kind"] for f in findings})
+        kinds = set(issue["kinds"])
+        if resume and (kinds & {"scope", "architecture"} or row.get("verdict") == "replan"):
+            return False
+        if any(f["severity"] in {"high", "critical"} for f in findings):
+            # A planner or a scope conflict still needs the owner. A blocked
+            # review must send the defect to a real repair with fresh proof.
+            # A tester can correct its own evidence, never a production defect.
+            proof_only = role == "tester" and kinds <= {"testing", "evidence"}
+            if (not project_repairs.autonomous(policy) or kind != "blocked"
+                    or (role not in REVIEW_ROLES and not resume and not proof_only)
+                    or not kinds <= {"security", "correctness", "testing", "evidence"}):
+                return False
+            issue["severe"] = True
+            findings.sort(key=lambda f: ("critical", "high", "medium").index(f["severity"]))
+        if row.get("guard_repairs"):
+            issue["guard_repairs"] = row["guard_repairs"]
         if policy["project_workflow"].get("quality_control") == "v2":
             first = {}
             rest = []
@@ -148,6 +233,8 @@ def request(engine, role, reason, *, kind="blocked", review=None):
         projected = dict(state, task=dict(task, consultation=issue))
         if not route_options(projected):
             return False
+    if resume:
+        issue.update(_retry_size(engine, issue))
     task.update(consultation=issue, phase="chief_plan")
     return True
 
@@ -226,7 +313,8 @@ def _return_state(state, action):
         summary = "\n".join([*issue.get("gap_details", []), issue["reason"]])
         reason = issue.get("supplement_reason") or project_checks.repair_reason(
             issue.get("findings", []), summary, policy=state["policy"])
-        project_checks.request_extension(state["policy"], amended, reason, criteria)
+        project_checks.request_extension(state["policy"], amended, reason, criteria,
+                                         guard_repairs=issue.get("guard_repairs"))
     if action != "test":
         amended["supplement"]["unfixed_head"] = task["head"]
     return dict(state, task=amended)
@@ -237,10 +325,15 @@ def route_options(state):
     task = state["task"]
     issue = task["consultation"]
     role = issue["role"]
+    policy = state.get("policy", {})
+    if issue.get("resume_repair"):
+        # No new charge, route, or test slot. Advice returns to the same
+        # authorized source edit or the run stops.
+        return {"ready": role} if _resume_repair(policy, task, role) else {}
     options = {"ready": role}
-    if role != "architect" and not task.get("supplement"):
+    if role != "architect" and not task.get("supplement") and not issue.get("severe"):
         options["replan"] = "architect"
-    if role == "tester" or role in REVIEW_ROLES:
+    if role in REVIEW_ROLES or (role == "tester" and not issue.get("severe")):
         options["fix"] = "developer"
     if role in REVIEW_ROLES:
         kinds = set(issue.get("kinds", []))
@@ -254,7 +347,6 @@ def route_options(state):
                 options.pop("fix")
     if issue.get("requires_replan"):
         options = {"replan": "architect"}
-    policy = state.get("policy", {})
     if project_repairs.separate(policy):
         return {action: target for action, target in options.items()
                 if project_repairs.available(policy, task, target)}
@@ -289,10 +381,33 @@ def _routes(engine):
     return routes
 
 
+def _repair_inventory(engine, issue, seen):
+    """Suggest tracked sibling modules by name only, without interpreting a model-supplied path."""
+    from .project_repair_sources import sibling_paths
+
+    working = set(engine.task["working_set"])
+    observed = {q.rsplit("#L", 1)[0] for q in seen}
+    text = " ".join([issue["reason"], *(f["description"] for f in issue.get("findings", []))])
+    terms = set(re.findall(r"[^\W_]{3,}", text.casefold()))
+    candidates = []
+    for path in sibling_paths(engine, working):
+        if path in working:
+            continue
+        words = set(re.findall(r"[^\W_]{3,}", PurePosixPath(path).stem.casefold()))
+        candidates.append((-len(words & terms), path in observed, path))
+    result = []
+    for _, _, path in sorted(candidates):
+        if len(result) >= 64 or len(canonical([*result, path])) > 2400:
+            break
+        result.append(path)
+    return dict(paths=result, truncated=len(result) < len(candidates))
+
+
 def _payload(engine):
     task, policy = engine.task, engine.policy
     issue = task["consultation"]
-    if task["phase"] != "chief_plan" or issue["binding"] != _identity(task) or not enabled(policy):
+    if (task["phase"] != "chief_plan" or issue["binding"] != _identity(task, resume=issue.get("resume_repair"))
+            or not enabled(policy)):
         raise Closed("Chief consultation no longer matches the blocked attempt.")
     limits = policy["limits"]
     pending = engine.state.get("pending")
@@ -311,13 +426,16 @@ def _payload(engine):
     paths = region_sources(plan.get("spans", [])) or sorted(seen)
     paths = paths[:min(6, limits["context_files"])]
     sources, omitted = read_windows(engine.repo, task["head"], paths, [], min(CONSULT_BYTES, limits["context_bytes"]))
-    visible = {key: value for key, value in issue.items() if key not in {"supplement_reason", "causes"}}
+    private = {"supplement_reason", "causes", "guard_repairs", "retry_bytes", "retry_region_bytes"}
+    visible = {key: value for key, value in issue.items() if key not in private}
     retrieval = {**project_profile(policy), "context_followups_remaining": 0,
                  "architect_consultation": dict(routes=routes, issue=visible, seen=sorted(seen)[:24])}
     if task.get("supplement"):
         retrieval["frozen_test"] = policy["test_paths"][0]
         retrieval["supplement_path"] = project_checks.test_path(policy, task)
         retrieval["review_gap"] = task["supplement"]["reason"]
+    if issue.get("resume_repair"):
+        retrieval["inventory"] = _repair_inventory(engine, issue, seen)
     if policy.get("project_workflow", {}).get("quality_control") == "v2":
         from .project_handoff import quality_facts
         retrieval["quality_handoff"] = quality_facts(task)
@@ -335,11 +453,16 @@ def _payload(engine):
 
 def _costs(ledger, state, steps, estimate, *, balances=None):
     required = {"chief_plan": estimate}
+    issue = state["task"]["consultation"]
     for step in steps:
         minimum = ledger.estimate(reserve_request(state, step))
+        if step == "developer" and issue.get("retry_bytes"):
+            minimum = max(minimum, admission_estimate(issue["retry_bytes"], ledger.report()["calibrated_overhead"],
+                                                      state["policy"]["limits"]["tokens"]["output_reserve"]))
         if balances is not None:
-            from .project_capacity import recovery_estimate
-            minimum = recovery_estimate(minimum, balances.get(step, {}))
+            from .project_capacity import observed_cost, recovery_estimate
+            minimum = (observed_cost(step, minimum, balances) if project_repairs.autonomous(state["policy"])
+                       else recovery_estimate(minimum, balances.get(step, {})))
         required[step] = required.get(step, 0) + minimum
     return required
 
@@ -473,15 +596,14 @@ def decide(engine):
     # Preserve the remedy even if risk increased. After a repair the normal
     # phase entry check recalculates any missing planning gates before work.
     reads = _reads(engine, answer["requested_files"])
-    advice = dict(phase=target, kind="chief_guidance", head=task["head"], detail=answer["summary"])
-    if issue.get("findings") and target != "tester":
-        advice["findings"] = issue["findings"]
+    advice = _advice(issue, target, task["head"], answer["summary"])
     if target == role:
         # This is another attempt at the same role, not an advance. A blocked
         # review cannot approve itself or change the independent tests.
-        project_repairs.charge(engine.policy, task, target)
-        if "causes" in issue:
-            advice.update(repair_target=target, repair_counter=project_repairs.counter(engine.policy, target))
+        if not issue.get("resume_repair"):
+            counter = project_repairs.charge(engine.policy, task, target)
+            if "causes" in issue:
+                advice.update(repair_target=target, repair_counter=counter)
         task["feedback"].append(advice)
     else:
         if returning is not engine.state:
@@ -489,8 +611,4 @@ def decide(engine):
             task.get("memory", {}).pop("tester", None)
             task["role_results"].pop("tester", None)
         repair(engine, target, advice)
-    task["role_results"].pop(role, None)
-    for key in ("context_rounds", "context_activity", "search_results", "external_facts"):
-        task.pop(key, None)
-    task["requested_files"] = reads
-    task.get("memory", {}).pop(target, None)
+    _reset_context(task, role, target, reads)

@@ -7,7 +7,7 @@ from .change_review import MAX_PATCH, REVIEW_ROLES
 from .contracts import ROLE_SCHEMAS
 from .io import canonical
 from .project import TOKEN_ALLOWANCES
-from .project_capacity import capacity
+from .project_capacity import capacity, observed_cost
 from .project_consult import CONSULT_BYTES, recovery_routes
 from .project_context import PLAN_SEED_BYTES, downstream_roles, reserve_request
 from .project_test_sources import SEED_BYTES
@@ -93,6 +93,12 @@ def _forecast(state, roles, overhead, output, estimate):
         size = len(canonical(minimum))
         # Frozen tests are inside the source window, not additional to it.
         fixed = sum(len(row["content"].encode()) for row in minimum["input"].get("sources", {}).values())
+        issue = frame.get("consultation") or {}
+        retry = role == "developer" and issue.get("retry_bytes")
+        if retry:
+            # The known retry already includes the current patch and editable regions.
+            size = max(size, issue["retry_bytes"])
+            fixed = MAX_PATCH + issue["retry_region_bytes"]
         followup = max(0, _context_bytes(state, role, followup=True) - fixed)
         active_lookup = not rows and (frame.get("context_rounds") or frame.get("requested_files"))
         window = followup if active_lookup else max(0, _context_bytes(state, role) - fixed)
@@ -100,7 +106,7 @@ def _forecast(state, roles, overhead, output, estimate):
             window = min(window, CONSULT_BYTES)
         rows.append(_Cost(role, admission_estimate(size, overhead, output),
                           admission_estimate(size + window, overhead, output),
-                          0 if consultation else admission_estimate(size + followup, overhead, output)))
+                          0 if consultation or retry else admission_estimate(size + followup, overhead, output)))
     quote = _next_request(state, estimate, sum(row.base for row in rows[1:]))
     if quote is not None:
         rows[0] = replace(rows[0], base=quote, context=quote)
@@ -178,6 +184,8 @@ def _show_contingency(state, budget, rows, base, context):
           "| context plus recovery", max(context, base + room.delivery_margin) + room.extra_tokens)
     print("Protected from optional lookups at base | calls", room.protected_calls,
           "| estimated tokens", room.protected_tokens, "| no charge or guarantee")
+    if room.repair_lookup:
+        print("Includes one developer repair lookup | estimated tokens", room.repair_lookup)
     if room.short_tokens or room.short_calls or room.short_roles:
         print("Full recovery target short at base | tokens", room.short_tokens, "| calls", room.short_calls,
               "| role limits", ", ".join(room.short_roles) or "-")
@@ -251,5 +259,49 @@ def print_run_forecast(policy, goal, plan):
     _print_forecast({"policy": policy, "goal": goal}, item["roles"])
 
 
+def _replan_quote(state, budget):
+    """Project the actual retirement path, independently of the failed request."""
+    from .planning import replan_roles
+
+    task = state.get("task") or {}
+    # Only independently bound obligations survive the new attempt. A failed
+    # lookup, proposed edits, pending chief route or diagnostic do not transfer.
+    carried = {key: task[key] for key in ("frozen_tests", "supplement", "check_boundaries", "risk")
+               if key in task}
+    fresh = dict(state, task=carried or None, discovery=None, diagnostic=None)
+    roles = replan_roles(state)
+    settings = state["policy"]["limits"]["tokens"]
+    rows = _forecast(fresh, roles, budget["calibrated_overhead"], settings["output_reserve"], None)
+    base = sum(row.base for row in rows)
+    measured = sum(observed_cost(row.role, row.base, budget["by_role"]) for row in rows)
+    context = sum(row.context for row in rows)
+    available = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+    print("Owner replan | fresh attempt | minimum calls", len(rows), "| available", available)
+    print("  " + " -> ".join(roles))
+    print("  Additional tokens | base", base, "| observed role costs", measured, "| with context", context)
+    print("  Total with prior charges | base", base + budget["charged"], "| with context", context + budget["charged"])
+    warning = _shortfall(state, rows, budget)
+    if warning:
+        print("Replan constraint |", warning)
+    elif available == len(rows):
+        print("Replan leaves no spare calls for lookups or repairs.")
+    if base > budget["remaining"]:
+        print("Replan short at base by", base - budget["remaining"], "tokens.")
+    elif measured > budget["remaining"] or context > budget["remaining"]:
+        print("Replan may exceed the token limit. No quota or capacity is guaranteed.")
+    return context + budget["charged"]
+
+
 def print_remaining_forecast(state, budget, estimate):
-    return _print_forecast(state, remaining_roles(state), budget, estimate)
+    held = (state.get("status") == "FAILED" and not state.get("pending")
+            and state["policy"].get("project_workflow", {}).get("autonomous_repair") == "v1")
+    if held:
+        print("Current candidate | hypothetical continuation only. Raising the limit does not resume a failed run.")
+    total = _print_forecast(state, remaining_roles(state), budget, estimate)
+    if held:
+        from .recovery import can_replan
+        if can_replan(state):
+            total = _replan_quote(state, budget)
+        else:
+            print("Owner replan unavailable for this run.")
+    return total

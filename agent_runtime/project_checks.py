@@ -106,13 +106,15 @@ def can_extend(policy, task):
             and _next_path(policy, task.get("frozen_tests")) is not None)
 
 
-def request_extension(policy, task, reason, criteria):
+def request_extension(policy, task, reason, criteria, *, guard_repairs=None):
     if not can_extend(policy, task):
         raise Closed("Independent coverage gap remains. Frozen tests cannot be replaced.")
     # Every old module and binding must survive. No passing result transfers
     # to the next candidate, where the entire suite executes again.
     task["supplement"] = {"frozen_hash": fingerprint(task["frozen_tests"]),
                           "reason": reason[:2000], "criteria": sorted(set(criteria))}
+    if guard_repairs and policy["project_workflow"].get("autonomous_repair") == "v1":
+        task["supplement"]["guard_repairs"] = guard_repairs
     task.get("memory", {}).pop("tester", None)
     task.get("role_results", {}).pop("tester", None)
 
@@ -144,7 +146,17 @@ def supplement_goal(policy, goal, task=None):
 def add_contract(state, payload):
     policy, phase = state["policy"], payload["phase"]
     if phase == "developer" and policy.get("project_workflow", {}).get("evidence_review"):
-        payload.setdefault("retrieval", {})["evidence_review"] = "v1"
+        retrieval = payload.setdefault("retrieval", {})
+        retrieval["evidence_review"] = "v1"
+        task = state.get("task") or {}
+        if policy["project_workflow"].get("autonomous_repair") == "v1" and task.get("supplement"):
+            retrieval["supplemental_tests"] = "tester"
+            last = (task.get("consultations") or [{}])[-1]
+            if (last.get("resume_repair") and last.get("target") == phase
+                    and last["turn"] == task["turn"] and last["head"] == task["head"]):
+                # The chief has already selected any read-only evidence for
+                # this retry. Do not start another sequence of lookups.
+                retrieval.update(context_followups_remaining=0, lookup_limit="chief")
     if not enabled(policy) or phase not in CHECK_ROLES:
         return
     task = state.get("task") or {}
@@ -187,6 +199,9 @@ def add_contract(state, payload):
                 check["revision_variants"] = list(_variants(policy, "revision"))
             if "unfixed_head" in extra:
                 check["unfixed_head"] = extra["unfixed_head"]
+            if extra.get("guard_repairs"):
+                check["isolate_guards"] = [{k: row[k] for k in ("path", "line", "call_line") if k in row}
+                                           for row in extra["guard_repairs"]]
             payload["goal"] = supplement_goal(policy, payload["goal"], task)
             payload["retrieval"]["require_new_regression"] = False
     elif phase in REVIEW_ROLES:
@@ -241,6 +256,12 @@ def _tester_instructions(check, *, correcting=False):
                  "this module. Never edit production or bind old methods. Bindings may be empty when all new "
                  "methods are generated. Derive tests independently from owner criteria and the reported gap. "
                  "Leave acceptance_evidence empty. On the final turn propose tests or explain the blocker.")
+        if check.get("isolate_guards"):
+            text += (" For every isolate_guards location on the reviewed source, add a bound test that "
+                     "fails when only that rejection is removed. Match any call_line precisely. Use "
+                     "guard_targets for current lines after edits. Start with a valid control and "
+                     "vary only the targeted relationship. Cover additional cases in neighbor or "
+                     "separate new bound methods. Keep the revision probe focused on any source defect.")
     else:
         text += " Also supply ordinary positive test methods and their bindings separately."
     text += (" Each probe supplies criterion_id, kind, base_failures and a unique top-level helper name "
@@ -314,10 +335,23 @@ def _tester_instructions(check, *, correcting=False):
 
 def instructions(payload):
     check = payload.get("retrieval", {}).get("independent_checks")
+    if payload.get("retrieval", {}).get("architect_consultation", {}).get("issue", {}).get("resume_repair"):
+        return ("\nIf a tracked definition could resolve this blocker within the current edit regions, "
+                "return ready with the smallest relevant paths or excerpts in requested_files. The developer "
+                "gets one retry and must check the actual content. Inventory names are navigation hints only. "
+                "The independent tester owns supplemental tests.")
     if payload.get("retrieval", {}).get("evidence_review") and payload["phase"] == "developer":
-        return ("\nApply each invariant to every relevant path, including partial records without "
+        text = ("\nApply each invariant to every relevant path, including partial records without "
                 "backing data. Verify ownership, link consistency, discriminators, nested shape and "
                 "printable metadata against real contracts before use. Preserve valid historical inputs.")
+        if payload["retrieval"].get("supplemental_tests") == "tester":
+            text += (" Fix production code only. The independent tester will add the requested regression "
+                     "checks in a separate module. Leave frozen tests unchanged. Their immutability does "
+                     "not block the source correction.")
+        if "patch_parts" in payload["retrieval"].get("change_review", {}):
+            text += (" Read patch_parts in order using patch_encoding and the supplied editable_regions. "
+                     "Block on missing evidence.")
+        return text
     if not check:
         return ""
     text = ("\nClassify the changed behavior in data_boundary. Use stored for historical or persisted "
@@ -372,6 +406,11 @@ def instructions(payload):
                      "on ready. Use covered only with an exact "
                      "bound test_id and a concrete reason the behavior is protected. Otherwise use gap, "
                      "test_id='' and describe the missing observable case. Group related faults now.")
+            if any(row.get("repair_module") and row["status"] != "detected" for row in guards):
+                text += (" For unresolved repair_module entries use gap unless another check necessarily "
+                         "enforces the same public behavior or a replacement implements it. In that case "
+                         "use equivalent, cite a bound test in that module and explain the enforcing path. "
+                         "prior_location marks an earlier site that could not be matched on this revision.")
         if any(row.get("variant") == "neighbor" for row in check.get("observed", [])):
             text += (" Verify revision and neighbor exercise distinct inputs against the reported flaw. "
                      "Missing features on the original base alone cannot demonstrate a later repair.")
@@ -628,7 +667,7 @@ def route_gap(engine, output, blocking):
             scope = "independent test" if target == "tester" else "production"
             raise Closed(f"Independent coverage gap remains and the {scope} repair budget is exhausted.")
         raise Closed("Independent coverage gap remains and the repair budget is exhausted.")
-    request_extension(engine.policy, task, reason, affected)
+    request_extension(engine.policy, task, reason, affected, guard_repairs=output.get("guard_repairs"))
     if reproduce and paired:
         task["supplement"]["unfixed_head"] = task["head"]
     return target

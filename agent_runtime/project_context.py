@@ -18,6 +18,19 @@ PLAN_SEED_FILES = 6
 PLAN_SEED_BYTES = 48_000
 TEST_ROLES = {"test_design", "tester"}
 
+# Only controller-produced codes may appear in public context reports.
+LOOKUP_LIMITS = {
+    "rounds": "role round limit",
+    "chief": "single return with chief guidance",
+    "stalled": "no further retrieval progress",
+    "synthesis": "requested evidence already supplied",
+    "calls": "remaining calls needed for delivery",
+    "capacity": "calls protected for recovery",
+    "measured": "observed delivery or recovery costs",
+    "tokens": "remaining tokens needed for delivery",
+    "role": "role token limit",
+}
+
 
 def is_project(state, *, allow_legacy=False):
     """Match the indexed single-goal profile used by agentctl init."""
@@ -307,13 +320,20 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if economy:
         retrieval["delivery_economy"] = "v1"
 
-    def limit_followups(count):
-        retrieval[key] = min(retrieval[key], max(0, count))
+    autonomous = economy and workflow.get("autonomous_repair") == "v1"
+
+    def limit_followups(count, reason="rounds"):
+        previous_count = retrieval[key]
+        retrieval[key] = min(previous_count, max(0, count))
+        if autonomous and (retrieval[key] < previous_count or (not previous_count and "lookup_limit" not in retrieval)):
+            retrieval["lookup_limit"] = reason
         if phase in TEST_ROLES:
             retrieval["final_test_turn"] = retrieval[key] == 0
         elif phase == "architect":
             retrieval["final_architect_turn"] = retrieval[key] == 0
 
+    if autonomous:
+        limit_followups(retrieval[key])
     frame = engine.task or state.get("discovery") or {}
     from .project_windows import developer_window, synthesis_ready
     bounded = economy and developer_window(engine.policy, frame, phase)
@@ -321,11 +341,11 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             and lookup_stalled(frame, previous, payload["sources"], economy=economy,
                                repo=engine.repo if bounded else None)):
         retrieval["stalled"] = True
-        limit_followups(0)
+        limit_followups(0, "stalled")
     elif (bounded and previous and not payload.get("omitted_paths") and retrieval.get("editable_regions")
           and synthesis_ready(frame, previous, payload["sources"])):
         retrieval["synthesis_turn"] = True
-        limit_followups(0)
+        limit_followups(0, "synthesis")
     retrieval["guidance"] = (
         "Use supplied content first. Inventory, omissions and prior hashes are not file contents. "
         "Batch essential lookups in one request. Do not repeat unchanged requests or ask for test execution. "
@@ -333,6 +353,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     )
     limits = engine.policy["limits"]
     optional = {}
+    repair_evidence = False
     if (economy and workflow.get("evidence_review") == "v1" and not previous
             and phase in {"reviewer", "architect_accept"} and original_sources):
         from .project_navigation import named_dependency
@@ -349,6 +370,10 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         from .project_handoff import shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
         optional = shared_sources(engine, payload)
+        if autonomous and phase == "developer" and not previous and frame.get("repairs") and not optional:
+            from .project_repair_sources import repair_sources
+            optional = repair_sources(engine, payload)
+            repair_evidence = bool(optional)
     if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
             limits["context_bytes"] + 200_000):
         optional = {}
@@ -363,7 +388,12 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         accepted = {q: row for q, row in optional.items() if q in original["sources"]}
         if not economy:
             payload["sources"].update(accepted)
-        limit_followups(saved)
+        reason = original["retrieval"].get("lookup_limit", "rounds")
+        if not isinstance(reason, str) or reason not in LOOKUP_LIMITS:
+            raise Closed("Invalid pending context limit reason.")
+        limit_followups(saved, reason)
+        if autonomous and "lookup_limit" in original["retrieval"]:
+            retrieval["lookup_limit"] = reason
         if "delivery_compaction" in original["retrieval"]:
             from .project_compaction import restore
             restore(engine, payload, previous, original_sources, original["retrieval"]["delivery_compaction"])
@@ -377,7 +407,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         raise Closed(f"Insufficient model calls for {phase} and the remaining route. "
                      f"Need {1 + reserved}, remaining {limits['model_calls'] - state['model_calls']}.",
                      code="MODEL_BUDGET_EXHAUSTED")
-    limit_followups(spare)
+    limit_followups(spare, "calls")
     # A final planning turn must see complete edit targets. Decide the
     # allowance first on planner follow-ups, both here and during replay.
     ledger = engine.store.token_budget
@@ -386,7 +416,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         if ledger is None:
             room = capacity(state, None, [(role, 0) for role in [phase, *later]])
             if room:
-                limit_followups(room.optional_calls)
+                limit_followups(room.optional_calls, "capacity")
     deferred = economy and phase == "architect" and bool(previous) and ledger is not None
     if economy and not deferred:
         # Price the reduced envelope first. A cheaper deterministic view may
@@ -416,18 +446,24 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if economy:
         room = capacity(state, report, [(phase, current), *floors])
         if room:
-            limit_followups(room.optional_calls)
+            limit_followups(room.optional_calls, "capacity")
             discretionary = min(discretionary, current + room.optional_tokens)
+    # Prioritize the disputed field in this dispatch over a hypothetical
+    # future cycle. Always respect actual caps and measured delivery costs.
+    allowance = discretionary
+    if repair_evidence and room:
+        allowance = min(available, remaining - reserve - room.delivery_margin)
     # Never displace a required role or use up the last affordable lookup.
-    turns = 2 if retrieval[key] and 2 * current <= discretionary else 1
+    turns = 2 if not repair_evidence and retrieval[key] and 2 * current <= discretionary else 1
     for query, source in optional.items():
         candidate = {**payload, "effect_id": "0" * 64, "sources": {**payload["sources"], query: source}}
         cost = ledger.estimate(provider_request(candidate))
-        if turns * cost > discretionary:
+        if turns * cost > allowance:
             break
         payload["sources"][query] = source
         current = cost
-    limit_followups(discretionary // current - 1)
+    reason = "role" if cap and available == cap["remaining"] else "tokens"
+    limit_followups(discretionary // current - 1, "measured" if discretionary < available else reason)
     adaptive = workflow.get("quality_control") == "v2"
     if adaptive or retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
         # The final schema is narrower. Apply both guards to the actual request.

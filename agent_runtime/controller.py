@@ -161,17 +161,12 @@ class Controller:
             if discard:
                 discard()
 
-    def model(self, phase, task, extra=None):
+    def model_payload(self, phase, task, previous, extra=None):
+        """Build and price the request without preparing, reserving or dispatching it."""
         limits = self.policy["limits"]
-        if "context_retrieval" in task:
-            resolve_context(self, task, phase)
-            return None
         rounds_left = limits["context_rounds"] - task.get("context_rounds", 0)
         if rounds_left <= 0:
             raise context_limit(task, limits, "Context/protocol round budget exhausted")
-        revision = context_revision(task, self.state["policy_hash"])
-        memory = task.setdefault("memory", {})
-        previous = context_view(memory, phase, revision)
         required = task.get("context", [])
         project = is_project(self.state)
         quality = project and self.policy["project_workflow"].get("quality_control") == "v2"
@@ -280,6 +275,18 @@ class Controller:
             protect_delivery(self, payload, previous, original_sources=original_sources)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")
+        return payload
+
+    def model(self, phase, task, extra=None):
+        limits = self.policy["limits"]
+        if "context_retrieval" in task:
+            resolve_context(self, task, phase)
+            return None
+        revision = context_revision(task, self.state["policy_hash"])
+        memory = task.setdefault("memory", {})
+        previous = context_view(memory, phase, revision)
+        project = is_project(self.state)
+        payload = self.model_payload(phase, task, previous, extra)
         result = self.dispatch_model(payload)
         task["turn"] = task.get("turn", 0) + 1
         final_plan = payload["retrieval"].get("final_architect_turn")

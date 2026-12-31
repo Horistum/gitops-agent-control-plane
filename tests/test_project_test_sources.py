@@ -134,3 +134,19 @@ class TestSources(unittest.TestCase):
         self.assertEqual(self.paths(), ["tests/test_base.py"])
         self.policy["limits"]["context_bytes"] = 50
         self.assertEqual(self.paths(), [])
+
+    def test_design_excerpt_never_displaces_a_second_fixture_when_the_full_file_fits(self):
+        self.select("test_history.py", "test_z*.py")
+        self.policy.update(project_workflow=dict(autonomous_repair="v1"))
+        first, second = "tests/test_history.py", "tests/test_z.py"
+        excerpt = first + "#L1-L40"
+        base = self.task["base"] = self.commit({first: "# example\n"*1500, second: "# tests\n"*1100})
+        self.task.update(risk="medium", role_results=dict(test_design=dict(
+            verdict="ready", base=base, head=base, spec_hash="item")))
+        prior = self.repo.context(base, [first, excerpt, second], 30000)
+        self.task["memory"] = dict(test_design=context_checkpoint(
+            {}, revision=context_revision(self.task, "authority"), phase="test_design",
+            summary="", sources=prior, requests={}, facts={}))
+        self.assertEqual(self.paths(), [first, second])
+        self.policy["limits"]["context_bytes"] = 1000
+        self.assertEqual(self.paths(), [excerpt])

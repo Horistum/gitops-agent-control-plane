@@ -117,7 +117,10 @@ def response_schema(payload):
             guards = check.get("guard_checks", [])
             pending = [row["id"] for row in guards if row["status"] != "detected"]
             if pending:
-                fields["guard_assessments"] = array(obj({"id": enum(*pending), "status": enum("gap", "covered"),
+                statuses = ["gap", "covered"]
+                if any(row.get("repair_module") and row["id"] in pending for row in guards):
+                    statuses.append("equivalent")
+                fields["guard_assessments"] = array(obj({"id": enum(*pending), "status": enum(*statuses),
                     "test_id": text(500), "reason": text(500, 1)}), len(pending))
     final = ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
              or (phase == "architect" and retrieval.get("final_architect_turn")))

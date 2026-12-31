@@ -27,6 +27,7 @@ class Capacity:
     test_repairs: int = 0
     initial_correction: bool = False
     delivery_margin: int = 0
+    repair_lookup: int = 0
 
 
 def _repair_work(state, roles):
@@ -85,6 +86,18 @@ def recovery_estimate(minimum, row):
     return max(minimum, (row["charged"] + billed - 1) // billed) if billed else minimum
 
 
+def observed_cost(role, minimum, balances):
+    """Use a prior review for unobserved acceptance of the same candidate.
+
+    All review roles receive the patch and independent evidence. A measured
+    cost for this specific role always supersedes the proxy.
+    """
+    row = balances.get(role, {})
+    if role in REVIEW_ROLES and row.get("reserved", 0) <= row.get("not_dispatched", 0):
+        row = balances.get("reviewer", {})
+    return recovery_estimate(minimum, row)
+
+
 def capacity(state, budget, roles):
     """Read-only optional headroom for (role, quote) pairs including this request.
 
@@ -115,7 +128,7 @@ def capacity(state, budget, roles):
         # protect the measured cost of finishing a repair through acceptance.
         # No additional ledger entry and no hard stop on a historical mean.
         if index and automatic:
-            cost = recovery_estimate(cost, balances.get(role, {}))
+            cost = observed_cost(role, cost, balances)
         planned[role] += cost
     caps = {role: (balances[role]["remaining"] if budget else cap)
             for role, cap in settings.get("limits", {}).items()}
@@ -157,6 +170,14 @@ def capacity(state, budget, roles):
     # A hypothetical consultation alone cannot deliver a repair.
     chief = bool(advice)
     target_calls, target_tokens, room, cap_room = headroom(repairs + tests, tests, chief, primary)
+    reserve_lookup = automatic and repairs and roles[0][0] in {"test_design", "tester", *REVIEW_ROLES}
+    if reserve_lookup:
+        target_calls += 1
+        target_tokens += cycle["developer"]
+        if room is not None:
+            room -= cycle["developer"]
+        if "developer" in cap_room:
+            cap_room["developer"] -= cycle["developer"]
     short_calls = max(0, target_calls - calls)
     short_tokens = max(0, -(room or 0))
     short_roles = tuple(sorted(role for role, balance in cap_room.items() if balance < 0))
@@ -171,15 +192,22 @@ def capacity(state, budget, roles):
     # not starve planning by protecting twice as many hypothetical returns.
     # Prefer the costlier source route, then a smaller tester-only return.
     horizon = min(repairs + tests, limits["repairs"])
+    # An active production fix has already been charged to the repair
+    # allowance. Prefer one affordable dependency read to a hypothetical
+    # later repair, but never borrow from the actual return route.
+    active = (automatic and roles[0][0] == "developer" and task.get("repairs")
+              and task.get("supplement") and not task.get("context_rounds")
+              and not task.get("requested_files"))
+    first_repair_read = bool(active and fits(headroom(0, 0, False), lookup=True))
     windows = ((count, proof_only) for count in range(horizon, -1, -1)
                for proof_only in range(max(0, count - repairs), min(tests, count) + 1))
     for count, proof_only in windows:
         protected = headroom(count, proof_only, False)
-        if fits(protected):
+        if fits(protected, lookup=first_repair_read):
             break
     # Preserve the first planning lookup ahead of contingent work. A test
     # correction that can save the whole suite takes priority over advice.
-    first_read = (roles[0][0] == "architect" and not task.get("context_rounds")
+    first_read = first_repair_read or (roles[0][0] == "architect" and not task.get("context_rounds")
                   and fits(protected, lookup=True))
     initial = primary and fits(headroom(count, proof_only, False, True), lookup=first_read)
     if initial:
@@ -192,13 +220,31 @@ def capacity(state, budget, roles):
             protected = with_advice
     protected_calls, protected_tokens, room, cap_room = protected
     spare = max(0, calls - protected_calls)
+    window_calls = horizon * len(work) - max(0, horizon - repairs) + int(chief) + int(primary)
+    # Protect one developer evidence turn before speculative repeat lookups.
+    # This is an allocation within discretionary space, never a ledger entry.
+    # Subtract from global headroom before applying the requesting role's cap.
+    lookup = 0
+    if reserve_lookup and count > proof_only and spare:
+        price = cycle["developer"]
+        first_design = roles[0][0] == "test_design" and not task.get("context_rounds")
+        if (cap_room.get("developer", price) >= price
+                and (not first_design or spare > 1)
+                and (room is None or room >= price + (roles[0][1] if first_design else 0))):
+            lookup = price
+            protected_tokens += price
+            protected_calls += 1
+            window_calls += 1
+            spare -= 1
+            if room is not None:
+                room -= price
     if automatic and any(balance < 0 for balance in cap_room.values()):
         # A later role already lacks its observed allowance. Leave the hard
         # decision to actual admission and stop offering optional reads.
         room = 0
     elif roles[0][0] in cap_room:
-        room = min(room, cap_room[roles[0][0]])
-    window_calls = horizon * len(work) - max(0, horizon - repairs) + int(chief) + int(primary)
+        limit = cap_room[roles[0][0]]
+        room = limit if room is None else min(room, limit)
     return Capacity(repairs, chief, target_calls, target_tokens, protected_calls, protected_tokens,
                     short_calls, short_tokens, short_roles, min(1, spare) if protected_calls < window_calls else spare,
-                    None if room is None else max(0, room), tests, primary, margin)
+                    None if room is None else max(0, room), tests, primary, margin, lookup)

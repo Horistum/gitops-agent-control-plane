@@ -100,9 +100,11 @@ def _next(state, decision, actions, root, *, supervised=False):
         return "  |  ".join(filter(None, options))
     commands = []
     phase = (state.get("task") or {}).get("resume_phase")
-    if phase in {"architect", "test_design", "tester"}:
+    failed = state["status"] == "FAILED" and autonomous(state["policy"]) and not state.get("pending")
+    if phase in {"architect", "test_design", "tester"} or (failed and phase in {"developer", "chief_plan"}):
         commands.append("agentctl context --role " + phase)
-    if "tokens" in state["policy"]["limits"] and code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"}:
+    if "tokens" in state["policy"]["limits"] and (
+            code in {"TOKEN_BUDGET_EXHAUSTED", "MODEL_OUTCOME_UNKNOWN"} or (failed and "replan" in enabled)):
         commands.append("agentctl budget")
     rate_limit = (decision["diagnostic"] or {}).get("details", {}).get("category") == "RATE_LIMIT"
     if "retry-effect" in enabled and rate_limit and state["policy"]["reasoning"]["kind"] == "codex":
@@ -231,6 +233,11 @@ def print_status(root, *, historical=False, limits=None):
         counts = {name: sum(row["status"] == name for row in checks)
                   for name in ("detected", "survived", "inconclusive")}
         rows.append(("Guard checks", " | ".join(f"{key} {count}" for key, count in counts.items())))
+        if (task.get("frozen_tests") or {}).get("guard_repairs") and task.get("phase") != "independent_verify":
+            from .project_evidence import report as guard_report
+            unmatched = sum(1 for row in guard_report(task) if row.get("prior_location"))
+            if unmatched:
+                rows.append(("Prior guard sites", f"{unmatched} unmatched | see independent assessments"))
     if task and task.get("consultation"):
         rows.append(("Chief architect", "consulting for " + task["consultation"]["role"]))
     if task and task.get("consultations"):

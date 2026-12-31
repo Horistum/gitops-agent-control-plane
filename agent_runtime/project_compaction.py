@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from .git import EXCERPT
 from .io import Closed, canonical
-from .project_focus import focus_sources
-from .project_repairs import repaired, separate
+from .project_focus import design_repeats, focus_sources
+from .project_repairs import autonomous, repaired, separate
 
 
 def _file(query):
@@ -49,6 +49,11 @@ def _optional(engine, payload, previous):
             pinned.update(engine.policy["allowed_paths"])
         elif phase in {"tester", "test_design"}:
             # A fresh session still needs a working fixture alongside its lookup.
+            if phase == "test_design":
+                design_repeats(engine, payload, previous)
+                if "design_excerpts" in payload["retrieval"]:
+                    from .project_handoff import design_dependency
+                    dependencies = design_dependency(engine, previous, sources)
             pinned.update(_file(q) for q in sources if _file(q).rsplit("/", 1)[-1].startswith("test_"))
     pinned.update(engine.policy["test_paths"])
     pinned.update(task.get("working_set", []))
@@ -60,7 +65,7 @@ def _optional(engine, payload, previous):
             del sources[q]
         payload["omitted_paths"] = list(dict.fromkeys(payload.get("omitted_paths", []) + removed))
         payload["memory"] = compact_memory(previous, sources)
-    elif "planning_excerpts" in payload["retrieval"]:
+    elif "planning_excerpts" in payload["retrieval"] or "design_excerpts" in payload["retrieval"]:
         payload["memory"] = compact_memory(previous, sources)
 
 
@@ -87,7 +92,9 @@ def compact(engine, payload, previous, original_sources):
                                  "Check the complete patch and all tests. Block if evidence is missing.")
     elif phase != "reviewer":
         _optional(engine, candidate, previous)
-    if (phase in {"tester", "reviewer", "architect_accept"} and separate(engine.policy)
+    repair = (phase == "developer" and autonomous(engine.policy) and task.get("repairs")
+              and not task.get("revision_hunks") and retrieval.get("editable_regions"))
+    if ((phase in {"tester", "reviewer", "architect_accept"} or repair) and separate(engine.policy)
             and engine.policy["reasoning"]["kind"] == "codex" and engine.policy["reasoning"].get("worker") is None):
         from .project_patch_view import share_additions
         share_additions(task, candidate)

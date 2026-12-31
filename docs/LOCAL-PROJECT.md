@@ -213,6 +213,10 @@ The `Repeat %` column gives the repeated share of prepared source bytes.
 `Lookup tokens` sums reported input and output on calls that returned
 `need_context`. It excludes the cost of the later reply that did the work.
 Zero lookups cost zero. A missing counter on a lookup remains unknown.
+The summary adds the reported costs across the selected roles under
+`All lookup tokens`. On new autonomous runs the detailed view also shows
+the last constraint that reduced a role's lookup allowance. See
+`lookup_limit` in JSON. A zero allowance still permits an answer or a block.
 Each detailed lookup shows its own reported cost and the new source bytes,
 blank line bytes and search hits delivered in the next confirmed round.
 An interrupted call, role switch or missing adjacent round leaves
@@ -296,7 +300,22 @@ The first review can trigger `systemic_finding` for stored or external data.
 It requires at least two distinct medium correctness or security findings
 and a test or evidence gap. Repeating the same wording does not qualify.
 The chief considers the common invariant and related cases in one referral.
-High and critical findings retain their existing escalation rules.
+High and critical findings stay on the owner approval record after a repair.
+On a new autonomous project, a blocked reviewer can refer an in-scope
+defect to the chief for a production repair with fresh independent checks.
+A pure testing gap goes to the tester. A chief decision cannot clear the
+finding by repeating the review.
+
+If the developer blocks while correcting a reviewed defect, the chief can
+identify a needed contract and return the same correction to that developer
+once. This works even on the last production repair. The controller checks
+the candidate, planned regions, remaining proof obligations and frozen test
+identity before reusing the repair. The cost check includes the known
+edit regions and patch before consulting. Additional selected files and
+the final advice can raise the actual cost. Advice and the return each
+consume a model call. The developer gets no new chain of lookups. The tester alone
+can add a separate module. A changed scope, exceeded risk ceiling, missing
+approval or uncertain provider outcome still requires the usual decision.
 The tester should vary one property at a time. For nested evidence, keep
 the outer record internally consistent while exercising an invalid child.
 Pair it with a compatible positive case. A mismatched outer identity alone
@@ -322,8 +341,11 @@ The controller identifies repeats by an identical guard trial or matching
 finding kind and whitespace-normalized description. A shared acceptance
 criterion alone is insufficient. New findings with a clear remedy can go
 directly to the appropriate role. A blocked reviewer reporting an explicit
-guard gap still needs independent evidence. Continuing consumes a repair
-and counts against the existing
+guard gap still needs independent evidence. A new correction spends a
+repair. Returning to the same charged developer correction does not
+spend another. A tester blocked solely on a serious evidence or testing
+issue can receive guidance to complete its own proposal. It cannot
+dismiss a production finding. All calls count against the existing
 call and token limits. The consultation cannot approve the plan, replace
 a required review, enlarge the budget, override an owner-selected hunk,
 authorize a high-risk plan or retry a call of unknown outcome.
@@ -457,6 +479,20 @@ the controller requests independent evidence within the test repair allowance.
 An unresolved gap still blocks approval. Inspect the reasons in `agentctl diff`.
 The sample does not cover every expression or path. It grants no approval.
 
+For disputed guards, autonomous projects retain the predicate and caller
+identities through supplements. These checks take priority within the same
+eight-trial limit. A detection requires a failing bound assertion from the
+requested supplement. If the suite still passes with a rejection removed,
+the controller can return the missed cases directly to the tester once
+within the remaining limits. It prices the actual tester request and
+the remaining review route before discarding the current review evidence.
+This saves an intermediate model review.
+The complete suite and the independent final reviews are still required.
+Moved guards can be matched on their syntax. Ambiguous or replaced guards
+remain inconclusive. An unresolved repair requires a fresh gap or an
+explicit `equivalent` assessment from each reviewer with a reason and a
+bound test from that supplement. Inspect those reasons before approval.
+
 ### Reducing repeated context
 
 Overlapping line ranges are packed once per request. A follow-up can reopen
@@ -502,6 +538,17 @@ code at edit sites. The controller reads the same Git revision again and
 checks the observations against the completed plan. It shares no planning
 conversation or past approval. Optional reads yield to explicit requests,
 source limits and the delivery reserve. An excerpt never grants edit rights.
+
+On repeated design reads of the same Python revision, the controller can
+focus previously observed files on planned sites and local dependencies.
+It retains fixture setup, helpers, an example per class and an index of
+omitted methods. Explicitly requested files remain available in full
+within the normal source limits. This never prunes the suite that executes.
+For an in-scope developer repair it can also find short candidate examples
+of a disputed field in nearby production modules. Those excerpts are
+navigation aids. A producer or consumer alone cannot prove a complete
+contract. Duplicate patch additions can refer to the current editable
+region by ID and exact line range when all its bytes match.
 
 On ordinary low and medium risk work the tester and accepting architect
 may receive excerpts of large modified Python modules. The controller

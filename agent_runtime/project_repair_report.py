@@ -4,6 +4,7 @@ from .contracts import ROLE_SCHEMAS
 
 _COUNTERS = {"baseline_repairs": "initial tests", "test_repairs": "independent tests", "repairs": "production"}
 _REASONS = {"anchor": "plan anchor rejected", "test_binding": "invalid test proposal",
+            "guard_survived": "added tests missed an isolated rejection",
             "revision_not_reproduced": "new assertions failed to isolate the original defect",
             "coverage": "coverage review", "revision": "owner correction", "chief_guidance": "chief advice"}
 _PHASES = set(ROLE_SCHEMAS) | {"owner", "independent_baseline", "independent_verify", "verify", "ci"}
