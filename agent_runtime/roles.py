@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from control_plane_core import (CoreError, evidence_status_valid, fingerprint,
                                 repair_target, test_criteria, validate_bindings)
-from . import project_checks, project_repairs
+from . import project_checks, project_repairs, project_test_correction
 from .change_review import REVIEW_ROLES
 from .contracts import criteria
 from .io import Closed
@@ -18,7 +18,13 @@ def repair(engine, target, feedback):
     task = engine.task
     if task.get("merge_sha"):
         raise Closed("Merged candidate requires explicit remediation authority")
-    project_repairs.charge(engine.policy, task, target)
+    initial = ((feedback.get("phase") == "tester" and feedback.get("kind") == "test_binding")
+               or (feedback.get("phase") == "independent_baseline" and "test_mismatch" in feedback))
+    counter = project_repairs.charge(engine.policy, task, target, initial=initial)
+    if project_repairs.autonomous(engine.policy):
+        feedback = dict(feedback, repair_target=target, repair_counter=counter)
+        if counter != "baseline_repairs":
+            task.pop("test_correction", None)
     task["feedback"].append(feedback)
     transition(engine, {"kind": "repair", "target": target})
 
@@ -120,7 +126,7 @@ def role_step(engine):
                      code="RISK_CEILING")
     if reviewed is not None:
         from .project_evidence import review
-        output = review(reviewed, output)
+        output = review(reviewed, output, batch=project_repairs.autonomous(policy))
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]
     guarded = project_checks.enabled(policy)
     if guarded and phase in project_checks.CHECK_ROLES:
@@ -128,7 +134,8 @@ def role_step(engine):
         if boundaries.get(phase) not in {"external", "stored"}:
             boundaries[phase] = output["data_boundary"]
     if output["verdict"] == "blocked":
-        if not severe and project_consult.request(engine, phase, output["summary"]):
+        review_result = output if reviewed is not None and project_repairs.autonomous(policy) else None
+        if not severe and project_consult.request(engine, phase, output["summary"], review=review_result):
             return
         blocker = None
         reason = output["summary"]
@@ -147,8 +154,11 @@ def role_step(engine):
                 return
             target = project_checks.route_gap(engine, output, blocking)
             if target:
-                repair(engine, target, {"phase": phase, "kind": "coverage", "summary": output["summary"],
-                                        "findings": output["findings"]})
+                feedback = dict(phase=phase, kind="coverage", summary=output["summary"],
+                                findings=output["findings"])
+                if project_repairs.autonomous(policy):
+                    feedback["causes"] = project_consult.causes(task, output)
+                repair(engine, target, feedback)
                 return
     if output["verdict"] in {"fix", "replan"} or blocking:
         target = repair_target(phase, output["verdict"], output["findings"])
@@ -201,9 +211,15 @@ def role_step(engine):
     elif phase in {"developer", "tester"}:
         if phase == "tester":
             try:
+                if "corrections" in output:
+                    output = project_test_correction.apply(policy, task, output)
+                raw = output
                 if guarded:
                     output = project_checks.assemble(policy, task, criteria(engine.item()), output)
                 _check_tests(engine, output)
+                task.pop("test_correction", None)
+                if guarded and project_repairs.baseline_available(policy, task):
+                    project_test_correction.remember(policy, task, raw)
             except (Closed, CoreError) as exc:
                 if not is_project(engine.state):
                     raise

@@ -43,6 +43,8 @@ def context_limit(task, limits, message):
                "provider_protocol_errors": sum(event["kind"] == "protocol" for event in activity)}
     if "test_repairs" in task:
         details.update(test_repairs_used=task["test_repairs"], test_repair_limit=limits["repairs"])
+    if "baseline_repairs" in task:
+        details.update(baseline_repairs_used=task["baseline_repairs"], baseline_repair_limit=1)
     if activity:
         details["last_round"] = activity[-1]
     return Closed(message, code="CONTEXT_LIMIT", details=details)
@@ -135,7 +137,7 @@ def resolve_context(engine, task, phase):
     task.pop("context_retrieval")
 
 
-def _sample(rows, budget=4000):
+def _sample(rows, budget=4000, *, total=None):
     """Keep whole records in deterministic order and make omissions explicit."""
     result = []
     for row in rows:
@@ -143,19 +145,30 @@ def _sample(rows, budget=4000):
         if budget < 0:
             break
         result.append(row)
-    return {"sample": result, "total": len(rows), "omitted": len(rows) - len(result)}
+    count = len(rows) if total is None else total
+    return {"sample": result, "total": count, "omitted": count - len(result)}
 
 
-def _observation(receipt):
+def _observation(receipt, *, mismatch=None):
     junit = receipt.get("junit", {})
     summary = {k: receipt.get(k) for k in ("head", "base", "spec_hash", "passed")}
     summary["observation_hash"] = fingerprint(receipt)
     summary["junit"] = {"executed": len(junit.get("executed_identities", []))}
+    focus = None
+    if mismatch:
+        # A missing feature often fails every probe on the base. Expected
+        # assertion traces must not push the actual harness errors out of view.
+        focus = set(junit.get("error_identities", []))
+        focus.update(test for group in mismatch.values() for test in group["sample"])
+
     for key in ("failed_identities", "error_identities", "skipped_identities"):
-        summary["junit"][key] = _sample(junit.get(key, []), 1200)
+        rows = junit.get(key, [])
+        names = rows if focus is None else [name for name in rows if name in focus]
+        summary["junit"][key] = _sample(names, 1200, total=len(rows))
     details = junit.get("details", {})
+    selected = sorted(details if focus is None else details.keys() & focus)
     summary["junit"]["details"] = _sample(
-        [{"id": name, "detail": details[name][-500:]} for name in sorted(details)], 2400)
+        [{"id": name, "detail": details[name][-500:]} for name in selected], 2400, total=len(details))
     commands = receipt.get("commands", [])
     summary["exit_codes"] = [c["exit_code"] for c in commands]
     summary["command_failures"] = _sample([
@@ -179,7 +192,9 @@ def _feedback(row, phase):
         if row.get(key):
             out[key] = row[key][:1200]
     if "observation" in row:
-        out["observation"] = _observation(row["observation"])
+        mismatch = (row["test_mismatch"] if phase == "tester" and row.get("kind") == "baseline_mismatch"
+                    and row.get("repair_counter") == "baseline_repairs" else None)
+        out["observation"] = _observation(row["observation"], mismatch=mismatch)
     if phase == "tester" and "test_mismatch" in row:
         out["test_mismatch"] = row["test_mismatch"]
     if "findings" in row:
@@ -196,13 +211,14 @@ def role_view(task, phase):
     if phase == "chief_plan" and task.get("consultation"):
         # No cross-review conclusions or private proposal bodies in the referral.
         keys = ("id", "attempt", "turn", "phase", "head", "base", "spec_hash", "risk", "repairs",
-                "test_repairs", "resume_phase", "hold_kind", "approvable", "retryable")
+                "test_repairs", "baseline_repairs", "resume_phase", "hold_kind", "approvable", "retryable")
         result = {key: task[key] for key in keys if key in task}
         result["plan"] = _sample(task.get("plan", []), 2500)
         result["working_set"] = _sample(task.get("working_set", []), 2500)
         return result
     fields = ("id", "goal_id", "goal_hash", "phase", "base", "head", "spec_hash", "risk", "context",
-              "attempt", "repairs", "test_repairs", "turn", "context_rounds", "working_set", "critical", "completed_phases",
+              "attempt", "repairs", "test_repairs", "baseline_repairs", "turn", "context_rounds",
+              "working_set", "critical", "completed_phases",
               "requested_files", "search_results", "external_facts", "production_head", "candidate_critical_paths",
               "resume_phase", "hold_kind", "approvable", "retryable", "last_result")
     if phase != "challenge_review":
@@ -228,6 +244,10 @@ def role_view(task, phase):
     if feedback:
         value.update(feedback_hash=fingerprint(feedback), earlier_feedback_count=max(0, len(feedback) - 3))
     recent = feedback[-3:]
+    if phase == "tester" and task.get("test_correction"):
+        mismatch = next((r for r in reversed(feedback) if "test_mismatch" in r), None)
+        if mismatch and mismatch not in recent:
+            recent = [mismatch, *recent[-2:]]
     if phase == "developer" and len(feedback) > 3:
         # Further protocol or retrieval rounds must not evict the correction.
         owner = next((row for row in reversed(feedback) if row.get("phase") == "owner"), None)

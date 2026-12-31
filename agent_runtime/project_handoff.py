@@ -5,10 +5,11 @@ from pathlib import PurePosixPath
 import re
 
 from .context import context_revision
-from .git import EXCERPT
+from .git import EXCERPT, EXCERPT_LINES
 from .io import digest
 from .paths import _matches, valid_path
 from .project_test_sources import SEED_BYTES, SEED_FILES
+from .project_windows import developer_window, named_declaration
 
 
 DEPENDENCY_BYTES = 6_000
@@ -25,7 +26,25 @@ def _terms(objective):
     return set(re.findall(r"\w+", text)) | set(re.findall(r"[^\W_]+", text))
 
 
-def _dependencies(policy, task, objective, seen, supplied, design, followup):
+def _named_imports(working, supplied, objective):
+    """Rank observed Python siblings when the operation and module names differ.
+
+    Only a priority hint. No selector is added by scanning an import line.
+    """
+    terms = set(re.findall(r"\b\w{4,}\b", objective))
+    named = set()
+    for query, source in supplied.items():
+        path = PurePosixPath(_path(query))
+        if path not in working or path.suffix != ".py":
+            continue
+        text = source.get("content", "")
+        for module, names in re.findall(r"^from \.(\w+) import ([^#\r\n]+)", text, re.MULTILINE):
+            if terms.intersection(re.findall(r"\w+", names)):
+                named.add(path.with_name(module + ".py"))
+    return named
+
+
+def _dependencies(policy, task, objective, seen, supplied, design, followup, *, retain=False):
     """Prefer a module named in the objective, then nearby implementation dependencies."""
     working = {PurePosixPath(p) for p in task["working_set"]}
     suffixes = {p.suffix for p in working}
@@ -33,7 +52,15 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup):
     active = {_path(q) for q in supplied}
     excluded = set(task["working_set"])
     entries = seen["entries"]
-    if followup:
+    imports = _named_imports(working, supplied, objective) if retain else set()
+    seeds = set()
+    if followup and retain:
+        # A fresh developer session can need the original API and contract
+        # alongside later lookups. Keep the first verified selectors stable.
+        # An incidental file found in a search never becomes a seed.
+        if entries:
+            seeds.update(entries[0]["source_paths"])
+    elif followup:
         # Offer each newly seen dependency for one following request. An
         # automatic carry must not renew itself on every context turn.
         excluded.update(_path(q) for entry in entries[:-1] for q in entry["source_paths"])
@@ -52,8 +79,8 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup):
                     or path in excluded or not valid_path(path) or query in ranks):
                 continue
             name = PurePosixPath(path)
-            named = name.stem.casefold() in terms
-            if followup and not named and path not in active:
+            named = name.stem.casefold() in terms or name in imports
+            if followup and not named and path not in active and query not in seeds:
                 continue
             # A literal owner seed may be an unselected alternative, not a dependency.
             if not named and (design or name.parent not in siblings or path in policy["allowed_paths"]):
@@ -63,7 +90,7 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup):
                     or any(name.is_relative_to(root) for root in roots)
                     or _matches(path, protected, policy["path_syntax"])):
                 continue
-            ranks[query] = not named
+            ranks[query] = (name not in imports, not named, query not in seeds)
     # Stable ties preserve controller-recorded read order, even after JSON key sorting.
     return sorted(ranks, key=ranks.get)
 
@@ -105,7 +132,7 @@ def planning_dependencies(policy, task, objective, previous, targets):
     return chosen
 
 
-def _verified(repo, head, query, observed):
+def _verified(repo, head, query, observed, *, objective=None):
     """Check both the entire blob and the precise range the role actually saw."""
     row = repo.context(head, [query], observed["observed_bytes"])[query]
     text = row.get("content")
@@ -116,20 +143,27 @@ def _verified(repo, head, query, observed):
         return None
     if observed["observed_bytes"] <= DEPENDENCY_BYTES:
         return query, row
-    # For larger dependencies give a bounded prefix of the observed range.
+    # For larger dependencies give a bounded slice of the observed range.
     # Keep one-based absolute positions and the blob hash, as GitRepository.context does.
     lines = text.splitlines(keepends=True)
     part = row.get("excerpt", {})
     first = part.get("start", 1)
+    offset, maximum = 0, 100
+    if objective and _path(query).endswith(".py"):
+        # A declaration near the end of a dependency can be outside the
+        # old 100-line prefix. Slice only within the verified observation.
+        offset = named_declaration(lines, objective) or 0
+        maximum = EXCERPT_LINES
     sample = []
     remaining = DEPENDENCY_BYTES
-    for line in lines[:100]:
+    for line in lines[offset:offset + maximum]:
         remaining -= len(line.encode())
         if remaining < 0:
             break
         sample.append(line)
     if not sample:
         return None
+    first += offset
     last = first + len(sample) - 1
     row["content"] = "".join(sample)
     row["excerpt"] = dict(start=first, end=last, total_lines=part.get("total_lines", len(lines)))
@@ -169,13 +203,15 @@ def shared_sources(engine, payload):
     result = task.get("role_results", {}).get("architect", {})
     sources = payload["sources"]
     followup = bool(task.get("context_rounds"))
+    retain = developer_window(policy, task, payload["phase"])
     if followup:
         # Keep dependencies on implementation lookups, not on unrelated reads.
         # Reopen only this developer's own observed Git rows on this revision.
         suffixes = {PurePosixPath(p).suffix for p in task.get("working_set", [])}
+        requests = task.get("requested_files", [])
+        missed = retain and not requests and task.get("search_results")
         if (payload["phase"] != "developer" or not payload["retrieval"].get("editable_regions")
-                or not any(PurePosixPath(_path(q)).suffix in suffixes
-                           for q in task.get("requested_files", []))):
+                or not (missed or any(PurePosixPath(_path(q)).suffix in suffixes for q in requests))):
             return {}
     seen = task.get("memory", {}).get("developer" if followup else "architect", {})
     if (payload["phase"] not in {"developer", "test_design"} or result.get("verdict") != "ready"
@@ -198,7 +234,16 @@ def shared_sources(engine, payload):
         remaining = min(remaining, SEED_BYTES - sum(len(row.get("content", "").encode()) for row in fixtures))
     if slots <= 0 or remaining <= 0:
         return {}
-    queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design, followup)
+    queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design, followup,
+                            retain=retain)
+    search_only = set()
+    if retain and followup and task.get("context_activity"):
+        last = task["context_activity"][-1]
+        # resolve_context appends the first literal-search hits after explicit
+        # files. Split or rejected selectors make that partition uncertain.
+        if last.get("searches") and not last.get("split") and not last.get("rejected"):
+            count = last["files"]
+            search_only = {_path(q) for q in requests[count:]} - {_path(q) for q in requests[:count]}
     chosen = {}
     paths = set()
     for query in queries[:4]:
@@ -206,13 +251,15 @@ def shared_sources(engine, payload):
             break
         if _path(query) in paths or _path(query) in sources or query in sources:
             continue
-        candidate = _verified(engine.repo, task["head"], query, seen["sources"][query])
+        candidate = _verified(engine.repo, task["head"], query, seen["sources"][query],
+                              objective=engine.goal["objective"] if retain else None)
         if not candidate:
             continue
         name, row = candidate
         if followup:
             from .project_windows import complementary_excerpt
-            addition = complementary_excerpt(name, row, sources)
+            operation = engine.goal["objective"] if retain and name in search_only else None
+            addition = complementary_excerpt(name, row, sources, objective=operation)
             if not addition:
                 continue
             name, row = addition

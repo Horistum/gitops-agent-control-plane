@@ -9,7 +9,7 @@ from .contracts import criteria
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
 from .verification import ObservationRejected
-from . import project_checks, project_evidence
+from . import project_checks, project_evidence, project_repairs
 from .roles import repair
 from .workflow import require_evidence, transition
 from .authorization import approval_findings, work_gate
@@ -157,8 +157,10 @@ def verification_step(engine):
         baseline = set(task["baseline"]["junit"]["executed_identities"])
         bound = {row["test_id"] for row in tests["bindings"]}
         # A previously passing regression cannot become a negative control.
+        skipped = bound.intersection(receipt["junit"].get("skipped_identities", []))
         valid = (not receipt["junit"]["error_identities"] and failures == expected and baseline <= executed
                  and failures.isdisjoint(baseline) and bound <= executed
+                 and not (project_repairs.autonomous(engine.policy) and skipped)
                  and (not expected or any(row["exit_code"] != 0 for row in receipt["commands"])))
         if not valid:
             if task["frozen_tests"] and not extending:
@@ -175,9 +177,14 @@ def verification_step(engine):
                     "baseline_failures": baseline & failures,
                     "baseline_not_executed": baseline - executed,
                 })
-                repair(engine, verification_transition(phase, False),
-                       {"phase": phase, "observation": receipt, "test_mismatch": mismatch})
+                feedback = {"phase": phase, "observation": receipt, "test_mismatch": mismatch}
+                if project_repairs.autonomous(engine.policy):
+                    feedback["kind"] = "baseline_mismatch"
+                    mismatch.update(summarize_mismatch({
+                        "bound_skipped": skipped, "execution_errors": receipt["junit"]["error_identities"]}))
+                repair(engine, verification_transition(phase, False), feedback)
             return
+        task.pop("test_correction", None)
         if extending:
             proofs = list(old.get("repair_proofs", []))
             if unfixed:

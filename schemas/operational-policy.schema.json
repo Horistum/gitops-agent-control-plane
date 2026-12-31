@@ -642,6 +642,12 @@
           "enum": [
             "v1"
           ]
+        },
+        "autonomous_repair": {
+          "type": "string",
+          "enum": [
+            "v1"
+          ]
         }
       },
       "required": [

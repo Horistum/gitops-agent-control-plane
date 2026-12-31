@@ -22,7 +22,7 @@ def _eligible(engine):
             and not task.get("candidate_critical_paths") and not task.get("revision_hunks"))
 
 
-def named_dependency(engine, payload):
+def named_dependency(engine, payload, *, import_sources=None):
     """Offer one local module exporting an API explicitly named by the owner.
 
     Stay inside the project, in a sibling of a supplied working file. There
@@ -43,10 +43,18 @@ def named_dependency(engine, payload):
     files = set(task.get("working_set") or policy["allowed_paths"])
     seen = {key.rsplit("#L", 1)[0] for key in sources}
     names = set()
-    for path in sorted(files.intersection(sources)):
-        row = sources[path]
+    # A tester may see only focused excerpts. Resolve imports against the
+    # original Git modules, but check slots, bytes and duplicate paths using
+    # the actual outgoing view. Never place the full modules back in it.
+    modules = sources if import_sources is None else import_sources
+    for path in sorted(files.intersection(modules, seen)):
+        row = modules[path]
         text = row.get("content")
         if not path.endswith(".py") or not text or len(text) > 100_000 or row.get("excerpt"):
+            continue
+        if import_sources is not None and (digest(text.encode()) != row.get("sha256") or not any(
+                source.get("sha256") == row["sha256"] and source.get("content")
+                for key, source in sources.items() if key.rsplit("#L", 1)[0] == path)):
             continue
         try:
             with warnings.catch_warnings():

@@ -160,7 +160,7 @@ def _inputs(settings, checkout, head, objective, acceptance=None, *, keep=()):
             policy["project_workflow"].update(independent_checks=VERSION, architect_consultation="v1",
                                               quality_control="v2", delivery_economy="v1")
             if policy["reasoning"]["kind"] == "codex" and policy["reasoning"].get("worker") is None:
-                policy["project_workflow"]["evidence_review"] = "v1"
+                policy["project_workflow"].update(evidence_review="v1", autonomous_repair="v1")
             # Bind every possible supplement to the original policy and test
             # command. A new review can never grant another write location.
             for _ in range(supplement_slots(policy)):

@@ -12,6 +12,7 @@ from agent_runtime.context import context_limit, role_view
 from agent_runtime.io import Closed
 from agent_runtime.project_evidence import review
 from agent_runtime.project_forecast import print_remaining_forecast
+from agent_runtime.supervisor import supervise
 import test_project_capacity as budgets
 import test_project_checks as fixtures
 from test_project_cli import IMAGE
@@ -123,6 +124,14 @@ class SeparateRepairs(unittest.TestCase):
 
 class RepairIntegration(unittest.TestCase):
     def test_two_test_only_returns_leave_room_for_a_proven_source_fix(self):
+        self._exercise(blocked=True)
+
+    def test_initial_mismatch_then_two_distinct_gaps_and_source_fix_no_false_repeats(self):
+        self._exercise(blocked=False)
+
+    def _exercise(self, *, blocked):
+        from test_project_baseline_repair import baseline_reply
+
         trial = fixtures.ProjectChecks()
         self.addCleanup(trial.doCleanups)
         trial.setUp()
@@ -133,7 +142,7 @@ class RepairIntegration(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, PATH=str(home) + os.pathsep + os.environ["PATH"]))
         self.enterContext(patch("agent_runtime.reasoning.Reasoning.preflight"))
         case.setup = ["init", "--allow", "app.py", "--image", IMAGE,
-                      "--codex-home", str(home), "--model-calls", "24"]
+                      "--codex-home", str(home), "--model-calls", "20"]
         trial.records(review_gap=True)
         advice = []
 
@@ -142,7 +151,8 @@ class RepairIntegration(unittest.TestCase):
             if phase == "chief_plan":
                 referral = payload["retrieval"]["architect_consultation"]
                 routes = referral["routes"]
-                self.assertEqual(referral["issue"]["kind"], "repeat_finding")
+                self.assertTrue(blocked)
+                self.assertEqual(referral["issue"]["kind"], "blocked")
                 self.assertIn("passing control", payload["retrieval"]["repair_scope"])
                 advice.append(routes)
                 decision = "test" if "test" in routes else "fix"
@@ -155,7 +165,7 @@ class RepairIntegration(unittest.TestCase):
                 edit, = result["replacements"]
                 content = edit["content"].replace("isinstance(n, int)", "type(n) is int")
                 edit["content"] = content if index == 1 else content.replace("n >= 0", "0 <= n <= 255")
-            if phase == "tester" and index == 1:
+            if phase == "tester" and "supplement" not in payload["retrieval"]["independent_checks"]:
                 edit, = result["edits"]
                 header = "def check_malformed(case, variant):\n"
                 edit["content"] = edit["content"].replace(header, header + (
@@ -165,7 +175,10 @@ class RepairIntegration(unittest.TestCase):
                     "        case.control(value({'n': 3}), 3)\n"
                     "        case.assertIsNone(value({'n': invalid[variant]}))\n"
                     "        return\n"))
-            if phase == "tester" and index > 1:
+                if not blocked:
+                    baseline_reply(payload, result)
+            elif phase == "tester":
+                index -= int(not blocked)
                 edit, = result["edits"]
                 edge = {2: "True", 3: "2.5", 4: "256"}[index]
                 neighbor = {2: "False", 3: "3.0", 4: "257"}[index]
@@ -177,14 +190,28 @@ class RepairIntegration(unittest.TestCase):
                     "    case.assertIsNone(value({'n': n}))\n")
             if (phase, index) in {("architect_accept", 1), ("reviewer", 3)}:
                 defect = phase == "reviewer"
-                result.update(verdict="fix", findings=[dict(kind="correctness" if defect else "testing",
+                result.update(verdict="blocked" if blocked else "fix",
+                              findings=[dict(kind="correctness" if defect else "testing",
                     severity="medium", description="Reject counts above 255." if defect else "Check floats.")])
                 result["acceptance_evidence"][0]["status"] = "gap"
             return response
 
         self.enterContext(patch("agent_runtime.reasoning.Reasoning.execute", side_effect=answer))
-        out = trial.invoke("run", "Return two by default. Accept only integer counts from 0 to 255.",
-                           answer="run", expected=2)
+        args = ("run", "Return two by default. Accept only integer counts from 0 to 255.")
+        if blocked:
+            out = trial.invoke(*args, answer="run", expected=2)
+        else:
+            # Use the supervisor in-process to keep the deterministic peer and
+            # trusted fixture runner. No human steps between start and review.
+            with patch("agent_runtime.project_cli.start_background", return_value=123) as launch:
+                trial.invoke(*args, "--background", answer="run")
+            root, = launch.call_args.args
+            waits = []
+            held = supervise(root, max_ticks=90, wait=waits.append)
+            self.assertEqual(held["status"], "NEEDS_DECISION")
+            self.assertEqual(trial.state()["task"]["resume_phase"], "merge")
+            self.assertTrue(waits)
+            out = trial.invoke("status")
         self.assertIn("NEEDS_DECISION", out)
         self.assertRegex(out, r"Test repairs +2 / 2")
         self.assertRegex(out, r"Production repairs +1 / 2")
@@ -194,12 +221,31 @@ class RepairIntegration(unittest.TestCase):
         task = state["task"]
         self.assertEqual((task["repairs"], task["test_repairs"]), (1, 2))
         self.assertEqual(trial.observed.count("developer"), 2)
-        self.assertEqual(trial.observed.count("tester"), 4)
-        self.assertEqual(advice[0], {"test": "tester"})
-        self.assertIn("fix", advice[1])
-        self.assertNotIn("test", advice[1])
+        self.assertEqual(trial.observed.count("tester"), 4 + int(not blocked))
+        self.assertLessEqual(state["model_calls"], 20)
+        if blocked:
+            self.assertEqual(advice[0], {"test": "tester"})
+            self.assertIn("fix", advice[1])
+            self.assertNotIn("test", advice[1])
+        else:
+            self.assertEqual(advice, [])
+            self.assertEqual(task["baseline_repairs"], 1)
+            self.assertRegex(out, r"Initial test repair +1 / 1")
+            self.assertIn("missing expected failures 1", out)
+            self.assertIn("coverage review", out)
+            self.assertIn("Check floats.", trial.invoke("diff"))
+            self.assertEqual(state["model_calls"], len(trial.observed))
+            self.assertEqual([r["repair_counter"] for r in task["feedback"] if "repair_counter" in r],
+                             ["baseline_repairs", "test_repairs", "test_repairs", "repairs"])
         self.assertEqual([e["path"] for e in task["frozen_tests"]["edits"]], state["policy"]["test_paths"][:4])
         proof, = task["frozen_tests"]["repair_proofs"]
         self.assertNotEqual(proof["unfixed_head"], task["head"])
         self.assertTrue(task["candidate_evidence"]["passed"])
         self.assertNotIn("merge_sha", task)
+        if not blocked:
+            trial.invoke("approve", answer="approve")
+            done = supervise(root, max_ticks=10, wait=waits.append)
+            self.assertEqual(done["status"], "COMPLETED")
+            self.assertIn("Verified local merge", trial.invoke("status"))
+            self.assertIn("Created local branch", trial.invoke("export", "autonomous/result"))
+            self.assertEqual(trial.state()["model_calls"], state["model_calls"])

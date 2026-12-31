@@ -15,6 +15,7 @@ from .io import digest
 from .paths import valid_path
 
 MAX_PROBES = 3
+MAX_AUTONOMOUS = 8
 MAX_BYTES = 256_000
 _ENCODING = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
 _BUILTINS = {"type", "isinstance", "issubclass", "len", "all", "any"}
@@ -89,8 +90,8 @@ def _guards(body, scope=(), *, function=False):
 
 def _candidates(before, after):
     """Ignore shifted code, formatting, message changes and repeated predicates."""
-    old = {key for key, _, _ in _guards(_parse(before).body)}
-    rows = list(_guards(_parse(after).body))
+    old = {key for key, _, _ in _guards(before.body)}
+    rows = list(_guards(after.body))
     counts = Counter(key for key, _, _ in rows)
     for key, rank, guard in rows:
         if key not in old and counts[key] == 1:
@@ -113,11 +114,107 @@ def _alter(raw, guard):
     return changed
 
 
-def select(repo, base, head, paths, *, maximum=MAX_PROBES):
-    """Pick at most three independent alternatives from caller-authorized sources."""
+_FLAG = "_agentctl_omit_raise"
+
+
+def _statements(body, scope=(), local=False):
+    """Stay out of handlers, while loops and unknown iterator calls."""
+    for node in body:
+        if local:
+            yield scope, node
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield from _statements(node.body, scope + (node.name,), not isinstance(node, ast.ClassDef))
+        elif isinstance(node, ast.If):
+            yield from _statements(node.body, scope, local)
+            yield from _statements(node.orelse, scope, local)
+        elif isinstance(node, ast.For) and isinstance(node.iter, (ast.Name, ast.BinOp, ast.Call)):
+            if isinstance(node.iter, ast.Call) and not (
+                    isinstance(node.iter.func, ast.Attribute) and node.iter.func.attr in {"items", "values", "keys"}):
+                continue
+            yield from _statements(node.body, scope, local)
+
+
+def _sites(tree):
+    """Isolate paths into a reused local validator. Reject aliases and shadowing."""
+    bindings, reads = Counter(), Counter()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.ExceptHandler)):
+            bindings[node.name] += 1
+        elif isinstance(node, ast.Name):
+            (reads if isinstance(node.ctx, ast.Load) else bindings)[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bindings[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            bindings[node.asname or node.name.partition(".")[0]] += 1
+        elif isinstance(node, (ast.Nonlocal, ast.Global)):
+            bindings.update(node.names)
+        elif isinstance(node, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)):
+            bindings[getattr(node, "name", None) or getattr(node, "rest", None)] += 1
+    if _FLAG in reads or _FLAG in bindings:
+        return
+    helpers, sites = {}, {}
+    for scope, node in _statements(tree.body):
+        if isinstance(node, ast.FunctionDef) and len(node.body) == 1:
+            guard = node.body[0]
+            args = node.args
+            if (bindings[node.name] == 1 and reads[node.name] > 1 and not node.decorator_list
+                    and args.args and not (args.defaults or args.kwonlyargs or args.posonlyargs
+                                          or args.vararg or args.kwarg)
+                    and not args.args[-1].annotation
+                    and isinstance(guard, ast.If) and not guard.orelse and len(guard.body) == 1
+                    and _simple_raise(guard.body[0]) and guard.body[0].lineno > guard.test.end_lineno
+                    and not any(isinstance(n, (ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda))
+                                for n in ast.walk(guard.test))):
+                helpers[node.name] = (scope, node)
+        if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+            continue
+        call = node.value
+        if not isinstance(call.func, ast.Name) or call.func.id not in helpers:
+            continue
+        name = call.func.id
+        owner, fn = helpers[name]
+        if (scope[:len(owner)] == owner and call.lineno > fn.end_lineno and not call.keywords
+                and len(call.args) == len(fn.args.args) and not any(isinstance(a, ast.Starred) for a in call.args)):
+            sites.setdefault(name, []).append((scope, call))
+    for name, calls in sites.items():
+        if reads[name] != len(calls) or len({call.lineno for _, call in calls}) != len(calls):
+            continue
+        owner, fn = helpers[name]
+        predicate = ast.dump(fn.body[0].test)
+        for scope, call in calls:
+            yield (owner, name, predicate, scope, ast.dump(call)), fn, call, len(calls)
+
+
+def _alter_site(raw, fn, call):
+    """Keep arguments, the complete predicate and all other callers intact.
+
+    Only the selected call passes a fresh keyword-only marker. The helper is
+    private to this lexical scope and has no indirect references or decorators.
+    """
+    lines = raw.split(b"\n")
+    arg = fn.args.args[-1]
+    rejection = fn.body[0].body[0]
+    body = lines[rejection.lineno - 1]
+    if body[:rejection.col_offset].strip() or not body[rejection.col_offset:].startswith(b"raise"):
+        return None
+    # AST offsets count UTF-8 bytes. The three edits occur on distinct lines.
+    for number, at, insertion in (
+            (arg.end_lineno, arg.end_col_offset, b", *, " + _FLAG.encode() + b"=False"),
+            (rejection.lineno, rejection.col_offset, b"if not " + _FLAG.encode() + b": "),
+            (call.end_lineno, call.end_col_offset - 1, b", " + _FLAG.encode() + b"=True")):
+        line = lines[number - 1]
+        lines[number - 1] = line[:at] + insertion + line[at:]
+    changed = b"\n".join(lines)
+    _parse(changed)
+    return changed
+
+
+def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False):
+    """Keep the original sample first, then probe distinct uses of shared validators."""
+    cap = MAX_AUTONOMOUS if autonomous else MAX_PROBES
     if type(maximum) is not int or maximum <= 0 or base == head:
         return []
-    choices = []
+    choices, sites = [], []
     sources = {}
     paths = {p for p in paths if valid_path(p) and p.endswith(".py")
              and not any(part.startswith(".") or part in {"test", "tests"} for part in p.split("/"))
@@ -131,26 +228,56 @@ def select(repo, base, head, paths, *, maximum=MAX_PROBES):
         if raw == before:
             continue
         try:
-            rows = list(_candidates(before, raw))
+            old, new = _parse(before), _parse(raw)
+            rows = list(_candidates(old, new))
         except (ValueError, SyntaxError, RecursionError, OverflowError):
             continue
         if rows:
             sources[path] = raw
             choices.extend((rank, path, guard.lineno, scope, guard) for scope, rank, guard in rows)
+        if autonomous:
+            try:
+                previous = {key for key, *_ in _sites(old)}
+                extra = [(count, path, fn.lineno, call.lineno, fn, call)
+                         for key, fn, call, count in _sites(new) if key not in previous]
+            except (ValueError, SyntaxError, RecursionError, OverflowError):
+                continue
+            if extra:
+                sources[path] = raw
+                sites.extend(extra)
     # Spread the sample across files and functions before revisiting either.
     files, functions, result = set(), set(), []
-    while choices and len(result) < min(maximum, MAX_PROBES):
-        best = min(choices, key=lambda row: (row[1] in files, (row[1], row[3]) in functions, *row[:3]))
-        choices.remove(best)
-        _, path, line, scope, guard = best
+    sampled = set()
+    # Invalid syntax in an optional transformation must not produce an
+    # unbounded number of retries on an adversarial file.
+    site_attempts = 0
+    while (choices or sites) and len(result) < min(maximum, cap):
+        if sites and (len(result) >= MAX_PROBES or not choices):
+            site_attempts += 1
+            if site_attempts > 2 * cap:
+                sites.clear()
+                continue
+            best = min(sites, key=lambda row: ((row[1], row[2]) in sampled, *row[:4]))
+            sites.remove(best)
+            _, path, definition, call_line, fn, call = best
+            line = fn.body[0].lineno
+        else:
+            best = min(choices, key=lambda row: (row[1] in files, (row[1], row[3]) in functions, *row[:3]))
+            choices.remove(best)
+            _, path, line, scope, guard = best
+            call_line = None
         raw = sources[path]
         try:
-            changed = _alter(raw, guard)
+            changed = _alter_site(raw, fn, call) if call_line else _alter(raw, guard)
         except (ValueError, SyntaxError, RecursionError, OverflowError):
             continue
         if changed:
-            files.add(path)
-            functions.add((path, scope))
             result.append(dict(path=path, line=line, content=changed, original_sha256=digest(raw),
                                mutated_sha256=digest(changed)))
+            if call_line:
+                sampled.add((path, definition))
+                result[-1]["call_line"] = call_line
+            else:
+                files.add(path)
+                functions.add((path, scope))
     return result

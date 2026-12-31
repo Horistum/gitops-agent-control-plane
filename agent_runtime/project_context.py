@@ -191,7 +191,7 @@ def _known(query, row, seen):
     return observed_lines(seen, name, row["sha256"], part["start"], part["end"])
 
 
-def lookup_stalled(task, previous, sources, *, economy=False):
+def lookup_stalled(task, previous, sources, *, economy=False, repo=None):
     """Compare actual bytes across the role's window, not the wording/order of requests."""
     activity = task.get("context_activity", [])
     if not previous or not activity:
@@ -207,6 +207,10 @@ def lookup_stalled(task, previous, sources, *, economy=False):
             if (economy and "excerpt" not in row
                     and observed_lines(seen, query, row["sha256"], 1, len(row["content"].splitlines()))):
                 continue
+            if repo is not None:
+                from .project_windows import blank_extension
+                if blank_extension(repo, task["head"], query, row, seen):
+                    continue
             return False
     # Give the first rejected window one chance to be corrected. Alternating
     # invalid selectors must not buy further rounds without new evidence.
@@ -311,9 +315,16 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             retrieval["final_architect_turn"] = retrieval[key] == 0
 
     frame = engine.task or state.get("discovery") or {}
+    from .project_windows import developer_window, synthesis_ready
+    bounded = economy and developer_window(engine.policy, frame, phase)
     if ((economy or phase == "architect" or phase in TEST_ROLES)
-            and lookup_stalled(frame, previous, payload["sources"], economy=economy)):
+            and lookup_stalled(frame, previous, payload["sources"], economy=economy,
+                               repo=engine.repo if bounded else None)):
         retrieval["stalled"] = True
+        limit_followups(0)
+    elif (bounded and previous and not payload.get("omitted_paths") and retrieval.get("editable_regions")
+          and synthesis_ready(frame, previous, payload["sources"])):
+        retrieval["synthesis_turn"] = True
         limit_followups(0)
     retrieval["guidance"] = (
         "Use supplied content first. Inventory, omissions and prior hashes are not file contents. "
@@ -330,7 +341,10 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         # Git inputs before focusing, then price the result like any lookup.
         if len(payload["sources"]) < limits["context_files"]:
             optional = named_dependency(engine, dict(payload, sources=original_sources))
-    if (phase == "developer" or (phase == "test_design" and not previous)
+    if (phase == "tester" and not previous and original_sources and workflow.get("autonomous_repair") == "v1"):
+        from .project_navigation import named_dependency
+        optional = named_dependency(engine, payload, import_sources=original_sources)
+    elif (phase == "developer" or (phase == "test_design" and not previous)
             or (economy and phase in {"architect", "tester"} and not previous)):
         from .project_handoff import shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.

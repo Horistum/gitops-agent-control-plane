@@ -250,7 +250,11 @@ def _start(project, args):
             print("Quality   Data integrity probes, repeated repairs and budget-aware review")
             if policy["project_workflow"].get("delivery_economy") == "v1":
                 print("Economy   Adaptive context with protected delivery and repair capacity")
-            if policy["project_workflow"].get("evidence_review") == "v1":
+            if policy["project_workflow"].get("autonomous_repair") == "v1":
+                from .project_mutations import MAX_AUTONOMOUS
+                print("Evidence  Paired controls and up to", MAX_AUTONOMOUS, "isolated guard checks per candidate")
+                print("Recovery  One initial test correction, separate production and test repairs, fixed total limits")
+            elif policy["project_workflow"].get("evidence_review") == "v1":
                 print("Evidence  Paired controls, separate test repairs and up to 3 isolated guard checks per candidate")
     if doctor:
         _doctor(checkout, head, policy, goal)

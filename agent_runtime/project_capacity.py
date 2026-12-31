@@ -25,6 +25,8 @@ class Capacity:
     optional_calls: int
     optional_tokens: int | None
     test_repairs: int = 0
+    initial_correction: bool = False
+    delivery_margin: int = 0
 
 
 def _repair_work(state, roles):
@@ -103,8 +105,17 @@ def capacity(state, budget, roles):
     remaining = budget["remaining"] if budget else settings.get("total")
     calls = limits["model_calls"] - state.get("model_calls", 0) - len(roles)
     repairs, tests, work, advice = _repair_work(state, roles)
+    task = state.get("task") or {}
+    automatic = project_repairs.autonomous(policy)
+    primary = (project_repairs.baseline_available(policy, task)
+               and not state.get("carried_tests") and any(role == "tester" for role, _ in roles))
     planned = Counter()
-    for role, cost in roles:
+    for index, (role, cost) in enumerate(roles):
+        # Price the current request exactly. Before offering another read,
+        # protect the measured cost of finishing a repair through acceptance.
+        # No additional ledger entry and no hard stop on a historical mean.
+        if index and automatic:
+            cost = recovery_estimate(cost, balances.get(role, {}))
         planned[role] += cost
     caps = {role: (balances[role]["remaining"] if budget else cap)
             for role, cap in settings.get("limits", {}).items()}
@@ -115,9 +126,11 @@ def capacity(state, budget, roles):
 
     cycle = {role: quote(role, size) for role, size in work}
     advice_cost = quote(*advice) if advice else 0
+    initial_cost = planned["tester"] if primary else 0
     normal = sum(planned.values())
+    margin = normal - sum(cost for _, cost in roles)
 
-    def headroom(count, proof_only, chief):
+    def headroom(count, proof_only, chief, initial=False):
         # A proof-only correction starts at the tester. All independent reviews
         # on its return path are still required.
         extra_calls = count * len(work) - proof_only + int(chief)
@@ -130,13 +143,20 @@ def capacity(state, budget, roles):
             head["developer"] += proof_only * cycle.get("developer", 0)
         if chief and "chief_plan" in head:
             head["chief_plan"] -= advice_cost
+        if initial:
+            extra_calls += 1
+            extra_tokens += initial_cost
+            if room is not None:
+                room -= initial_cost
+            if "tester" in head:
+                head["tester"] -= initial_cost
         return extra_calls, extra_tokens, room, head
 
     # If all contingencies cannot fit, keep as many whole evidence-bearing
     # cycles as possible. Leave at most one lookup on this constrained turn.
     # A hypothetical consultation alone cannot deliver a repair.
     chief = bool(advice)
-    target_calls, target_tokens, room, cap_room = headroom(repairs + tests, tests, chief)
+    target_calls, target_tokens, room, cap_room = headroom(repairs + tests, tests, chief, primary)
     short_calls = max(0, target_calls - calls)
     short_tokens = max(0, -(room or 0))
     short_roles = tuple(sorted(role for role, balance in cap_room.items() if balance < 0))
@@ -157,19 +177,28 @@ def capacity(state, budget, roles):
         protected = headroom(count, proof_only, False)
         if fits(protected):
             break
+    # Preserve the first planning lookup ahead of contingent work. A test
+    # correction that can save the whole suite takes priority over advice.
+    first_read = (roles[0][0] == "architect" and not task.get("context_rounds")
+                  and fits(protected, lookup=True))
+    initial = primary and fits(headroom(count, proof_only, False, True), lookup=first_read)
+    if initial:
+        protected = headroom(count, proof_only, False, True)
     if count and chief:
         # Planning can need one dependency lookup before any correction is
         # possible. A speculative referral must not consume its only slot.
-        first_read = (roles[0][0] == "architect" and not (state.get("task") or {}).get("context_rounds")
-                      and fits(protected, lookup=True))
-        with_advice = headroom(count, proof_only, True)
+        with_advice = headroom(count, proof_only, True, initial)
         if fits(with_advice, lookup=first_read):
             protected = with_advice
     protected_calls, protected_tokens, room, cap_room = protected
     spare = max(0, calls - protected_calls)
-    if roles[0][0] in cap_room:
+    if automatic and any(balance < 0 for balance in cap_room.values()):
+        # A later role already lacks its observed allowance. Leave the hard
+        # decision to actual admission and stop offering optional reads.
+        room = 0
+    elif roles[0][0] in cap_room:
         room = min(room, cap_room[roles[0][0]])
-    window_calls = horizon * len(work) - max(0, horizon - repairs) + int(chief)
+    window_calls = horizon * len(work) - max(0, horizon - repairs) + int(chief) + int(primary)
     return Capacity(repairs, chief, target_calls, target_tokens, protected_calls, protected_tokens,
                     short_calls, short_tokens, short_roles, min(1, spare) if protected_calls < window_calls else spare,
-                    None if room is None else max(0, room), tests)
+                    None if room is None else max(0, room), tests, primary, margin)

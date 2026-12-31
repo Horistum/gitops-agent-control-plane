@@ -267,11 +267,16 @@ class Controller:
             from .project_checks import add_contract
             add_contract(self.state, payload)
             from .project_focus import focus_sources
-            original_sources = dict(sources) if quality and review else None
+            from .project_repairs import autonomous
+            tester_imports = phase == "tester" and not previous and not supplement and autonomous(self.policy)
+            original_sources = dict(sources) if quality and (review or tester_imports) else None
             focus_sources(self, payload)
             if quality:
                 from .project_handoff import quality_handoff
                 quality_handoff(self, payload)
+                if phase == "tester" and task.get("test_correction"):
+                    from .project_test_correction import prepare
+                    prepare(self.policy, task, payload)
             protect_delivery(self, payload, previous, original_sources=original_sources)
         if len(canonical(payload)) > limits["context_bytes"] + 200_000:
             raise Closed("Complete model input exceeds prompt limit", code="CONTEXT_LIMIT")

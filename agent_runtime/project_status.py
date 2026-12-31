@@ -12,7 +12,7 @@ from .explain import action_guidance
 from .formatting import table
 from .io import Closed
 from .observations import latest_completed
-from .project_repairs import separate
+from .project_repairs import autonomous, separate
 from .project_usage import reported
 from .store import Store
 from .usage import TOKEN_FIELDS, usage_report
@@ -208,6 +208,8 @@ def print_status(root, *, historical=False, limits=None):
     if task:
         cap = state["policy"]["limits"]["repairs"]
         if separate(state["policy"]):
+            if autonomous(state["policy"]):
+                rows.append(("Initial test repair", f"{task.get('baseline_repairs', 0)} / {int(cap > 0)}"))
             rows.append(("Production repairs", f"{task['repairs']} / {cap}"))
             rows.append(("Test repairs", f"{task.get('test_repairs', 0)} / {cap}"))
         else:
@@ -221,6 +223,9 @@ def print_status(root, *, historical=False, limits=None):
         task = latest_completed(state)
         rows.extend([("Verified local merge", task["merge_sha"]),
                      ("Postmerge tests", len(task["postmerge_evidence"]["junit"]["executed_identities"]))])
+    if task:
+        from .project_repair_report import summaries
+        rows.extend(("Repair reason", text) for text in summaries(task))
     if task and "guard_checks" in task:
         checks = task["guard_checks"]
         counts = {name: sum(row["status"] == name for row in checks)

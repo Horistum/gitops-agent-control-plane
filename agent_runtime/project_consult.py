@@ -1,4 +1,4 @@
-"""One bounded chief architect decision on a specific blocked project role.
+"""Bounded chief architect decisions on specific blocked project roles.
 
 This is a detour, never a successful planning gate or acceptance observation.
 The same model transport, identity, ledger and recovery rules apply.
@@ -33,17 +33,50 @@ def enabled(policy):
 
 
 def can_consult(policy, task, phase):
+    earlier = [row for row in task.get("consultations", []) if row["role"] == phase]
+    if earlier:
+        # A second referral requires progress and a distinct cause. The
+        # latter can be checked only after seeing the actual blocker.
+        if (not project_repairs.autonomous(policy)
+                or len(earlier) >= 2 or not earlier[0].get("causes")
+                or not task.get("head") or earlier[0].get("head") == task["head"]):
+            return False
     return (enabled(policy) and phase in ROLES and not task.get("revision_hunks")
             and (project_repairs.available(policy, task, "developer")
                  or ((phase == "tester" or phase in REVIEW_ROLES)
-                     and project_repairs.available(policy, task, "tester")))
-            and not any(row["role"] == phase for row in task.get("consultations", [])))
+                     and project_repairs.available(policy, task, "tester"))))
+
+
+def causes(task, output):
+    """Conservative recurrence signals, never grounds to dismiss a finding.
+
+    An exact isolated trial identifies the same guard after a test-only
+    change. For free text require matching kind and normalized wording.
+    A shared criterion, unrelated repair or generic verdict is insufficient.
+    """
+    guards = {f"G{i}": row for i, row in enumerate(task.get("guard_checks", []), 1)}
+    keys = set()
+    for row in output.get("guard_assessments", []):
+        guard = guards.get(row["id"])
+        if (row["status"] == "gap" and guard and guard.get("mutated_sha256")
+                and guard.get("original_sha256") and guard["status"] != "detected"):
+            keys.add(fingerprint(["guard", guard["path"], guard["original_sha256"], guard["mutated_sha256"]]))
+    for finding in output.get("findings", []):
+        if finding["severity"] in {"medium", "high", "critical"} and finding["description"].strip():
+            keys.add(fingerprint(["finding", finding["kind"], " ".join(finding["description"].split())]))
+    if not keys:
+        for row in output.get("acceptance_evidence", []):
+            if row["status"] == "gap" and row.get("evidence", "").strip():
+                keys.add(fingerprint(["gap", row["criterion_id"], " ".join(row["evidence"].split())]))
+    return sorted(keys)
 
 
 def _identity(task):
     keys = ("id", "attempt", "head", "base", "spec_hash", "repairs")
     if "test_repairs" in task:
         keys += ("test_repairs",)
+    if "baseline_repairs" in task:
+        keys += ("baseline_repairs",)
     return fingerprint([task[key] for key in keys])
 
 
@@ -57,6 +90,7 @@ def request(engine, role, reason, *, kind="blocked", review=None):
         return False
     # A referral is not another lookup. It never renews the repair allowance.
     issue = dict(role=role, kind=kind, reason=reason[:1200], binding=_identity(task))
+    row = review if review is not None else task.get("role_results", {}).get(role, {})
     if kind == "stalled":
         entries = task.get("memory", {}).get(role, {}).get("entries", [])
         if entries:
@@ -64,7 +98,6 @@ def request(engine, role, reason, *, kind="blocked", review=None):
     else:
         # A guard assessment can add an evidence gap after the raw provider
         # receipt was recorded. Route the effective findings, not a stale copy.
-        row = review if review is not None else task.get("role_results", {}).get(role, {})
         findings = [f for f in row.get("findings", []) if f["severity"] in {"medium", "high", "critical"}]
         # Bound the text, never the kinds that constrain the routes.
         issue["kinds"] = sorted({f["kind"] for f in findings})
@@ -103,6 +136,12 @@ def request(engine, role, reason, *, kind="blocked", review=None):
                                 if r["status"] == "gap"})
         if project_repairs.separate(policy) and row.get("verdict") == "replan":
             issue["requires_replan"] = True
+    if project_repairs.autonomous(policy):
+        keys = causes(task, row) if kind != "stalled" else []
+        issue["causes"] = keys or [fingerprint([kind, " ".join(reason.split())])]
+        for old in task.get("consultations", []):
+            if old["role"] == role and not set(issue["causes"]).isdisjoint(old["causes"]):
+                return False
     if project_repairs.separate(policy):
         # A testing-only finding cannot be "fixed" by spending an unused
         # production allowance, or vice versa. Do not spend a chief call either.
@@ -131,7 +170,12 @@ def quality_referral(engine, role, output, blocking):
     if not gaps and kinds <= {"architecture", "scope"}:
         # Structural refactors use the normal replan and regression suite.
         return False
-    if project_repairs.repaired(task) and (kinds or gaps):
+    repeated = project_repairs.repaired(task)
+    if project_repairs.autonomous(engine.policy):
+        prior = {key for row in task.get("feedback", []) + task.get("consultations", [])
+                 for key in row.get("causes", [])}
+        repeated = not prior.isdisjoint(causes(task, output))
+    if repeated and (kinds or gaps):
         kind = "repeat_finding"
     elif project_checks.systemic_finding(engine.policy, task, output, blocking):
         kind = "systemic_finding"
@@ -267,7 +311,7 @@ def _payload(engine):
     paths = region_sources(plan.get("spans", [])) or sorted(seen)
     paths = paths[:min(6, limits["context_files"])]
     sources, omitted = read_windows(engine.repo, task["head"], paths, [], min(CONSULT_BYTES, limits["context_bytes"]))
-    visible = {key: value for key, value in issue.items() if key != "supplement_reason"}
+    visible = {key: value for key, value in issue.items() if key not in {"supplement_reason", "causes"}}
     retrieval = {**project_profile(policy), "context_followups_remaining": 0,
                  "architect_consultation": dict(routes=routes, issue=visible, seen=sorted(seen)[:24])}
     if task.get("supplement"):
@@ -300,6 +344,11 @@ def _costs(ledger, state, steps, estimate, *, balances=None):
     return required
 
 
+def _measured_advice(state):
+    return (project_repairs.autonomous(state["policy"])
+            and state["task"]["consultation"]["kind"] not in {"blocked", "stalled"})
+
+
 def replacement_reserve(ledger, state, estimate, *, strict):
     """A lost chief request still costs one more call in addition to its return route."""
     available = state["policy"]["limits"]["model_calls"] - state["model_calls"]
@@ -307,7 +356,8 @@ def replacement_reserve(ledger, state, estimate, *, strict):
     balances = ledger.report()["by_role"]
     options = []
     for _, _, returning, steps in recovery_routes(state):
-        charges = _costs(ledger, returning, steps, estimate)
+        charges = _costs(ledger, returning, steps, estimate,
+                         balances=balances if _measured_advice(state) else None)
         fits = 1 + len(steps) <= available and all(
             charges.get(role, 0) <= balances[role]["remaining"] for role in caps)
         options.append((not fits, sum(charges.values()) - estimate))
@@ -351,11 +401,13 @@ def _admit(engine, payload, *, optional=False):
                              code="TOKEN_BUDGET_EXHAUSTED",
                              details=dict(scope="run", role="chief_plan", estimated=estimate + reserve,
                                           remaining=remaining, delivery_reserve=reserve))
-    if optional and engine.policy["project_workflow"].get("delivery_economy") == "v1":
-        # Only the initial decision to seek optional advice can yield to
-        # measured costs. Never remove an alternative from the actual chief
-        # decision, affect an explicit blocker, or change pending recovery.
+    bounded = _measured_advice(state)
+    if (optional or bounded) and engine.policy["project_workflow"].get("delivery_economy") == "v1":
+        # For new discretionary referrals, apply the same measured floors
+        # when constructing the actual offer. Explicit blockers and pending
+        # requests still use the original recovery contract.
         balances = report["by_role"]
+        supported = {}
         for action, _, returning, steps in recovery_routes(state):
             if action not in routes:
                 continue
@@ -363,7 +415,12 @@ def _admit(engine, payload, *, optional=False):
             if sum(required.values()) <= remaining and all(
                     required.get(key, 0) <= balances[key]["remaining"]
                     for key in engine.policy["limits"]["tokens"]["limits"]):
-                return
+                supported[action] = routes[action]
+        if supported:
+            if bounded:
+                routes.clear()
+                routes.update(supported)
+            return
         raise BudgetExceeded("No advisory return route fits the observed costs.",
                              code="TOKEN_BUDGET_EXHAUSTED")
 
@@ -423,6 +480,8 @@ def decide(engine):
         # This is another attempt at the same role, not an advance. A blocked
         # review cannot approve itself or change the independent tests.
         project_repairs.charge(engine.policy, task, target)
+        if "causes" in issue:
+            advice.update(repair_target=target, repair_counter=project_repairs.counter(engine.policy, target))
         task["feedback"].append(advice)
     else:
         if returning is not engine.state:

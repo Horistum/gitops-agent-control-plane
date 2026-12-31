@@ -124,6 +124,9 @@ def provider_request(payload):
     check = payload.get("retrieval", {}).get("independent_checks", {})
     # Primary binding and replacement instructions contradict the frozen suite.
     role = "" if phase == "tester" and "supplement" in check else roles[phase]
+    if phase == "tester" and "test_correction" in payload.get("retrieval", {}):
+        from .project_test_correction import INSTRUCTIONS
+        role = INSTRUCTIONS
     if "architect_consultation" in payload.get("retrieval", {}):
         role = ("You are the chief architect resolving a blocked role, not accepting work. "
                 "Decide only among the listed routes. ready returns to the same role with guidance, "

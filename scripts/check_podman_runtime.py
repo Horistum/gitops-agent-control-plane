@@ -16,7 +16,7 @@ from runtime_support import build_product, goal, policy
 
 
 def check_guard_trials(root, image):
-    """Run one green suite and two isolated guard alternatives, without a model."""
+    """Distinguish a tested shared guard from an untested caller without a model."""
     from types import SimpleNamespace
     from agent_runtime import project_evidence, unittest_runner
     from agent_runtime.git import GitRepository
@@ -28,9 +28,12 @@ def check_guard_trials(root, image):
     build_product(product)
     repo = GitRepository(product, "main")
     base = repo.resolve("HEAD")
-    (product / "app.py").write_text("""def value(n=1):
-    if n < 0:
-        raise ValueError("negative")
+    (product / "app.py").write_text("""def value(n=1, neighbor=1):
+    def check(sample):
+        if sample < 0:
+            raise ValueError("negative")
+    check(n)
+    check(neighbor)
     if n > 9:
         raise ValueError("too large")
     return n
@@ -48,7 +51,7 @@ class Bounds(unittest.TestCase):
     repo.command("commit", "-qm", "Check only the lower bound")
     head = repo.resolve("HEAD")
     config = policy(product)
-    config["project_workflow"] = {"evidence_review": "v1"}
+    config["project_workflow"] = {"evidence_review": "v1", "autonomous_repair": "v1"}
     report = "results/guards.xml"
     config["execution"].update(kind="podman", image=image, min_tests=2, junit=[report], cases=[],
                                commands=[unittest_runner.command("tests", report)])
@@ -67,18 +70,20 @@ class Bounds(unittest.TestCase):
     engine = SimpleNamespace(repo=repo, task=task, state=state, policy=config, verification=verifier,
                              store=Store(root / "guard-state", state), advance=lambda: task.update(phase="reviewer"))
     if not project_evidence.start(engine):
-        raise SystemExit("Expected two new guards")
-    project_evidence.step(engine)
-    if task["phase"] != "independent_verify":
-        raise SystemExit("Review opened before checking both guards")
-    project_evidence.step(engine)
+        raise SystemExit("Expected two guards and two distinct call sites")
+    expected = [(None, "detected", [bound]), (None, "survived", []),
+                (5, "detected", [bound]), (6, "survived", [])]
+    for _ in expected:
+        if task["phase"] != "independent_verify":
+            raise SystemExit("Review opened before checking all guards")
+        project_evidence.step(engine)
     project_evidence.require(engine)
-    checks = [(row["status"], row["failed"]) for row in task["guard_checks"]]
-    if (checks != [("detected", [bound]), ("survived", [])] or task["phase"] != "reviewer"
-            or set(project_evidence.unresolved(task)) != {"G2"}
+    checks = [(row.get("call_line"), row["status"], row["failed"]) for row in task["guard_checks"]]
+    if (checks != expected or task["phase"] != "reviewer"
+            or set(project_evidence.unresolved(task)) != {"G2", "G4"}
             or state["model_calls"] or repo.resolve("HEAD") != head or repo.text("status", "--porcelain")):
         raise SystemExit(f"Unexpected guard evidence or checkout change: {checks}")
-    print("Verified Podman guard checks: one bound assertion detected a change, one survived for review.")
+    print("Verified Podman guard checks. Two detections, two survivors including the untested caller. No model calls.")
 
 
 def check_project_setup(root, product, configuration):
@@ -218,9 +223,15 @@ def check_project_commands(root, product, image):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
+    parser.add_argument("--guards-only", action="store_true", help="Run only the isolated guard fixture")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="agent-podman-integration-") as directory:
         root = Path(directory)
+        if args.guards_only:
+            if not re.fullmatch(r"[^\s]+@sha256:[0-9a-f]{64}", args.image):
+                parser.error("--guards-only requires a local image pinned by digest")
+            check_guard_trials(root, args.image)
+            return
         product = root / "product"
         build_product(product)
         configuration = policy(product)

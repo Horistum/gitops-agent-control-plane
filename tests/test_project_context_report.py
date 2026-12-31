@@ -69,6 +69,35 @@ class ContextReportTests(unittest.TestCase):
         self.assertEqual(before, self.snapshot())
         return text
 
+    def test_lookup_cost_and_blank_only_return_do_not_count_cache_twice(self):
+        blob = "a" * 64
+        self.call({"a.py#L1-L1": dict(content="a\n", sha256=blob, excerpt=dict(start=1, end=1)),
+                   "a.py#L4-L4": dict(content="é", sha256=blob, excerpt=dict(start=4, end=4))},
+                  role="developer", ask=["a.py"], usage=dict(input_tokens=20, cached_input_tokens=15,
+                                                              output_tokens=2))
+        self.call({"a.py": dict(content="a\n\n\né", sha256=blob)}, turn=1, role="developer",
+                  verdict="ready", retrieval={"synthesis_turn": True})
+        first, last = json.loads(self.invoke("--json"))["calls"]
+        self.assertEqual(first["lookup_result"], dict(new_bytes=2, new_blank_bytes=2, searches_with_hits=0))
+        self.assertEqual(last["repeated_source_bytes"], 4)
+        text = self.invoke("--role", "developer")
+        self.assertIn("lookup tokens 22 | next input new bytes 2 | of which blank lines 2", text)
+        self.assertIn("synthesis turn", text)
+        self.assertIn("no new nonblank lines 1", self.invoke("--summary"))
+
+    def test_lookup_returns_are_not_inferred_across_retries_or_unconfirmed_turns(self):
+        self.call({}, ask=["app.py"])
+        self.store.state["effect_epoch"] += 1
+        self.call({}, turn=1)
+        self.call({}, turn=2, error=True)
+        self.call({}, turn=3, role="developer")
+        self.call({}, turn=4, retrieval={"test_correction": {"text": "PRIVATE"}}, verdict="ready")
+        calls = json.loads(self.invoke("--json"))["calls"]
+        for i in (0, 1, 3):
+            self.assertIsNone(calls[i]["lookup_result"])
+        self.assertEqual(self.invoke().count("no confirmed adjacent return"), 3)
+        self.assertIn("proposed test corrections 0", self.invoke())
+
     def test_retained_attempts_show_only_paths_and_distinguish_input_from_next_request(self):
         self.call({"old.py": {"content": "PRIVATE"}}, role="test_design", verdict="ready")
         self.store.state["task"].update(attempt=2)

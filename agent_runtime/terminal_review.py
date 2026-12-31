@@ -71,6 +71,10 @@ def _review(store, decision, *, full=True):
             print("Requested correction for", _text(row["head"]), "|", _text(row["detail"]))
     task = state.get("task") or {}
     for attempt in [*state.get("archive", []), task]:
+        if full:
+            from .project_repair_report import details
+            for entry in details(attempt):
+                print("Repair | attempt", _text(attempt["attempt"]), "|", _text(entry))
         for row in attempt.get("consultations", []):
             print("Chief decision | attempt", _text(attempt["attempt"]), "|", _text(row["kind"]),
                   "|", _text(row["role"]), "->", _text(row["target"] or "owner"), "|", _text(row["head"]))
@@ -107,7 +111,8 @@ def _review(store, decision, *, full=True):
         print("Guard checks | isolated alternatives", len(task["guard_checks"]))
         from .project_evidence import report
         for row in report(task):
-            print("  ", _text(row["id"]), _text(row["path"]), "line", _text(row["line"]), _text(row["status"]))
+            site = ["call line", _text(row["call_line"])] if "call_line" in row else []
+            print("  ", _text(row["id"]), _text(row["path"]), "line", _text(row["line"]), *site, _text(row["status"]))
             if full:
                 for name in row["example_failures"]:
                     print("    Assertion", _text(name))

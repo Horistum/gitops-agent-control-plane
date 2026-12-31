@@ -9,7 +9,7 @@ from .io import Closed, digest
 from .paths import edit_scope, may_write
 from .project_mutations import select
 from .project_probe_runner import PAIRED
-from .project_repairs import separate
+from .project_repairs import autonomous, separate
 from .verification import ObservationRejected
 
 
@@ -37,7 +37,20 @@ def _guards(engine):
     task = engine.task
     scope = edit_scope(engine.policy, tester=False)
     paths = [path for path in task["working_set"] if may_write(path, **scope)]
-    return select(engine.repo, task["base"], task["head"], paths)
+    return select(engine.repo, task["base"], task["head"], paths, autonomous=autonomous(engine.policy))
+
+
+def _location(row):
+    return {key: row[key] for key in ("path", "line", "call_line") if key in row}
+
+
+def targets(engine):
+    """Direct the tester to changed branches without exposing reviews, receipts or source bytes."""
+    locations = {}
+    for guard in _guards(engine):
+        target = _location(guard)
+        locations.setdefault(target.pop("path"), []).append(target)
+    return locations
 
 
 def _request(task, guard):
@@ -72,9 +85,12 @@ def classify(task, result):
     return "inconclusive", []
 
 
-def _row(task, guard, result, identity):
+def _row(task, guard, result, identity, policy):
     status, failures = classify(task, result)
-    return dict(path=guard["path"], line=guard["line"], status=status, failed=failures, receipt=identity)
+    row = dict(_location(guard), status=status, failed=failures, receipt=identity)
+    if autonomous(policy):
+        row.update(original_sha256=guard["original_sha256"], mutated_sha256=guard["mutated_sha256"])
+    return row
 
 
 def start(engine):
@@ -105,7 +121,7 @@ def step(engine):
             return {"verification_error": exc.code or "JUNIT_INVALID"}
 
     result = engine.store.effect("guard-check", request, perform)
-    rows.append(_row(task, guard, result, engine.store.last_effect_id))
+    rows.append(_row(task, guard, result, engine.store.last_effect_id, engine.policy))
     if len(rows) == len(guards):
         engine.advance()
 
@@ -114,7 +130,7 @@ def report(task):
     """Only facts are shared. Reviewers cannot see another role's dispositions here."""
     rows = []
     for index, row in enumerate(task.get("guard_checks", []), 1):
-        rows.append(dict(id=f"G{index}", path=row["path"], line=row["line"],
+        rows.append(dict(id=f"G{index}", **_location(row),
                          status=row["status"], example_failures=row["failed"][:2]))
     return rows
 
@@ -134,8 +150,21 @@ def _resolved(row, tests, allow_gap):
         or (row["status"] == "covered" and row["test_id"] in tests))
 
 
-def review(task, output):
+def _gap(guard, reason):
+    call = f" at call line {guard['call_line']}" if "call_line" in guard else ""
+    return dict(kind="testing", severity="medium", description=(
+        f"{guard['path']}:{guard['line']} isolated guard check{call} {guard['status']}. " + reason))
+
+
+def review(task, output, *, batch=False):
     """Route gaps through normal bounded coverage repair. Never infer equivalence from a pass."""
+    if output["verdict"] == "blocked" and batch:
+        # A partial assessment cannot clear a review. Route explicit gaps
+        # to independent proof even when the reviewer also needs advice.
+        pending = unresolved(task)
+        gaps = [_gap(pending[row["id"]], row["reason"]) for row in output.get("guard_assessments", [])
+                if row["status"] == "gap" and row["id"] in pending]
+        return dict(output, findings=[*output["findings"], *gaps]) if gaps else output
     if output["verdict"] not in {"ready", "fix", "replan"}:
         return output
     refs = probe_refs(task["frozen_tests"])
@@ -146,7 +175,11 @@ def review(task, output):
         output["guard_assessments"] = rows
     pending = unresolved(task)
     gaps = []
-    if output["verdict"] == "ready":
+    # Include all unassessed paths in an existing correction. A bare fix
+    # verdict must still request a production repair, never a tests-only one.
+    correcting = batch and (any(row["severity"] != "low" for row in output["findings"])
+                            or any(row["status"] == "gap" and row["id"] in pending for row in rows))
+    if output["verdict"] == "ready" or correcting:
         # A schema-valid response can still omit or duplicate a disposition.
         # Keep the receipt unmodified and demand proof through the bounded
         # test path. Never synthesize a favourable assessment for a reviewer.
@@ -154,18 +187,14 @@ def review(task, output):
         for key, guard in pending.items():
             matches = [row for row in rows if row["id"] == key]
             if len(matches) != 1 or not _resolved(matches[0], tests, allow_gap=True):
-                gaps.append(dict(kind="testing", severity="medium", description=(
-                    f"{guard['path']}:{guard['line']} isolated guard check {guard['status']}. "
-                    "Review did not establish coverage. Isolate this condition with a valid control, "
-                    "keeping all other checks satisfied.")))
-        if not gaps:
+                gaps.append(_gap(guard, "Review did not establish coverage. Isolate this condition "
+                                 "with a valid control, keeping all other checks satisfied."))
+        if not gaps and output["verdict"] == "ready":
             validate_assessments(task, rows, allow_gap=True)
     for row in rows:
         guard = pending.get(row["id"])
         if guard and row["status"] == "gap":
-            gaps.append(dict(kind="testing", severity="medium", description=(
-                f"{guard['path']}:{guard['line']} isolated guard check {guard['status']}. "
-                + row["reason"])))
+            gaps.append(_gap(guard, row["reason"]))
     if gaps:
         return dict(output, findings=[*output["findings"], *gaps])
     return output
@@ -200,7 +229,7 @@ def require(engine):
                 or any(request.get(k) != state[k] for k in ("runtime_hash", "policy_hash"))
                 or request.get("item") != task["id"] or request.get("attempt") != task["attempt"]
                 or request["payload"] != _request(task, guard)
-                or row != _row(task, guard, value["output"], identity)):
+                or row != _row(task, guard, value["output"], identity, engine.policy)):
             raise Closed("Guard trial does not match the reviewed candidate.")
     from .change_review import REVIEW_ROLES
     for role, result in task["role_results"].items():

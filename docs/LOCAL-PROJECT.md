@@ -213,6 +213,10 @@ The `Repeat %` column gives the repeated share of prepared source bytes.
 `Lookup tokens` sums reported input and output on calls that returned
 `need_context`. It excludes the cost of the later reply that did the work.
 Zero lookups cost zero. A missing counter on a lookup remains unknown.
+Each detailed lookup shows its own reported cost and the new source bytes,
+blank line bytes and search hits delivered in the next confirmed round.
+An interrupted call, role switch or missing adjacent round leaves
+`lookup_result` unknown. Search results can still help without new source lines.
 
 The summary lists chief consultations by attempt and turn. Use
 `agentctl context --role chief_plan` to see which role requested help,
@@ -312,7 +316,14 @@ review. Its regression must fail on the affected revision. With no remaining
 test slot the run stops before spending another repair on unverified code.
 
 The controller offers only eligible routes. Each role can consult once per
-attempt. Continuing consumes a repair and counts against the existing
+attempt by default. With `autonomous_repair=v1` a second consultation for
+the role requires both a different candidate and a distinct cause.
+The controller identifies repeats by an identical guard trial or matching
+finding kind and whitespace-normalized description. A shared acceptance
+criterion alone is insufficient. New findings with a clear remedy can go
+directly to the appropriate role. A blocked reviewer reporting an explicit
+guard gap still needs independent evidence. Continuing consumes a repair
+and counts against the existing
 call and token limits. The consultation cannot approve the plan, replace
 a required review, enlarge the budget, override an owner-selected hunk,
 authorize a high-risk plan or retry a call of unknown outcome.
@@ -326,7 +337,18 @@ supervisor still waits for the owner before a local merge.
 New v2 runs use the `unittest/v1` independent check protocol. Before you
 confirm the run, the preview lists the primary test path and all reserved
 supplemental paths. New direct Codex runs using built-in unittest discovery
-bind `evidence_review=v1` to the policy. They have separate allowances for
+bind `evidence_review=v1` and `autonomous_repair=v1` to the policy.
+Before the first suite is frozen, one initial correction can fix a
+rejected test binding or a mismatch on the original code when repairs are
+enabled. Inspect the counters and reason in `agentctl status`. Use
+`agentctl diff` for private findings and sample identities.
+
+When a rejected baseline draft fits the context, the tester can correct
+unique nonoverlapping substrings or fix bindings without rewriting the
+module. The controller checks identities and observed outcomes, regenerates
+the probe harness and requires fresh original and candidate evidence.
+An oversized draft uses the normal proposal path. No correction can use
+this mechanism to rewrite a frozen suite. New projects have separate allowances for
 production and test-only repairs. The defaults allow two of each and reserve
 four supplemental modules. A correction that changes production and adds a
 test spends a production repair. A return to the tester alone spends a test
@@ -409,10 +431,15 @@ controller for a run already in progress.
 
 ### Measuring whether independent tests catch a missing check
 
-With `evidence_review=v1`, a green candidate can trigger up to three extra
-local Podman executions. The controller samples new, simple Python rejection
-conditions in writable production functions. It replaces a single `raise`
-with `pass` in each disposable snapshot. No trial changes a Git object,
+On new autonomous runs, a green candidate can trigger up to eight extra
+local Podman executions. The earlier evidence-only profile allows three.
+The controller samples new, simple Python rejection conditions in writable
+production functions. It disables a single rejection in each disposable
+snapshot. For eligible shared validators it can also disable the rejection
+at a single call site while preserving the arguments and other callers.
+The tester receives the sampled locations to design independent controls.
+Reviewers receive measured results and must assess each remaining gap.
+Compatible test gaps are grouped into one return. No trial changes a Git object,
 the working tree or the saved candidate. Each execution has a separate
 receipt bound to the exact candidate and frozen tests. It uses no model call.
 
@@ -439,6 +466,14 @@ controller can focus unchanged Python functions out of the source view
 while preserving the patch, explicit reads and frozen test bodies. Each
 fresh dispatch checks an estimated minimum for the remaining roles,
 including known frozen test bytes. Additional work can exceed that estimate.
+
+New developer turns retain useful dependency excerpts alongside planned
+edit regions when space permits. A `synthesis turn` asks the developer to
+finish or identify a blocker after repeated overlapping reads have delivered
+the requested evidence and one small complete dependency. A lookup that
+adds only blank lines outside literals can also close the lookup sequence.
+The original requested text stays intact. A concrete blocker may still
+go to the chief. No lookup result grants a successful role verdict.
 
 The v2 handoff summarizes data boundaries, frozen module counts, bindings
 per criterion and reproduced repairs. A passing count applies only to

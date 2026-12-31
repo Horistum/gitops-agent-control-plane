@@ -30,7 +30,7 @@ def _sources(payload):
             kind = "excerpts" if part else "full"
             raw = source["content"].encode()
             size += len(raw)
-            # Retain byte lengths, never the source text, until receipt ordering.
+            # Retain only lengths and blank line accounting until receipt ordering.
             # Historical rows without blob provenance can match exact reads only.
             path = name.rsplit("#L", 1)[0] if part else name
             blob = source.get("sha256")
@@ -39,12 +39,15 @@ def _sources(payload):
             identity = (path, blob or (name, digest(raw)))
             if part:
                 start, end = part["start"], part["end"]
-                lengths = [len(line.encode()) for line in source["content"].splitlines(keepends=True)]
+                lengths = [(len(line.encode()), not line.strip())
+                           for line in source["content"].splitlines(keepends=True)]
                 if type(start) is not int or type(end) is not int or start < 1 or end - start + 1 != len(lengths):
                     raise Closed("Invalid context line range")
                 spans.append((identity, start, lengths))
             else:
-                spans.append((identity, None, len(raw)))
+                blank = sum(len(line.encode()) for line in source["content"].splitlines(keepends=True)
+                            if not line.strip())
+                spans.append((identity, None, (len(raw), blank)))
         inputs[kind or "omitted"].append(_path(name))
     inputs["omitted"].extend(_path(name) for name in payload.get("omitted_paths", []))
     return dict(source_bytes=size, _spans=spans, **inputs)
@@ -52,25 +55,31 @@ def _sources(payload):
 
 def _unique_bytes(spans, seen):
     """Count each blob line once per path, attempt and role, including overlaps."""
-    new = 0
+    new = blank = 0
     for identity, first, size in spans:
         observed = seen.setdefault(identity, {})
         if observed is None:  # Whole file already supplied.
             continue
         if first is None:
-            prior = sum(observed.values())
-            if prior > size:
+            length, whitespace = size
+            prior = sum(n for n, _ in observed.values())
+            prior_blank = sum(n for n, empty in observed.values() if empty)
+            if not 0 <= whitespace - prior_blank <= length - prior:
                 raise Closed("Inconsistent context source byte counts")
-            new += size - prior
+            new += length - prior
+            blank += whitespace - prior_blank
             seen[identity] = None
         else:
-            for index, length in enumerate(size, first):
+            for index, pair in enumerate(size, first):
                 if index not in observed:
-                    observed[index] = length
+                    observed[index] = pair
+                    length, empty = pair
                     new += length
-                elif observed[index] != length:
+                    if empty:
+                        blank += length
+                elif observed[index] != pair:
                     raise Closed("Inconsistent context source line lengths")
-    return new
+    return new, blank
 
 
 def _row(request, output, status, reasoning):
@@ -105,11 +114,14 @@ def _row(request, output, status, reasoning):
                final_test_turn=bool(retrieval.get("final_test_turn")),
                final_architect_turn=bool(retrieval.get("final_architect_turn")),
                stalled=bool(retrieval.get("stalled")),
+               synthesis_turn=retrieval.get("synthesis_turn") is True,
                **_sources(payload), searches=len(searches),
                searches_with_hits=sum(bool(r.get("matches")) for r in searches.values()),
                requested_files=[_path(name) for name in response.get("requested_files", [])],
                requested_searches=len(response.get("requested_searches", [])),
                edits=len(response.get("edits", [])) if response else None)
+    if "test_correction" in retrieval:
+        row["test_corrections"] = len(response.get("corrections", [])) if response else None
     adjustments = retrieval.get("excerpt_adjustments", {})
     compact = retrieval.get("delivery_compaction")
     if compact is not None:
@@ -152,10 +164,23 @@ def context_report(store, role=None):
         raise Closed("Model reservations and context evidence differ")
     rows.sort(key=lambda r: (r["epoch"], r["attempt"] or 0, r["turn"]))
     previous, seen = {}, {}
+    last = None
     for row in rows:
         key = row["role"], row["attempt"]
-        row["unique_source_bytes"] = _unique_bytes(row.pop("_spans"), seen.setdefault(key, {}))
+        new, blank = _unique_bytes(row.pop("_spans"), seen.setdefault(key, {}))
+        row.update(unique_source_bytes=new, new_blank_bytes=blank)
         row["repeated_source_bytes"] = row["source_bytes"] - row["unique_source_bytes"]
+        # A lookup is paid for on the requesting turn. Attribute only an
+        # adjacent delivery to it, never a later retry, repair or role.
+        if row["verdict"] == "need_context":
+            row["lookup_result"] = None
+        if (last and last["verdict"] == "need_context" and last["status"] == "recorded"
+                and row["status"] in {"recorded", "saved"}
+                and (last["role"], last["attempt"]) == key and row["epoch"] == last["epoch"]
+                and row["turn"] == last["turn"] + 1 and row["round"] == last["round"] + 1):
+            last["lookup_result"] = dict(new_bytes=new, new_blank_bytes=blank,
+                                         searches_with_hits=row["searches_with_hits"])
+        last = row
         current = set(row["full"] + row["excerpts"])
         before = previous.get(key, set()) if row["round"] > 1 else set()
         row["dropped"] = sorted(before - current)
@@ -199,6 +224,11 @@ def _summary(rows):
     print("Source bytes count prepared inputs. * means partial, - means unreported. Cached input is included.")
     print("Repeated bytes count identical source lines by path and blob within each role and attempt.")
     print("Lookup tokens count reported input plus output on need_context replies only.")
+    linked = [r["lookup_result"] for r in rows if r.get("lookup_result")]
+    if linked:
+        print("Observed lookup returns", len(linked), "| no new nonblank lines",
+              sum(r["new_bytes"] == r["new_blank_bytes"] for r in linked),
+              "| searches with hits", sum(r["searches_with_hits"] for r in linked))
     reduced = [r["compaction"] for r in rows if "compaction" in r]
     if reduced:
         print("Compacted requests", len(reduced), "| input bytes removed before label",
@@ -224,7 +254,7 @@ def print_context(root, *, role=None, json_output=False, summary=False):
     if summary:
         _summary(report["calls"])
         return 0
-    print("Prepared inputs and response requests for the next turn. Dropped compares consecutive inputs.")
+    print("Dropped compares exact selectors. Overlapping ranges may still cover those lines.")
     if not report["calls"]:
         print("No matching model calls.")
     for row in report["calls"]:
@@ -234,11 +264,24 @@ def print_context(root, *, role=None, json_output=False, summary=False):
             flags += " | final architect turn"
         if row["stalled"]:
             flags += " | stalled"
+        if row["synthesis_turn"]:
+            flags += " | synthesis turn"
         print(row["role"], "| attempt", row["attempt"] or "-", "| round", row["round"],
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
               "| new", row["unique_source_bytes"], "| repeated", row["repeated_source_bytes"],
               "| follow-ups left", str(remaining if remaining is not None else "-") + flags)
         _print_referral(row)
+        if "lookup_result" in row:
+            usage = row["usage"]
+            tokens = (usage["input_tokens"] + usage["output_tokens"]
+                      if {"input_tokens", "output_tokens"} <= usage.keys() else "-")
+            result = row["lookup_result"]
+            if result is None:
+                print("   lookup tokens", tokens, "| no confirmed adjacent return")
+            else:
+                print("   lookup tokens", tokens, "| next input new bytes", result["new_bytes"],
+                      "| of which blank lines", result["new_blank_bytes"],
+                      "| searches with hits", result["searches_with_hits"])
         if "compaction" in row:
             compact = row["compaction"]
             print("   compacted", compact["level"], "| input bytes removed before label", compact["saved_bytes"])
@@ -254,7 +297,9 @@ def print_context(root, *, role=None, json_output=False, summary=False):
                 print("  ", key.replace("_", " "), len(paths), ascii(paths[:12]) + suffix)
         if row["requested_searches"]:
             print("   requested searches", row["requested_searches"])
-        if row["role"] == "tester" and row["edits"] is not None:
+        if row.get("test_corrections") is not None:
+            print("   proposed test corrections", row["test_corrections"])
+        elif row["role"] == "tester" and row["edits"] is not None:
             ignored = row["edits"] and row["verdict"] != "ready"
             print("   ignored test edits" if ignored else "   proposed test edits", row["edits"])
     return 0

@@ -199,8 +199,15 @@ def add_contract(state, payload):
         check["observed"] = frozen.get("checks", [])
         if check.get("evidence_review"):
             from .project_evidence import probe_refs, report
-            check["observed"] = [dict(row, ref=ref) for ref, row in zip(probe_refs(frozen), check["observed"])]
+            refs = probe_refs(frozen)
+            check["observed"] = [dict(row, ref=ref) for ref, row in zip(refs, check["observed"])]
             check["guard_checks"] = report(task)
+            if policy["project_workflow"].get("autonomous_repair") == "v1":
+                # The complete test IDs are already in the observed catalog.
+                # CLI reports and durable check receipts keep the original IDs.
+                short = {identity: ref for ref, identity in refs.items()}
+                for guard in check["guard_checks"]:
+                    guard["example_failures"] = [short.get(t, t) for t in guard["example_failures"]]
         proofs = frozen.get("repair_proofs", [])
         if not proofs and task.get("repair_proof"):
             proofs = [task["repair_proof"]]
@@ -219,7 +226,7 @@ def add_contract(state, payload):
             check["earlier_reproductions"] = previous
 
 
-def _tester_instructions(check):
+def _tester_instructions(check, *, correcting=False):
     kinds = {row["kind"] for row in check.get("required", [])}
     strict = check.get("quality_control") == "v2"
     economy = check.get("delivery_economy") == "v1"
@@ -301,7 +308,8 @@ def _tester_instructions(check):
                  "input tested through a new feature can fail on the base.")
     else:
         text += " Compatibility requires base_failures=[]."
-    return text + " On context requests return empty probes, bindings and edits."
+    changes = "corrections" if correcting else "edits"
+    return text + f" On context requests return empty probes, bindings and {changes}."
 
 
 def instructions(payload):
@@ -321,7 +329,12 @@ def instructions(payload):
     phase = payload["phase"]
     economy = check.get("delivery_economy") == "v1"
     if phase == "tester":
-        text += _tester_instructions(check)
+        text += _tester_instructions(check, correcting="test_correction" in payload["retrieval"])
+        if payload["retrieval"].get("guard_targets"):
+            text += (" guard_targets samples changed rejections by source line. Where supported, "
+                     "isolate each call_line to a shared check with its own valid and invalid input. "
+                     "Exercise sibling paths together through public behavior. Derive expected results "
+                     "from the criteria, never from line numbers or implementation details.")
     elif phase in REVIEW_ROLES:
         text += (" Independently inspect each observed probe and its actual assertions against the criteria. "
                  "On ready list every observed probe exactly once in checked_probes. If a counterexample is "
@@ -347,8 +360,13 @@ def instructions(payload):
             text += " Use each observed test_id in checked_probes."
         guards = check.get("guard_checks", [])
         if guards:
-            text += (" guard_checks removed each indicated raise separately in isolated copies. "
-                     "Detected means a bound assertion failed. Check every condition and alternate rejection path.")
+            if any("call_line" in row for row in guards):
+                text += (" Each guard_checks trial suppresses one rejection, scoped to call_line when "
+                         "specified. Detection by one caller cannot establish protection of another. "
+                         "Assess all surviving and inconclusive paths together even when requesting a fix.")
+            else:
+                text += (" guard_checks removed each indicated raise separately in isolated copies. "
+                         "Detected means a bound assertion failed. Check every condition and alternate rejection path.")
         if any(row["status"] != "detected" for row in guards):
             text += (" For each survived or inconclusive check return one guard_assessments entry "
                      "on ready. Use covered only with an exact "

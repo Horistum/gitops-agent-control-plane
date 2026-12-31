@@ -40,8 +40,11 @@ on the remaining route. It does not predict how many turns will be needed.
 The preview and `agentctl budget` show a separate recovery target.
 At medium risk a defect at review normally adds a developer, a supplemental
 tester and a new reviewer. Acceptance appears once in the main route.
-Two corrections and one possible chief consultation therefore add seven
-calls to a seven-call route. The remaining call allowance also pays for
+Two production corrections and one possible chief consultation therefore
+add seven calls to a seven-call route. On fresh direct Codex projects two
+test-only returns can add four more calls, and correcting the first test
+draft can add one. These are contingencies. A later issue at acceptance
+can require another review. The remaining call allowance also pays for
 extra lookups. The controller recalculates the route, available test
 modules, remaining repair count and role balances before each normal call.
 It prices each potential correction using the larger of the current
@@ -52,6 +55,12 @@ The recovery target is a planning estimate. The protected amount limits
 optional retrieval without charging the ledger. If the full target is
 out of reach, the controller protects whole affordable repair cycles
 first. An early architect lookup may take priority over optional advice.
+On new autonomous runs the controller protects up to two repair cycles
+at the default settings. It also protects the first test correction when
+affordable. It quotes the current request directly and accounts for any
+observed mean charge above the later roles' minimums before offering
+optional reads. The same measured costs constrain discretionary advice
+and its replacement quote. An unknown prior charge remains in the ledger.
 The hard floor still covers the actual request and downstream checks.
 Only the owner can raise a run cap. A role ceiling and the call limit
 remain fixed. A last review can still block, demand a fix or replan.

@@ -1,6 +1,17 @@
 """Pack overlapping reads of the same Git snapshot without widening a selector."""
 from __future__ import annotations
 
+import re
+
+from .project_repairs import autonomous
+
+
+def developer_window(policy, task, phase):
+    """Keep the original lookup path for critical, owner-directed and repair turns."""
+    return (phase == "developer" and autonomous(policy) and task.get("risk") in {"low", "medium"}
+            and not task.get("critical") and not task.get("candidate_critical_paths")
+            and not task.get("revision_hunks") and not task.get("repairs"))
+
 
 def prefer_requested_windows(task, phase, retained, previous, *, planning_targets=()):
     """Do not promote a narrow follow-up back to the full file through optional retention."""
@@ -97,12 +108,13 @@ def _compact(sources):
     return result
 
 
-def _gaps(path, part, sources):
+def _gaps(path, part, sources, *, observed_blob=None):
     """Return only unsupplied ranges, relative to the same immutable Git blob."""
     first, last = part["start"], part["end"]
     spans = sorted((row["excerpt"]["start"], row["excerpt"]["end"])
-                   for q, row in sources.items() if row.get("excerpt") and "content" in row
-                   and q.rsplit("#L", 1)[0] == path)
+                   for q, row in sources.items() if row.get("excerpt") and q.rsplit("#L", 1)[0] == path
+                   and ("content" in row if observed_blob is None
+                        else row.get("observed_sha256") and row.get("sha256") == observed_blob))
     for start, end in spans:
         if first > last:
             return
@@ -111,6 +123,49 @@ def _gaps(path, part, sources):
         first = max(first, end + 1)
     if first <= last:
         yield first, last
+
+
+def blank_extension(repo, head, query, row, seen):
+    """Recognize Python layout gaps only when the complete blob proves they are blank.
+
+    Two adjacent windows can leave a pair of empty lines between them. Keep
+    the requested lines in the decision turn. Do not grant additional lookups
+    just for those separators. A blank inside a multiline literal is data.
+    """
+    from io import StringIO
+    import tokenize
+    from .io import digest
+
+    path = query.rsplit("#L", 1)[0] if "excerpt" in row else query
+    if not path.endswith(".py") or not row.get("sha256"):
+        return False
+    lines = row["content"].splitlines(keepends=True)
+    part = row.get("excerpt", dict(start=1, end=len(lines)))
+    gaps = list(_gaps(path, part, seen, observed_blob=row["sha256"]))
+    if not gaps or gaps == [(part["start"], part["end"])]:
+        return False
+    unseen = {n for a, b in gaps for n in range(a, b + 1)}
+    if any(lines[n - part["start"]].strip(" \t\r\n") for n in unseen):
+        return False
+    # Tokenizing a fragment can mistake a line of a string for whitespace.
+    # Bound this local proof and keep the normal allowance on uncertainty.
+    text = (repo.context(head, [path], 100_000)[path].get("content", "")
+            if "excerpt" in row else row["content"])
+    if not text or len(text) > 100_000 or digest(text.encode()) != row["sha256"]:
+        return False
+    source = StringIO(text, newline=None)
+    if len(source.readlines()) != len(text.splitlines()):
+        return False
+    source.seek(0)
+    try:
+        for token in tokenize.generate_tokens(source.readline):
+            if token.type == tokenize.ERRORTOKEN:
+                return False
+            if token.type == tokenize.NL:
+                unseen.discard(token.start[0])
+    except (SyntaxError, tokenize.TokenError):
+        return False
+    return not unseen
 
 
 def _uncovered(query, part, sources):
@@ -151,13 +206,34 @@ def read_windows(repo, head, paths, omitted, maximum):
     return sources, [q for q in omitted[spare:] if q not in sources]
 
 
-def complementary_excerpt(query, row, sources):
+def named_declaration(lines, objective):
+    """Navigation hint inside an already verified Python dependency."""
+    terms = set(re.findall(r"\w+", objective.casefold()))
+    for i, line in enumerate(lines):
+        match = re.match(r"^(?:async )?(?:def|class) (\w+)\b", line)
+        if match and match[1].casefold() in terms:
+            return i
+    return None
+
+
+def complementary_excerpt(query, row, sources, *, objective=None):
     """Include a recent dependency only where its lines are still absent."""
     if "excerpt" not in row:
-        # A partial explicit read of a previously full dependency is deliberate.
-        if any(r.get("excerpt") and q.rsplit("#L", 1)[0] == query for q, r in sources.items()):
-            return None
-        return query, row
+        if not any(r.get("excerpt") and q.rsplit("#L", 1)[0] == query for q, r in sources.items()):
+            return query, row
+        # A search can supply a few incidental lines of the very module
+        # containing the requested API. Retain the unseen declaration window
+        # without resending the hit or expanding an explicit partial request.
+        if objective and query.endswith(".py"):
+            from .git import EXCERPT_LINES
+            lines = row["content"].splitlines(keepends=True)
+            index = named_declaration(lines, objective)
+            if index is not None:
+                part = dict(start=1, end=len(lines), total_lines=len(lines))
+                for first, last in _gaps(query, part, sources):
+                    if first <= index + 1 <= last and last - first < EXCERPT_LINES:
+                        return _slice(query, dict(row, excerpt=part), first, last)
+        return None
     gaps = list(_gaps(query.rsplit("#L", 1)[0], row["excerpt"], sources))
     return _slice(query, row, *gaps[0]) if len(gaps) == 1 else None
 
@@ -175,3 +251,42 @@ def supplied(query, sources):
         return True
     part = {"start": int(first), "end": int(last)}
     return not any(_gaps(path, part, sources))
+
+
+def synthesis_ready(task, previous, sources):
+    """Finish an overlapping developer lookup with the requested evidence in hand.
+
+    Only close a chain that has delivered a single small, complete dependency
+    alongside previously observed files. A new search, partial implementation
+    or an unresolved selector can still require another read.
+    """
+    activity = task.get("context_activity", [])
+    requests = task.get("requested_files", [])
+    if (len(activity) < 2 or any(event["kind"] != "need_context" for event in activity[-2:])
+            or activity[-1].get("searches") or activity[-1].get("facts")
+            or not requests or not all(supplied(q, sources) for q in requests)):
+        return False
+    paths = {q.rsplit("#L", 1)[0] for q in requests}
+    seen = previous["sources"]
+    prior_paths = {q.rsplit("#L", 1)[0] for q, record in seen.items() if record.get("observed_sha256")}
+    added = set()
+    fresh = total = 0
+    for query, row in sources.items():
+        if not row.get("content") or not row.get("sha256"):
+            return False
+        path = query.rsplit("#L", 1)[0] if "excerpt" in row else query
+        if path not in paths:
+            continue
+        total += len(row["content"].encode())
+        if seen.get(path, {}).get("observed_sha256") == row["sha256"]:
+            continue
+        lines = row["content"].splitlines(keepends=True)
+        part = row.get("excerpt", dict(start=1, end=len(lines), total_lines=len(lines)))
+        for start, end in _gaps(path, part, seen, observed_blob=row["sha256"]):
+            # A small delta in an already seen file may complete a previously
+            # unknown declaration or string. Never infer that it is trivial.
+            if path in prior_paths or part["start"] != 1 or part["end"] != part["total_lines"]:
+                return False
+            added.add(path)
+            fresh += sum(len(line.encode()) for line in lines[start - 1:end])
+    return len(paths) >= 3 and len(added) == 1 and 0 < fresh <= 2_000 and 10 * fresh <= total

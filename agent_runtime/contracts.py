@@ -105,6 +105,11 @@ def response_schema(payload):
             fields["probes"] = array(obj({"criterion_id": text(128, 1),
                 "kind": enum(*kinds),
                 "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), min(count, 256))
+            if "test_correction" in retrieval:
+                # The controller owns the single draft path and appends the generated probes.
+                del fields["edits"]
+                fields["corrections"] = array(obj({"original": text(4000, 1),
+                                                    "replacement": text(8000)}), 16)
         elif phase not in {"architect", "test_design"}:
             check = retrieval["independent_checks"]
             count = len(check.get("observed", [])) if check.get("evidence_review") else 0
@@ -180,6 +185,7 @@ PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
 PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["evidence_review"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["autonomous_repair"] = enum("v1")
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -226,6 +232,8 @@ def validate_configuration(policy, goal):
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
     quality = workflow.get("quality_control") == "v2"
+    if "autonomous_repair" in workflow and workflow.get("evidence_review") != "v1":
+        raise Closed("Autonomous repair requires evidence review.")
     if "evidence_review" in workflow and (workflow.get("delivery_economy") != "v1"
             or policy["reasoning"]["kind"] != "codex" or policy["reasoning"].get("worker") is not None
             or policy["execution"]["kind"] != "podman"):
