@@ -144,7 +144,7 @@ def _excerpts(engine, path, source, *, targeted=False, appended_test=None):
         if not hunks or len(hunks) > 64:
             return {}
         windows = _windows(text, hunks, targeted=targeted, appended_test=appended_test)
-    except (Closed, SyntaxError, UnicodeError, RecursionError, ValueError, OverflowError):
+    except (Closed, SyntaxError, UnicodeError, RecursionError, ValueError, OverflowError, MemoryError):
         # Optional navigation must never hide an edit on an ambiguous input.
         return {}
     return _window_rows(path, source["sha256"], windows)
@@ -224,7 +224,7 @@ def design_repeats(engine, payload, previous):
                 note = dict(omitted_examples=[[a + 1, b, name] for a, b, name in spans])
             else:
                 continue
-        except (SyntaxError, RecursionError, ValueError, OverflowError):
+        except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError):
             continue
         if (not parts or len(sources) - 1 + len(parts) > policy["limits"]["context_files"]
                 or not parts.keys().isdisjoint(sources)

@@ -136,10 +136,13 @@ def provider_request(payload):
                 "Distinguish inherited behavior from a new defect. Never waive a check, prescribe a test "
                 "result, grant scope, raise budget or approve. Optionally select up to three exact tracked "
                 "paths or excerpts for the next role in requested_files. No lookups of your own.")
+        if payload["retrieval"].get("return_estimates"):
+            role += (" return_estimates compares later calls and tokens for one pass. Among remedies "
+                     "that fully address the blocker, prefer the least costly. Estimates cannot waive evidence.")
     elif payload.get("retrieval", {}).get("can_consult"):
         role += (" If genuinely blocked, describe the exact obstacle, evidence and decision needed in "
                  "the blocked summary for the chief architect. Use normal retrieval for simple reads.")
-        if phase == "architect" and payload["retrieval"].get("delivery_economy") == "v1":
+        if phase in {"architect", "developer"} and payload["retrieval"].get("delivery_economy") == "v1":
             role += (" Name missing files and line ranges in the summary. Missing context alone is a "
                      "retrieval obstacle. Base finding severities on actual defects and risks.")
     handoff = payload.get("retrieval", {}).get("quality_handoff", {})
@@ -149,8 +152,9 @@ def provider_request(payload):
     if handoff and "architect_consultation" in payload["retrieval"]:
         role += (" For a repeated defect explain which assumption failed and how to verify the correction. "
                  "Prior passing checks do not resolve a new finding. Use the narrowest sufficient route.")
+    from .project_efficiency import prompt_view
     return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + role + instructions(payload),
-            "input": payload, "output_schema": response_schema(payload)}
+            "input": prompt_view(payload), "output_schema": response_schema(payload)}
 
 
 class Reasoning:

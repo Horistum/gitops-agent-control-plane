@@ -152,7 +152,7 @@ def focus_frozen(policy, task, payload, seen, *, forecast=False):
         if payload["phase"] == "tester" and not separate(policy):
             try:
                 spans = list(_other_regressions(task, path, before))
-            except (SyntaxError, RecursionError, ValueError, OverflowError):
+            except (SyntaxError, RecursionError, ValueError, OverflowError, MemoryError):
                 continue
         spans.append((first, first + wrapper.count("\n"), "generated assertion adapter"))
         parts = _parts(path, text, spans, sha, retain_blank=separate(policy))

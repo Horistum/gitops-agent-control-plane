@@ -12,7 +12,7 @@ import re
 from control_plane_core import context_view, fingerprint
 from control_plane_core.schema import validate_instance
 
-from . import project_checks, project_repairs
+from . import project_checks, project_fresh, project_repairs
 from .authorization import risk_exceeded
 from .change_review import REVIEW_ROLES
 from .context import context_revision, role_view
@@ -143,7 +143,7 @@ def _reset_context(task, issue, target, reads):
     for key in ("context_rounds", "context_activity", "search_results", "external_facts"):
         task.pop(key, None)
     task["requested_files"] = reads
-    if not issue.get("recovered_draft"):
+    if not (issue.get("recovered_draft") or issue.get("fresh_evidence")):
         task.get("memory", {}).pop(target, None)
 
 
@@ -204,11 +204,17 @@ def request(engine, role, reason, *, kind="blocked", review=None):
             # A tester can correct its own evidence, never a production defect.
             proof_only = role == "tester" and kinds <= {"testing", "evidence"}
             if (kind == "blocked" and row.get("verdict") == "blocked" and kinds == {"evidence"}
-                    and all(f["severity"] != "critical" for f in findings) and _recovery_retry(state, role)):
-                resume = True
-                issue.update(recovered_draft=True, resume_repair=True, binding=_identity(task, resume=True))
+                    and all(f["severity"] != "critical" for f in findings)):
+                if _recovery_retry(state, role):
+                    resume = True
+                    issue.update(recovered_draft=True, resume_repair=True, binding=_identity(task, resume=True))
+                elif (role == "developer" and not state.get("abandoned_effects") and project_fresh.eligible(state)
+                      and row["findings"] == task["role_results"][role]["findings"]
+                      and not row.get("replacements") and not row.get("edits")):
+                    issue.update(fresh_evidence=True, evidence_id=engine.store.last_effect_id,
+                                 binding=_identity(task, resume=True))
             if (not project_repairs.autonomous(policy) or kind != "blocked"
-                    or (role not in REVIEW_ROLES and not resume and not proof_only)
+                    or (role not in REVIEW_ROLES and not resume and not proof_only and not issue.get("fresh_evidence"))
                     or not kinds <= {"security", "correctness", "testing", "evidence"}):
                 return False
             issue["severe"] = True
@@ -269,7 +275,7 @@ def request(engine, role, reason, *, kind="blocked", review=None):
         projected = dict(state, task=dict(task, consultation=issue))
         if not route_options(projected):
             return False
-    if resume:
+    if resume or issue.get("fresh_evidence"):
         issue.update(_retry_size(engine, issue))
     task.update(consultation=issue, phase="chief_plan")
     return True
@@ -377,6 +383,11 @@ def route_options(state):
     issue = task["consultation"]
     role = issue["role"]
     policy = state.get("policy", {})
+    if issue.get("fresh_evidence"):
+        valid = (role == "developer" and issue.get("severe") and issue.get("kinds") == ["evidence"]
+                 and not issue.get("resume_repair") and issue["binding"] == _identity(task, resume=True)
+                 and project_fresh.eligible(state))
+        return {"ready": role} if valid else {}
     if issue.get("recovered_draft"):
         valid = (issue.get("resume_repair") and issue.get("severe") and issue.get("kinds") == ["evidence"]
                  and issue["binding"] == _identity(task, resume=True) and _recovery_retry(state, role))
@@ -385,6 +396,8 @@ def route_options(state):
         # No new charge, route, or test slot. Advice returns to the same
         # authorized source edit or the run stops.
         return {"ready": role} if _resume_repair(policy, task, role) else {}
+    if role == "developer" and issue.get("severe"):
+        return {}
     options = {"ready": role}
     if role != "architect" and not task.get("supplement") and not issue.get("severe"):
         options["replan"] = "architect"
@@ -467,9 +480,12 @@ def _repair_inventory(engine, issue, seen):
 def _payload(engine):
     task, policy = engine.task, engine.policy
     issue = task["consultation"]
-    if (task["phase"] != "chief_plan" or issue["binding"] != _identity(task, resume=issue.get("resume_repair"))
+    bound = issue.get("resume_repair") or issue.get("fresh_evidence")
+    if (task["phase"] != "chief_plan" or issue["binding"] != _identity(task, resume=bound)
             or not enabled(policy)):
         raise Closed("Chief consultation no longer matches the blocked attempt.")
+    if issue.get("fresh_evidence"):
+        project_fresh.check_receipt(engine, issue)
     limits = policy["limits"]
     pending = engine.state.get("pending")
     # Call counts can change on reservation. Rebuild everything else from the
@@ -487,7 +503,8 @@ def _payload(engine):
     paths = region_sources(plan.get("spans", [])) or sorted(seen)
     paths = paths[:min(6, limits["context_files"])]
     sources, omitted = read_windows(engine.repo, task["head"], paths, [], min(CONSULT_BYTES, limits["context_bytes"]))
-    private = {"cases", "supplement_reason", "causes", "guard_repairs", "retry_bytes", "retry_region_bytes"}
+    private = {"cases", "supplement_reason", "causes", "guard_repairs",
+               "retry_bytes", "retry_region_bytes", "evidence_id"}
     visible = {key: value for key, value in issue.items() if key not in private}
     retrieval = {**project_profile(policy), "context_followups_remaining": 0,
                  "architect_consultation": dict(routes=routes, issue=visible, seen=sorted(seen)[:24])}
@@ -495,18 +512,20 @@ def _payload(engine):
         retrieval["frozen_test"] = policy["test_paths"][0]
         retrieval["supplement_path"] = project_checks.test_path(policy, task)
         retrieval["review_gap"] = task["supplement"]["reason"]
-    if issue.get("resume_repair"):
+    if bound:
         retrieval["inventory"] = _repair_inventory(engine, issue, seen)
     if policy.get("project_workflow", {}).get("quality_control") == "v2":
         from .project_handoff import quality_facts
         retrieval["quality_handoff"] = quality_facts(task)
-        if policy["project_workflow"].get("delivery_economy") == "v1" and issue.get("findings"):
-            retrieval["repair_scope"] = project_checks.FAMILY_GUIDANCE
-        if project_repairs.separate(policy) and (issue.get("gaps") or issue.get("findings")):
+        if issue.get("fresh_evidence"):
+            retrieval["repair_scope"] = "Read-only evidence for the original planned edit. No candidate exists yet."
+        elif project_repairs.separate(policy) and (issue.get("gaps") or issue.get("findings")):
             retrieval["repair_scope"] = (project_checks.FAMILY_GUIDANCE +
                 " Group the open findings into one correction. For each disputed guard, "
                 "identify a passing control and one change that isolates it. Exclude unrelated "
                 "reasons for rejection. Keep frozen tests and call out any unresolved gaps.")
+        elif policy["project_workflow"].get("delivery_economy") == "v1" and issue.get("findings"):
+            retrieval["repair_scope"] = project_checks.FAMILY_GUIDANCE
     return dict(phase="chief_plan", goal=engine.goal, task=role_view(task, "chief_plan"),
                 sources=sources, retrieval=retrieval, omitted_paths=omitted,
                 authority={k: policy[k] for k in ("allowed_paths", "protected_paths", "test_paths", "path_syntax")})
@@ -515,6 +534,10 @@ def _payload(engine):
 def _costs(ledger, state, steps, estimate, *, balances=None):
     required = {"chief_plan": estimate}
     issue = state["task"]["consultation"]
+    # A new first-edit detour must fit the measured price of the return.
+    # Use the normal admission path so a shortage reports its scope and cost.
+    if issue.get("fresh_evidence") and balances is None:
+        balances = ledger.report()["by_role"]
     for step in steps:
         minimum = ledger.estimate(reserve_request(state, step))
         if step == "developer" and issue.get("retry_bytes"):
@@ -622,6 +645,42 @@ def _reads(engine, requests):
     return list(dict.fromkeys(requests))
 
 
+def _compare_returns(engine, payload):
+    """Offer relative route costs only when the comparison itself fits every route."""
+    ledger = engine.store.token_budget
+    retrieval = payload["retrieval"]
+    routes = retrieval["architect_consultation"]["routes"]
+    if len(routes) < 2 or ledger is None or not project_repairs.coordinated(engine.policy):
+        return
+    pending = engine.state.get("pending")
+    if pending:
+        # A reserved request may already have changed the observed averages.
+        # Reuse numeric hints only. Allowed actions were independently rebuilt.
+        saved = pending["request"]["payload"]["retrieval"].get("return_estimates")
+        if saved is not None:
+            if (not isinstance(saved, dict) or saved.keys() != routes.keys()
+                    or any(not isinstance(row, dict) or row.keys() != {"calls", "tokens"}
+                           or any(type(n) is not int or n <= 0 for n in row.values()) for row in saved.values())):
+                raise Closed("Invalid pending chief return estimates.")
+            retrieval["return_estimates"] = saved
+        return
+    report = ledger.report()
+    balances = report["by_role"]
+    comparisons = {}
+    future_chief = 0
+    for action, _, returning, steps in recovery_routes(engine.state):
+        if action in routes:
+            costs = _costs(ledger, returning, steps, 0, balances=balances)
+            comparisons[action] = dict(calls=len(steps), tokens=sum(costs.values()))
+            future_chief = max(future_chief, costs["chief_plan"])
+    retrieval["return_estimates"] = comparisons
+    price = ledger.estimate(provider_request(dict(payload, effect_id="0" * 64)))
+    if (price + max(r["tokens"] for r in comparisons.values()) > report["remaining"]
+            or ("chief_plan" in engine.policy["limits"]["tokens"]["limits"]
+                and price + future_chief > balances["chief_plan"]["remaining"])):
+        del retrieval["return_estimates"]
+
+
 def decide(engine):
     from .roles import repair
     task = engine.task
@@ -629,6 +688,7 @@ def decide(engine):
     role = issue["role"]
     payload = _payload(engine)
     _admit(engine, payload)
+    _compare_returns(engine, payload)
     result = engine.dispatch_model(payload)
     task["turn"] += 1
     if result.get("protocol_error"):
@@ -657,6 +717,10 @@ def decide(engine):
     # Preserve the remedy even if risk increased. After a repair the normal
     # phase entry check recalculates any missing planning gates before work.
     reads = _reads(engine, answer["requested_files"])
+    if issue.get("fresh_evidence") and not project_fresh.new_evidence(engine, issue, reads):
+        task["consultations"][-1].update(target=None, declined="no_new_evidence")
+        engine.hold("Chief supplied no new evidence for the blocked developer. No retry dispatched.", kind="FAILED")
+        return
     advice = _advice(issue, target, task["head"], answer["summary"])
     if target == role:
         # This is another attempt at the same role, not an advance. A blocked

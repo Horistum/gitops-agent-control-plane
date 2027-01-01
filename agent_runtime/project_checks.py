@@ -149,10 +149,12 @@ def add_contract(state, payload):
         retrieval = payload.setdefault("retrieval", {})
         retrieval["evidence_review"] = "v1"
         task = state.get("task") or {}
-        if policy["project_workflow"].get("autonomous_repair") == "v1" and task.get("supplement"):
-            retrieval["supplemental_tests"] = "tester"
+        if policy["project_workflow"].get("autonomous_repair") == "v1":
+            if task.get("supplement"):
+                retrieval["supplemental_tests"] = "tester"
             last = (task.get("consultations") or [{}])[-1]
-            if (last.get("resume_repair") and last.get("target") == phase
+            guided = last.get("fresh_evidence") or (task.get("supplement") and last.get("resume_repair"))
+            if (guided and last.get("target") == phase
                     and last["turn"] == task["turn"] and last["head"] == task["head"]):
                 # The chief has already selected any read-only evidence for
                 # this retry. Do not start another sequence of lookups.
@@ -206,8 +208,8 @@ def add_contract(state, payload):
                 if extra.get("reproduce_criteria"):
                     check["reproduce_criteria"] = extra["reproduce_criteria"]
             if extra.get("guard_repairs"):
-                check["isolate_guards"] = [{k: row[k] for k in ("path", "line", "call_line") if k in row}
-                                           for row in extra["guard_repairs"]]
+                from .project_evidence import guard_location
+                check["isolate_guards"] = [guard_location(row) for row in extra["guard_repairs"]]
             payload["goal"] = supplement_goal(policy, payload["goal"], task)
             payload["retrieval"]["require_new_regression"] = False
     elif phase in REVIEW_ROLES:
@@ -350,6 +352,11 @@ def instructions(payload):
     if issue.get("proof_exchange"):
         return ("\nChoosing test transfers one unused production repair to append independent tests. "
                 "Choose blocked if any production defect remains or this will not close the evidence gap.")
+    if issue.get("fresh_evidence"):
+        return ("\nThe first developer is blocked on missing evidence. Return ready only with targeted "
+                "tracked paths or excerpts in requested_files that add missing declarations beyond seen. "
+                "The developer has one return with no further lookups. Inventory names are hints only. "
+                "Return blocked if the plan requires different authority or the evidence is unavailable.")
     if issue.get("resume_repair"):
         return ("\nIf a tracked definition could resolve this blocker within the current edit regions, "
                 "return ready with the smallest relevant paths or excerpts in requested_files. The developer "
@@ -394,11 +401,16 @@ def instructions(payload):
     economy = check.get("delivery_economy") == "v1"
     if phase == "tester":
         text += _tester_instructions(check, correcting="test_correction" in payload["retrieval"])
-        if payload["retrieval"].get("guard_targets"):
+        targets = payload["retrieval"].get("guard_targets", {})
+        if targets:
             text += (" guard_targets samples changed rejections by source line. Where supported, "
                      "isolate each call_line to a shared check with its own valid and invalid input. "
                      "Exercise sibling paths together through public behavior. Derive expected results "
                      "from the criteria, never from line numbers or implementation details.")
+        if any("last_or_line" in row for group in (*targets.values(), check.get("isolate_guards", ()))
+               for row in group):
+            text += (" For last_or_line invalidate only the last OR operand while earlier checks "
+                     "pass. Pair with a successful control. Avoid unrelated downstream failures.")
     elif phase in REVIEW_ROLES:
         text += (" Independently inspect each observed probe and its actual assertions against the criteria. "
                  "On ready list every observed probe exactly once in checked_probes. If a counterexample is "
@@ -424,7 +436,12 @@ def instructions(payload):
             text += " Use each observed test_id in checked_probes."
         guards = check.get("guard_checks", [])
         if guards:
-            if any("call_line" in row for row in guards):
+            if any("last_or_line" in row for row in guards):
+                text += (" Each guard_checks trial suppresses one rejection, scoped to call_line when "
+                         "given. last_or_line suppresses only the last OR operand, leaving earlier "
+                         "checks intact. A whole-guard detection cannot establish that case. "
+                         "Assess all surviving and inconclusive paths together.")
+            elif any("call_line" in row for row in guards):
                 text += (" Each guard_checks trial suppresses one rejection, scoped to call_line when "
                          "specified. Detection by one caller cannot establish protection of another. "
                          "Assess all surviving and inconclusive paths together even when requesting a fix.")

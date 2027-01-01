@@ -11,7 +11,7 @@ from .io import Closed, digest
 from .paths import edit_scope, may_write
 from .project_mutations import select
 from .project_probe_runner import PAIRED
-from .project_repairs import autonomous, separate
+from .project_repairs import autonomous, coordinated, separate
 from .verification import ObservationRejected
 
 
@@ -43,11 +43,11 @@ def _guards(engine):
     pinned = [r["target"] for r in task.get("supplement", {}).get("guard_repairs", [])]
     pinned.extend(_repairs(task))
     return select(engine.repo, task["base"], task["head"], paths, autonomous=automatic,
-                  tracked=pinned if automatic else None)
+                  tracked=pinned if automatic else None, isolate_fields=coordinated(engine.policy))
 
 
-def _location(row):
-    return {key: row[key] for key in ("path", "line", "call_line") if key in row}
+def guard_location(row):
+    return {key: row[key] for key in ("path", "line", "call_line", "last_or_line") if key in row}
 
 
 def _repairs(task):
@@ -72,7 +72,7 @@ def targets(engine):
     """Direct the tester to changed branches without exposing reviews, receipts or source bytes."""
     locations = {}
     for guard in _guards(engine):
-        target = _location(guard)
+        target = guard_location(guard)
         locations.setdefault(target.pop("path"), []).append(target)
     return locations
 
@@ -115,7 +115,7 @@ def classify(task, result, *, module=None):
 def _row(task, guard, result, identity, policy):
     prior = _repairs(task).get(guard.get("target"))
     status, failures = classify(task, result, module=prior and prior["module"])
-    row = dict(_location(guard), status=status, failed=failures, receipt=identity)
+    row = dict(guard_location(guard), status=status, failed=failures, receipt=identity)
     if autonomous(policy):
         row.update(original_sha256=guard["original_sha256"], mutated_sha256=guard["mutated_sha256"],
                    target=guard["target"])
@@ -170,7 +170,7 @@ def report(task):
     rows = []
     repairs = _repairs(task)
     for index, row in enumerate(_observations(task), 1):
-        rows.append(dict(id=f"G{index}", **_location(row),
+        rows.append(dict(id=f"G{index}", **guard_location(row),
                          status=row["status"], example_failures=row["failed"][:2]))
         if row.get("target") in repairs:
             rows[-1]["repair_module"] = repairs[row["target"]]["module"]
@@ -203,13 +203,15 @@ def _resolved(guard, row, tests, allow_gap):
 
 def _gap(guard, reason):
     call = f" at call line {guard['call_line']}" if "call_line" in guard else ""
+    if "last_or_line" in guard:
+        call = f" on the last OR operand at line {guard['last_or_line']}"
     site = "prior guard location" if guard.get("prior_location") else "isolated guard check"
     return dict(kind="testing", severity="medium", description=(
         f"{guard['path']}:{guard['line']} {site}{call} {guard['status']}. " + reason))
 
 
 def _target(row):
-    return dict(_location(row), target=row["target"], receipt=row["receipt"])
+    return dict(guard_location(row), target=row["target"], receipt=row["receipt"])
 
 
 def _affordable(engine):
@@ -365,7 +367,7 @@ def require(engine):
         request, _ = _receipt(engine, prior["receipt"])
         original = request["payload"]["guard"]
         if (prior["module"] not in modules or original.get("target") != prior["target"]
-                or request["payload"]["spec_hash"] != task["spec_hash"] or _location(prior) != _location(original)):
+                or request["payload"]["spec_hash"] != task["spec_hash"] or guard_location(prior) != guard_location(original)):
             raise Closed("Prior guard trial does not match the disputed site.")
     for guard, row in zip(guards, rows):
         identity = row["receipt"]

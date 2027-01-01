@@ -114,6 +114,25 @@ def _alter(raw, guard):
     return changed
 
 
+def _isolate_last(raw, guard):
+    """Keep earlier rejections and the original evaluation of the last operand.
+
+    Only the last operand of an OR can be suppressed without evaluating
+    expressions that an earlier rejection would normally short-circuit.
+    Wrapping it in a conditional also keeps its own truth test and exceptions.
+    """
+    tail = guard.test.values[-1]
+    lines = raw.split(b"\n")
+    start, end = tail.lineno - 1, tail.end_lineno - 1
+    line = lines[end]
+    lines[end] = line[:tail.end_col_offset] + b") else False)" + line[tail.end_col_offset:]
+    line = lines[start]
+    lines[start] = line[:tail.col_offset] + b"(False if (" + line[tail.col_offset:]
+    changed = b"\n".join(lines)
+    _parse(changed)
+    return changed
+
+
 _FLAG = "_agentctl_omit_raise"
 
 
@@ -209,7 +228,8 @@ def _alter_site(raw, fn, call):
     return changed
 
 
-def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False, tracked=None):
+def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False, tracked=None,
+           isolate_fields=False):
     """Keep the usual sample order, reserving slots for previously disputed sites.
 
     Identifiers only help relocate checks. Each alternative still needs a fresh
@@ -219,7 +239,7 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
     cap = MAX_AUTONOMOUS if autonomous else MAX_PROBES
     if type(maximum) is not int or maximum <= 0 or base == head:
         return []
-    choices, sites = [], []
+    choices, sites, tails = [], [], []
     sources = {}
     tracking = autonomous and tracked is not None
     paths = {p for p in paths if valid_path(p) and p.endswith(".py")
@@ -243,6 +263,14 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
             for key, rank, guard in rows:
                 target = digest(repr((path, key)).encode()) if tracking else None
                 choices.append((rank, path, guard.lineno, key[0], guard, target))
+                if (tracking and isolate_fields and isinstance(guard.test, ast.BoolOp)
+                        and isinstance(guard.test.op, ast.Or)):
+                    # A general rejection can already be detected by a bad
+                    # envelope while its nested field or link is never tested.
+                    last = _rank(guard.test.values[-1])
+                    if last is not None and not all(last):
+                        target = digest(repr((path, key, "last-or")).encode())
+                        tails.append((last, path, guard.lineno, key[0], guard, target))
         if autonomous:
             try:
                 previous = {key for key, *_ in _sites(old)}
@@ -262,17 +290,20 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
     files, functions, result = set(), set(), []
     sampled = set()
     limit = min(maximum, cap)
-    available = {row[-1] for row in choices + sites}
+    available = {row[-1] for row in choices + sites + tails}
     priority = dict.fromkeys(key for key in tracked or () if key in available) if tracking else {}
     # Invalid syntax in an optional transformation must not produce an
     # unbounded number of retries on an adversarial file.
     site_attempts = 0
-    while (choices or sites) and len(result) < limit:
+    while (choices or sites or tails) and len(result) < limit:
         # A new higher-ranked check may otherwise evict the very rejection
         # whose coverage prompted the supplement. Respect the same trial cap.
         required = next(iter(priority)) if len(priority) >= limit - len(result) else None
         selected_site = (any(row[-1] == required for row in sites) if required else
                          (len(result) >= MAX_PROBES or not choices))
+        # Use spare offline trials only, unless a prior dispute pins this target.
+        selected_tail = (any(row[-1] == required for row in tails) if required else
+                         not choices and not sites)
         if sites and selected_site:
             site_attempts += 1
             if site_attempts > 2 * cap:
@@ -285,15 +316,19 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
             _, path, definition, call_line, fn, call, target = best
             line = fn.body[0].lineno
         else:
-            best = min(choices, key=lambda row: (row[-1] != required, row[1] in files,
-                                                 (row[1], row[3]) in functions, *row[:3]))
-            choices.remove(best)
+            pool = tails if selected_tail else choices
+            best = min(pool, key=lambda row: (row[-1] != required, row[1] in files,
+                                              (row[1], row[3]) in functions, *row[:3]))
+            pool.remove(best)
             _, path, line, scope, guard, target = best
             call_line = None
         priority.pop(target, None)
         raw = sources[path]
         try:
-            changed = _alter_site(raw, fn, call) if call_line else _alter(raw, guard)
+            if selected_tail:
+                changed = _isolate_last(raw, guard)
+            else:
+                changed = _alter_site(raw, fn, call) if call_line else _alter(raw, guard)
         except (ValueError, SyntaxError, RecursionError, OverflowError):
             continue
         if changed:
@@ -301,6 +336,8 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
                                mutated_sha256=digest(changed)))
             if tracking:
                 result[-1]["target"] = target
+            if selected_tail:
+                result[-1]["last_or_line"] = guard.test.values[-1].lineno
             if call_line:
                 sampled.add((path, definition))
                 result[-1]["call_line"] = call_line

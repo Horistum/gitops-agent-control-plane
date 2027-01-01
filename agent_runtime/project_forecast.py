@@ -96,9 +96,9 @@ def _forecast(state, roles, overhead, output, estimate):
         issue = frame.get("consultation") or {}
         retry = role == "developer" and issue.get("retry_bytes")
         if retry:
-            # The known retry already includes the current patch and editable regions.
+            # A first implementation on the untouched base has no patch.
             size = max(size, issue["retry_bytes"])
-            fixed = MAX_PATCH + issue["retry_region_bytes"]
+            fixed = issue["retry_region_bytes"] + (0 if issue.get("fresh_evidence") else MAX_PATCH)
         followup = max(0, _context_bytes(state, role, followup=True) - fixed)
         active_lookup = not rows and (frame.get("context_rounds") or frame.get("requested_files"))
         window = followup if active_lookup else max(0, _context_bytes(state, role) - fixed)
@@ -131,6 +131,10 @@ def _scenarios(state, roles, overhead, output, estimate, budget):
     scenarios = []
     for action, _, amended, steps in recovery_routes(state):
         rows = _forecast(amended, ["chief_plan", *steps], overhead, output, estimate)
+        if budget and state["task"]["consultation"].get("fresh_evidence"):
+            for index, row in enumerate(rows[1:], 1):
+                floor = observed_cost(row.role, row.base, budget["by_role"])
+                rows[index] = replace(row, base=floor, context=max(floor, row.context))
         scenarios.append((action, rows))
     return sorted(scenarios, key=lambda pair: (bool(_shortfall(state, pair[1], budget)),
                                                 sum(r.base for r in pair[1])))

@@ -60,7 +60,7 @@ def named_dependency(engine, payload, *, import_sources=None):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 tree = ast.parse(text)
-        except (ValueError, SyntaxError, RecursionError, OverflowError):
+        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError):
             continue
         for node in tree.body:
             if (not isinstance(node, ast.ImportFrom) or node.level != 1
@@ -142,7 +142,7 @@ def planning_repeats(engine, payload, previous):
                 continue
             anchors = [Hunk("", path, i, i + 1, i, i + 1, "", "") for i in matches]
             windows = _windows(text, anchors, targeted=True, margin=0)
-        except (ValueError, SyntaxError, RecursionError, OverflowError):
+        except (ValueError, SyntaxError, RecursionError, OverflowError, MemoryError):
             continue
         if not windows or any(end - start > EXCERPT_LINES for start, end, _, _ in windows):
             continue

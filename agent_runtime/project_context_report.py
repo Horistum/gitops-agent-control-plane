@@ -241,6 +241,17 @@ def _summary(rows):
     values = [usage[k] for usage in lookups for k in ("input_tokens", "output_tokens") if k in usage]
     partial = " (partial)" if len(values) < 2 * len(lookups) else ""
     print("All lookup tokens", str(sum(values) if values or not lookups else "-") + partial)
+    observed = [r["usage"] for r in rows if r["status"] != "not_dispatched"]
+    if lookups and all({"input_tokens", "output_tokens"} <= usage.keys() for usage in observed):
+        total = sum(v["input_tokens"] + v["output_tokens"] for v in observed)
+        if total:
+            print("Lookup share of reported tokens", f"{100 * sum(values) / total:.1f}%")
+    for reason in ("stalled", "synthesis", "overlap"):
+        decisions = [r for r in rows if r.get("lookup_limit") == reason]
+        if decisions:
+            print("Final turns due to", LOOKUP_LIMITS[reason], "| prepared", len(decisions),
+                  "| ready", sum(r["verdict"] == "ready" for r in decisions),
+                  "| blocked", sum(r["verdict"] == "blocked" for r in decisions))
     linked = [r["lookup_result"] for r in rows if r.get("lookup_result")]
     if linked:
         print("Observed lookup returns", len(linked), "| no new nonblank lines",

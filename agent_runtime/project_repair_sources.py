@@ -36,7 +36,7 @@ def _sites(text, fields):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             tree = ast.parse(text)
-    except (ValueError, SyntaxError, RecursionError, OverflowError, TypeError):
+    except (ValueError, SyntaxError, RecursionError, OverflowError, TypeError, MemoryError):
         return
     updates = {kw for node in ast.walk(tree) if isinstance(node, ast.Call)
                and isinstance(node.func, ast.Attribute) and node.func.attr == "update"

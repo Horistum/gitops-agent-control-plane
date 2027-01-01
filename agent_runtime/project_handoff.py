@@ -223,16 +223,80 @@ def _continuations(repo, task, sources, observed, budget):
 
 
 def _guided_recovery(engine, phase):
-    """The chief resumed the same developer on the exact recovered draft."""
+    """Only reopen an initial window on the exact referral and original head."""
     task = engine.task
-    if phase != "developer" or task.get("repairs") != 1 or not task.get("consultations"):
+    if phase != "developer" or not task.get("consultations"):
         return False
     advice = task["consultations"][-1]
+    if (advice.get("role") != phase or advice.get("target") != phase or advice.get("head") != task["head"]
+            or advice.get("turn") != task.get("turn") or task.get("context_rounds")):
+        return False
+    if advice.get("fresh_evidence"):
+        return (task.get("repairs", 0) > 0 and task["head"] == task["base"]
+                and not task.get("frozen_tests") and not task.get("supplement"))
     from .project_recovery import is_recovered_developer
-    return (advice.get("recovered_draft") and advice.get("resume_repair")
-            and advice.get("role") == advice.get("target") == phase
-            and advice.get("head") == task["head"] and advice.get("turn") == task.get("turn")
-            and not task.get("context_rounds") and is_recovered_developer(engine.state))
+    return (task.get("repairs") == 1 and advice.get("recovered_draft") and advice.get("resume_repair")
+            and is_recovered_developer(engine.state))
+
+
+def _planning_reads(task, seen):
+    """Offer technical reads from the designer without mixing model text or tests."""
+    design = task["memory"].get("test_design", {})
+    result = task["role_results"].get("test_design", {})
+    if (result.get("verdict") != "ready" or design.get("revision") != seen.get("revision")
+            or any(result.get(key) != task[key] for key in ("base", "head", "spec_hash"))):
+        return seen
+    # No extra working windows, test paths or summaries cross this boundary.
+    # Configured test roots and protected paths are checked again by _dependencies.
+    extra = {}
+    for q, row in design["sources"].items():
+        name = PurePosixPath(_path(q))
+        if (str(name) not in task["working_set"] and not name.name.startswith("test_")
+                and not {"test", "tests"}.intersection(name.parts)):
+            extra[q] = row
+    entries = [dict(source_paths=[q for q in entry["source_paths"] if q in extra])
+               for entry in design["entries"]]
+    return dict(seen, sources={**extra, **seen["sources"]}, entries=entries + seen["entries"])
+
+
+def developer_evidence(engine, payload, optional):
+    """Fit read-only producer declarations before optional working-file continuations."""
+    from .project_navigation import _eligible
+
+    task, policy = engine.task, engine.policy
+    if (payload["phase"] != "developer" or not optional or not coordinated(policy)
+            or not _eligible(engine) or task.get("context_rounds") or task.get("frozen_tests")
+            or task.get("supplement") or task.get("head") != task.get("base")
+            or not payload["retrieval"].get("editable_regions")):
+        return optional
+    guided = _guided_recovery(engine, "developer")
+    if not developer_window(policy, dict(task, repairs=0) if guided else task, "developer"):
+        return optional
+    seen = task.get("memory", {}).get("architect", {})
+    if seen.get("revision") != context_revision(task, engine.state["policy_hash"]):
+        return optional
+    sources = payload["sources"]
+    prior = {q: r for q, r in optional.items() if _path(q) not in task["working_set"]}
+    slots = policy["limits"]["context_files"] - len(sources)
+    if len(prior) >= slots:
+        return optional
+    from .project_contract_sources import contract_rows
+    extra = contract_rows(engine, sources, optional, _planning_reads(task, seen)["sources"])
+    if not extra:
+        return optional
+    occupied = [*sources.values(), *payload["retrieval"]["editable_regions"]]
+    remaining = min(CONTINUATION_BYTES + 2 * DEPENDENCY_BYTES, policy["limits"]["context_bytes"]
+                    - sum(len(r.get("content", "").encode()) for r in occupied))
+    # Keep the CLI error boundary ahead of the optional sites. The next
+    # step cannot safely infer how malformed inputs are handled from a parser.
+    boundary = {q: r for q, r in optional.items() if re.search(r"^def main\(", r["content"], re.M)}
+    ordered = {}
+    for q, row in {**prior, **boundary, **extra, **optional}.items():
+        size = len(row["content"].encode())
+        if size <= remaining and len(ordered) < slots:
+            ordered[q] = row
+            remaining -= size
+    return ordered
 
 
 def shared_sources(engine, payload):
@@ -279,6 +343,10 @@ def shared_sources(engine, payload):
         remaining = min(remaining, SEED_BYTES - sum(len(row.get("content", "").encode()) for row in fixtures))
     if slots <= 0 or remaining <= 0:
         return {}
+    if retain and not followup and coordinated(policy) and not task.get("frozen_tests"):
+        from .project_navigation import _eligible
+        if _eligible(engine):
+            seen = _planning_reads(task, seen)
     queries = _dependencies(policy, task, engine.goal["objective"], seen, sources, design, followup,
                             retain=retain)
     search_only = set()

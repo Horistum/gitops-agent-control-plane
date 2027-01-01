@@ -112,6 +112,8 @@ def _review(store, decision, *, full=True):
         from .project_evidence import report
         for row in report(task):
             site = ["call line", _text(row["call_line"])] if "call_line" in row else []
+            if "last_or_line" in row:
+                site = ["last OR operand line", _text(row["last_or_line"])]
             origin = ["prior location"] if row.get("prior_location") else []
             print("  ", _text(row["id"]), *origin, _text(row["path"]), "line", _text(row["line"]), *site, _text(row["status"]))
             if full:

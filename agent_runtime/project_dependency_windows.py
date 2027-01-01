@@ -15,13 +15,15 @@ from .project_windows import _gaps
 
 
 def _module(text):
-    if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+    # Python's parser counts physical lines, not every splitlines separator.
+    # A parser stack overflow may surface as MemoryError even on a small blob.
+    if len(text) > 100_000 or re.search(r"[\0\v\f\x1c-\x1e\x85\u2028\u2029]", text):
         return []
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             return ast.parse(text).body
-    except (SyntaxError, ValueError, RecursionError, OverflowError):
+    except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError):
         return []
 
 
@@ -58,6 +60,13 @@ def _literal_fields(fn):
                 kw.arg for kw in ast.walk(fn) if isinstance(kw, ast.keyword)}
 
 
+def _producer_writes(fn, fields):
+    writes = [n for n in ast.walk(fn) if isinstance(n, ast.Subscript)
+              and isinstance(n.ctx, ast.Store) and isinstance(n.slice, ast.Constant)
+              and n.slice.value in fields]
+    return writes if len({n.slice.value for n in writes}) >= 2 else []
+
+
 def _peer(nodes, lines, calls, fields):
     """Prefer a called method and a writer of its contract to an arbitrary prefix."""
     if not calls or len(fields) < 2:
@@ -72,10 +81,7 @@ def _peer(nodes, lines, calls, fields):
             continue
         producers = {}
         for fn in methods:
-            writes = [n for n in ast.walk(fn) if isinstance(n, ast.Subscript)
-                      and isinstance(n.ctx, ast.Store) and isinstance(n.slice, ast.Constant)
-                      and n.slice.value in fields]
-            if len({n.slice.value for n in writes}) >= 2:
+            if writes := _producer_writes(fn, fields):
                 producers[fn] = writes
         if producers:
             helpers = {n.func.attr for producer in producers for n in ast.walk(producer)
@@ -183,7 +189,7 @@ def _working_ranges(path, text, lines, spans, switches, *, followup=False):
         helpers = [(a + 1, b) for a, b, name in _functions(_module(text))
                    if name == "main" or b - a <= (15 if followup else 32)]
         return list(_intersections(windows, helpers))
-    except (SyntaxError, ValueError, RecursionError, OverflowError):
+    except (SyntaxError, ValueError, RecursionError, OverflowError, MemoryError):
         return []
 
 

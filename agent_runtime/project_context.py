@@ -24,6 +24,7 @@ LOOKUP_LIMITS = {
     "chief": "single return with chief guidance",
     "stalled": "no further retrieval progress",
     "synthesis": "requested evidence already supplied",
+    "overlap": "repeated direct reads with only small search additions",
     "calls": "remaining calls needed for delivery",
     "capacity": "calls protected for recovery",
     "measured": "observed delivery or recovery costs",
@@ -349,6 +350,13 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         retrieval["delivery_economy"] = "v1"
 
     autonomous = economy and workflow.get("autonomous_repair") == "v1"
+    coordinated = autonomous and workflow.get("coordinated_review") == "v1"
+    pending = state.get("pending")
+    replay = pending and pending["kind"] == "model"
+    from .prompts import PROJECT_PROFILE
+    if (coordinated and previous and retrieval.get("codex_profile") == PROJECT_PROFILE
+            and (not replay or "memory_index" in pending["request"]["payload"]["retrieval"])):
+        retrieval["memory_index"] = "v1"
 
     def limit_followups(count, reason="rounds"):
         previous_count = retrieval[key]
@@ -372,10 +380,15 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
                                repo=engine.repo if bounded else None)):
         retrieval["stalled"] = True
         limit_followups(0, "stalled")
-    elif (bounded and previous and not payload.get("omitted_paths") and retrieval.get("editable_regions")
-          and synthesis_ready(frame, previous, payload["sources"])):
-        retrieval["synthesis_turn"] = True
-        limit_followups(0, "synthesis")
+    elif bounded and previous and not payload.get("omitted_paths") and retrieval.get("editable_regions"):
+        from .project_efficiency import converged
+        if synthesis_ready(frame, previous, payload["sources"]):
+            retrieval["synthesis_turn"] = True
+            limit_followups(0, "synthesis")
+        elif (coordinated and retrieval[key] and converged(frame, previous, payload["sources"])
+              and (not replay or pending["request"]["payload"]["retrieval"].get("lookup_limit") == "overlap")):
+            retrieval["synthesis_turn"] = True
+            limit_followups(0, "overlap")
     retrieval["guidance"] = (
         "Use supplied content first. Inventory, omissions and prior hashes are not file contents. "
         "Batch essential lookups in one request. Do not repeat unchanged requests or ask for test execution. "
@@ -397,9 +410,13 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         optional = named_dependency(engine, payload, import_sources=original_sources)
     elif (phase == "developer" or (phase == "test_design" and not previous)
             or (economy and phase in {"architect", "tester"} and not previous)):
-        from .project_handoff import shared_sources
+        from .project_handoff import developer_evidence, shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.
         optional = shared_sources(engine, payload)
+        if coordinated and phase == "developer" and not frame.get("context_rounds"):
+            enriched = developer_evidence(engine, payload, optional)
+            repair_evidence = enriched != optional
+            optional = enriched
         if autonomous and phase == "developer" and not previous and frame.get("repairs") and not optional:
             from .project_repair_sources import repair_sources
             optional = repair_sources(engine, payload)
@@ -407,8 +424,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
             limits["context_bytes"] + 200_000):
         optional = {}
-    pending = state.get("pending")
-    if pending and pending["kind"] == "model":
+    if replay:
         # Rebuild from Git. Freeze only the prior capacity decisions because the
         # ledger now includes this reservation. Store still checks exact identity.
         original = pending["request"]["payload"]
@@ -489,6 +505,10 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         candidate = {**payload, "effect_id": "0" * 64, "sources": {**payload["sources"], query: source}}
         cost = ledger.estimate(provider_request(candidate))
         if turns * cost > allowance:
+            if coordinated:
+                # A large optional dependency may precede an affordable
+                # declaration. Price the latter against the same ceiling.
+                continue
             break
         payload["sources"][query] = source
         current = cost

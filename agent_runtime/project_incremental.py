@@ -166,6 +166,24 @@ def sibling_spans(tree, hunks, lines, appended_test):
     return [(start, end) for start, end, _ in skipped]
 
 
+def _read_before(engine, path, source, seen, prior, parts):
+    """Match one exact recorded view. Never combine fragments from different turns."""
+    from .project_focus import _excerpts
+
+    sha = source["sha256"]
+    if prior.get(path) == source and reviewed(seen, path, sha):
+        return True
+
+    def matches(view):
+        return (bool(view) and all(prior.get(q) == row for q, row in view.items())
+                and reviewed(seen, path, sha, view))
+
+    # A previous supplement can require the wider view (e.g. it exercised
+    # a sibling command). Reconstruct that whole view from Git before treating
+    # it as repeat evidence. A partially overlapping read is insufficient.
+    return matches(parts) or matches(_excerpts(engine, path, source, targeted=True))
+
+
 def narrow_review(engine, payload, originals):
     """Use only the current Git sources and require exact observations on the prior input."""
     from .project_focus import _excerpts, _verified_repair
@@ -195,15 +213,12 @@ def narrow_review(engine, payload, originals):
         if path in pinned or path not in task["working_set"] or not path.endswith(".py") or "#L" in path:
             continue
         source = originals[path]
-        sha = source["sha256"]
         rows = {k: v for k, v in sources.items() if k == path or v.get("excerpt") and k.startswith(path + "#L")}
         parts = _excerpts(engine, path, source, targeted=True, appended_test=extra["content"])
         if (not parts or len(sources) - len(rows) + len(parts) > engine.policy["limits"]["context_files"]
                 or len(canonical(parts)) + 512 >= len(canonical(rows))):
             continue
-        # The previous review may itself have used the exact smaller view.
-        if not ((prior.get(path) == source and reviewed(seen, path, sha))
-                or all(prior.get(q) == row for q, row in parts.items()) and reviewed(seen, path, sha, parts)):
+        if not _read_before(engine, path, source, seen, prior, parts):
             continue
         for key in rows:
             del sources[key]

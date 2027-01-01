@@ -223,6 +223,11 @@ Each detailed lookup shows its own reported cost and the new source bytes,
 blank line bytes and search hits delivered in the next confirmed round.
 An interrupted call, role switch or missing adjacent round leaves
 `lookup_result` unknown. Search results can still help without new source lines.
+When all dispatched calls have input and output counters and the sum is positive,
+the summary shows the share spent on lookup replies. It counts cached input once.
+The final-turn counts distinguish a request for a decision from a role actually
+returning `ready` or `blocked`. Neither the lookup share nor a byte count
+measures code quality or proves that a particular call could have been avoided.
 
 The summary lists chief consultations by attempt and turn. Use
 `agentctl context --role chief_plan` to see which role requested help,
@@ -307,6 +312,21 @@ On a new autonomous project, a blocked reviewer can refer an in-scope
 defect to the chief for a production repair with fresh independent checks.
 A pure testing gap goes to the tester. A chief decision cannot clear the
 finding by repeating the review.
+
+On the first attempt a developer can block before submitting any changes
+because a required declaration is missing. Even if all findings are high
+severity, the controller can request one evidence-only consultation on
+an unchanged, noncritical low- or medium-risk base. It checks the developer
+receipt, planning results, authority, repair history and budget first. The
+chief must select new tracked lines. Repeated evidence, mixed findings,
+critical severity and uncertain outcomes cannot use this exception. A return
+spends a production repair and allows one final developer response. A severe
+finding stays on the approval record, including in disposable trials.
+
+When multiple routes fit, a coordinated chief can compare estimated calls
+and tokens for the work after the decision. Estimates include required checks
+and observed role costs. The comparison is omitted if adding it could crowd
+out a route. A cheaper remedy is appropriate only if it resolves the blocker.
 
 If the developer blocks while correcting a reviewed defect, the chief can
 identify a needed contract and return the same correction to that developer
@@ -467,6 +487,14 @@ Compatible test gaps are grouped into one return. No trial changes a Git object,
 the working tree or the saved candidate. Each execution has a separate
 receipt bound to the exact candidate and frozen tests. It uses no model call.
 
+With `--coordinate`, spare trial slots can also isolate the last condition
+of a compound Python `or` that checks a field, type or pattern. For example,
+an invalid outer record can trigger the same exception as a malformed nested
+field. A test of the outer record alone would catch removal of the entire
+exception. The additional trial preserves every earlier rejection and the
+normal short-circuit evaluation. Only a true result of the last operand
+loses its rejection. Look for `last OR operand line` in `agentctl diff`.
+
 * **Detected** means a bound independent assertion failed with the same
   executed and skipped identities. Paired probes must pass their control.
 * **Survived** means the same suite still passed.
@@ -512,6 +540,24 @@ the requested evidence and one small complete dependency. A lookup that
 adds only blank lines outside literals can also close the lookup sequence.
 The original requested text stays intact. A concrete blocker may still
 go to the chief. No lookup result grants a successful role verdict.
+
+Coordinated development gives the first implementation one lookup ahead of
+speculative extra repairs when a complete production repair still fits.
+The controller can also reopen verified technical reads from test design at
+the same revision. It never forwards the designer's private reasoning or
+test bodies through this handoff. For Python, bounded static navigation
+can include declarations and literal call sites from the same Git tree.
+These are examples, not an exhaustive list of accepted values. Reads grant
+no additional edits. Direct Codex receives an index of earlier sources and
+notes. The controller retains the complete checkpoints and original hashes.
+
+On the third or later consecutive developer lookup, `lookup_limit=overlap`
+can end retrieval if at least two directly requested paths repeat known
+lines and every search hit is present. New search additions may total at
+most 2,000 bytes and one tenth of the repeated direct bytes. Explicitly
+requested new lines, incomplete reads and unresolved searches do not meet
+this rule. The developer still receives the requested content and must
+implement the plan or identify a blocker.
 
 The v2 handoff summarizes data boundaries, frozen module counts, bindings
 per criterion and reproduced repairs. A passing count applies only to
@@ -559,8 +605,15 @@ directly or through other helpers, and the complete patch to existing
 files. Explicit reads take priority. A lookup can request a full file.
 
 The first primary review and all challenge reviews use the normal source
-selection. After a repair, the primary reviewer may use excerpts only if
-it previously received the modified modules in full. Both the repeat
+selection. After a repair, the primary reviewer can reuse an earlier full
+read or matching excerpts of the unchanged source. For a coordinated
+test-only fix, the controller verifies that exactly one new test module
+was added. It compares the preceding review request and recorded reads
+with the current Git content before omitting unrelated command bodies or
+option declarations. The previous request must contain the entire file,
+the exact focused excerpts or the complete wider set of excerpts. Partial
+overlaps do not qualify. The added test can reopen a sibling command by
+referencing it. Both the repeat
 review and architect acceptance require fresh verification of the
 repaired candidate and intact independent tests before using excerpts.
 Critical work, truncated patches and unsupported syntax keep the normal

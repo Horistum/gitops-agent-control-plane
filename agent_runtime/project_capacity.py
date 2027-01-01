@@ -198,16 +198,27 @@ def capacity(state, budget, roles):
     active = (automatic and roles[0][0] == "developer" and task.get("repairs")
               and task.get("supplement") and not task.get("context_rounds")
               and not task.get("requested_files"))
-    first_repair_read = bool(active and fits(headroom(0, 0, False), lookup=True))
+    # After an expensive plan the first implementation can be left with
+    # no dependency read at all. Give it precedence over a *second* repair
+    # or advice only when one full recovery cycle still fits as well.
+    initial_development = (automatic and project_repairs.coordinated(policy)
+                           and roles[0][0] == "developer" and task.get("edit_regions")
+                           and task.get("head") == task.get("base") and not task.get("repairs")
+                           and not task.get("frozen_tests") and not task.get("context_rounds")
+                           and not task.get("requested_files") and not task.get("revision_hunks"))
+    first_implementation = bool(initial_development and repairs and fits(headroom(1, 0, False), lookup=True))
+    first_developer_read = first_implementation or bool(active and fits(headroom(0, 0, False), lookup=True))
     windows = ((count, proof_only) for count in range(horizon, -1, -1)
                for proof_only in range(max(0, count - repairs), min(tests, count) + 1))
     for count, proof_only in windows:
+        if first_implementation and count == proof_only:
+            continue  # Keep the promised production repair, even if two test-only returns fit.
         protected = headroom(count, proof_only, False)
-        if fits(protected, lookup=first_repair_read):
+        if fits(protected, lookup=first_developer_read):
             break
     # Preserve the first planning lookup ahead of contingent work. A test
     # correction that can save the whole suite takes priority over advice.
-    first_read = first_repair_read or (roles[0][0] == "architect" and not task.get("context_rounds")
+    first_read = first_developer_read or (roles[0][0] == "architect" and not task.get("context_rounds")
                   and fits(protected, lookup=True))
     initial = primary and fits(headroom(count, proof_only, False, True), lookup=first_read)
     if initial:

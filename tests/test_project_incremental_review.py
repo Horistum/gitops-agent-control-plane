@@ -182,6 +182,32 @@ class IncrementalReview(TestCase):
             with self.subTest(method=method), patch.object(self.engine.repo, method, return_value=result):
                 self.assertIsNone(compact(self.engine, payload, {}, self.original))
 
+    def test_exact_wider_excerpts_can_be_narrowed_after_the_next_test_only_fix(self):
+        self.append(self.view(), "c")
+        previous = self.view()
+        key, = [name for name in previous["sources"] if name.startswith("app.py#L")]
+        self.assertIn("unused-50", previous["sources"][key]["content"])
+        self.append(previous, "d")
+        raw = self.view()
+        reduced = compact(self.engine, raw, {}, self.original)
+        change = reduced["retrieval"]["change_review"]
+        self.assertEqual(change["incremental"]["paths"], ["app.py"])
+        self.assertEqual(change["modified_patch"], self.review["modified_patch"])
+        self.assertNotIn("unused-50", self.fixture.trial.visible(reduced))
+        self.assertGreater(len(canonical(provider_request(raw))) - len(canonical(provider_request(reduced))), 8000)
+        for path, row in raw["sources"].items():
+            if path.startswith("tests/"):
+                self.assertEqual(reduced["sources"][path], row)
+        # A combined checkpoint can remember a wider view than was delivered
+        # to the immediately preceding reviewer. The receipt must also match.
+        for partial in ({}, {key: dict(previous["sources"][key], content="stale")}):
+            with patch("agent_runtime.project_incremental._prior_input", return_value=partial):
+                result = compact(self.engine, raw, {}, self.original) or raw
+                self.assertNotIn("incremental", result["retrieval"]["change_review"])
+        with patch.dict(self.task["memory"]["reviewer"]["sources"][key], observed_sha256="wrong"):
+            result = compact(self.engine, raw, {}, self.original) or raw
+            self.assertNotIn("incremental", result["retrieval"]["change_review"])
+
     def test_consumed_input_and_pending_model_reconstruct_after_a_crash_without_a_second_charge(self):
         self.append(self.view(), "c")
         raw = self.view()
