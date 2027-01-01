@@ -326,6 +326,9 @@ class Controller:
             summary=output["summary"], sources=payload["sources"], requests={key: output[key] for key in ("requested_files", "requested_searches", "requested_facts")},
             facts=task.get("external_facts", {}),
             turn_id=str(task["turn"]))
+        if project and phase == "developer":
+            from .project_context import remember_requests
+            remember_requests(task, phase, payload)
         if output["verdict"] == "need_context":
             requested_context(self, task, phase, output, repeat_limit=1 if project else 2)
             return None

@@ -257,6 +257,12 @@ def main():
         check_guard_trials(root, args.image)
         check_project_setup(root, product, configuration)
         check_project_commands(root, product, args.image)
+        from agent_runtime.git import GitRepository
+        from tools.legion.gates import external_checks
+        reference = GitRepository(ROOT, "")
+        if not external_checks(reference, reference.resolve("HEAD"), dict(configuration["execution"], timeout=120)):
+            raise SystemExit("Isolated history checks failed against the trusted controller revision")
+        print("Verified the Legion acceptance suite on a fresh controller snapshot in rootless Podman.")
     subprocess.run([str(ROOT / "scripts" / "agentctl"), "pilot", "--image", args.image],
                    cwd=ROOT, check=True)
     reviewed = subprocess.run([ROOT / "scripts" / "agentctl", "pilot", "--review", "--image", args.image],

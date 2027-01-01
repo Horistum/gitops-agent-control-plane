@@ -112,3 +112,22 @@ A period ends on the next increase or attempt. Historical calls without
 enough information are unclassified. Cached input is a subset of input.
 Reported totals exclude estimates and may be partial. Input byte reductions
 measure serialized context only. Provider usage and actual charges may differ.
+
+## Developer context after recovery
+
+Coordinated developers can reopen small previously requested contract
+examples and producer methods from their current revision. A checkpoint
+records what was actually delivered. A search result alone does not grant
+a new fixture preference. Reopened lines must match their Git blob and
+the observed excerpt. They share the existing optional source budget.
+
+If the developer blocks on high-severity missing evidence before its first
+edit to a confirmed recovery, the chief can return that developer once
+on the same revision. The return consumes one production repair. The
+original correction, frozen tests and negative-control tree remain bound.
+The high-severity finding still requires owner review before merging.
+
+The [disposable WSL benchmark](../tools/legion/README.md) runs separate
+Codex trials for the usage-history task. Its optional delegation is limited
+to fresh, isolated private merges. It cannot authorize a recovery with
+severe findings or change the approval policy of an existing project.

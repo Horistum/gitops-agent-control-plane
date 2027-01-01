@@ -1,0 +1,101 @@
+# Disposable local Codex development trials
+
+This controller checkout can supervise the history usage task in WSL with
+local Codex CLI, Git and rootless Podman. It has no remote control listener.
+It does not attach this computer to a ChatGPT conversation. Use a clean,
+trusted controller revision and the dedicated, already authenticated
+`CODEX_HOME`. Run from the controller repository root.
+
+The source is a local checkout containing commit
+`d0759e4e6aa5024eedf4b4b161605c2dd137467b`, including the multi-status tests.
+A different product or a remote PR checkout alone cannot substitute for that
+commit. The working tree, existing runs and their budgets remain separate.
+The provider can receive tracked product files, paths, the goal and test diagnostics.
+
+## Preflight without generation
+
+```bash
+export CODEX_HOME="$HOME/.codex-gitops49"
+product="$HOME/agentctl-repair.b22o0H2r/product"
+python3 -IBS tools/legion/run.py --source "$product"
+```
+
+This creates a fresh checkout, validates the configuration and executes
+the original tests in Podman. The image must already exist locally.
+Normal live runs include the same preflight.
+
+## Run without interactive prompts
+
+```bash
+python3 -IBS tools/legion/run.py --source "$product" \
+  --start --allow-private-merge --attempts 2 --calls 20 --tokens 450000
+```
+
+These flags authorize up to two separate local trials with 20 calls and
+450,000 estimated admission tokens **each**. Provider billing may differ.
+The default target is one independently verified completion. To compare
+two successful deliveries, add `--successes 2`. The maximum is three trials.
+Each starts from the same commit, in its own clean checkout without remotes
+and with new test names and no inherited decisions. Later trials use
+different implementation guidance and the same behavioral requirements.
+
+The local controller invokes Codex for its normal roles. Tests execute
+only in rootless Podman. The developer can change only
+`agent_runtime/project.py`, `agent_runtime/project_cli.py` and
+`agent_runtime/project_status.py`. Independent tests have separate new paths.
+A returned chief consultation does not expand any write scope. The controller
+validates each candidate and its independent negative and positive checks.
+
+`--allow-private-merge` explicitly delegates a decision to the local launcher
+for the exact new trial. It uses the owner API with the observed decision
+hash and candidate binding and records the delegation in the action reason.
+It requires both independent reviews, a permitted patch, no unresolved
+calls, no severe approval history, and fresh external CLI checks on the
+exact candidate. A known failing external check can trigger a bound revision
+within the original repair allowance. The launcher checks the resulting
+merge parents, tree, postmerge test identities and final goal evidence,
+then runs its external checks again. Only `verified` in the session report
+counts as success. The private repository's own `COMPLETED` alone is insufficient.
+There is no automatic export, product branch update, push or GitHub merge.
+
+Omit the delegation flag to stop at the owner decision. Uncertain calls,
+provider errors, authority changes, severe findings and unrecognized failures
+stop the session. A settled verification or context failure, admission
+exhaustion, or a known failed external check with no revision available can
+use a remaining pre-authorized trial. The launcher never raises a run limit.
+
+## Observe or stop
+
+The first line prints the session directory. Keep WSL running. From another
+terminal, set `session` to that printed path and choose the current trial number.
+
+```bash
+export XDG_STATE_HOME="$session/state"
+scripts/agentctl status --product "$session/product-1"
+scripts/agentctl context --product "$session/product-1" --summary
+cat "$session/results.json"
+```
+
+The report is written after each trial. It includes local run IDs, usage,
+file selectors and check names. Review it before sharing. Keep state files
+and credentials private. To stop after the active step, run
+`touch "$session/STOP"`. A model call already in flight can finish and incur
+charges. An interrupted or failed launcher does not restart itself.
+
+## Optional offline controller diagnosis
+
+Add `--debug-controller` to the live command to authorize one extra local
+`codex exec` session after the last eligible unsuccessful trial. It has a
+20-minute timeout and **separate provider usage outside the trial budgets**.
+It receives the trial summaries and a fresh controller checkout with no
+remote. It uses the workspace-write sandbox with command approvals disabled,
+no network for commands, and a temporary home. The write sandbox does not
+guarantee that all other files are unreadable. Use a dedicated WSL user
+when additional filesystem separation is needed. The Codex client itself
+uses the provider connection.
+
+Inspect `diagnosis.txt` and the uncommitted changes in `diagnosis/`.
+A proposed controller patch never replaces the trusted launcher or grants
+itself permissions. A failed trial stays failed even if this session produces
+a useful fix. The stop file prevents starting diagnosis, but does not interrupt
+one already running.

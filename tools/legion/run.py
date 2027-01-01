@@ -1,0 +1,297 @@
+"""Bounded local Codex development trials. Run with python3 -IBS tools/legion/run.py."""
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
+
+from agent_runtime.git import GitRepository
+from agent_runtime.io import Closed, Unavailable, atomic_json, locked
+from agent_runtime.project import Project
+from agent_runtime.project_cli import _doctor, parser
+from agent_runtime.project_pause import apply_pause
+from agent_runtime.project_revision import can_revise
+from agent_runtime.service import RunService
+from agent_runtime.store import Store
+from tools.legion.gates import Grant, external_checks, require
+
+
+BASE = "d0759e4e6aa5024eedf4b4b161605c2dd137467b"
+SOURCES = ("agent_runtime/project.py", "agent_runtime/project_cli.py", "agent_runtime/project_status.py")
+PATTERNS = ("test_project_history.py", "test_agentctl_da92b8c850e9.py", "test_usage_*.py")
+MINIMUM = 32
+OBJECTIVE = ("Add agentctl history --usage so operators can compare reported model consumption across local "
+             "runs and see a combined total. Separate CLI options, project selection and presentation across "
+             "the three authorized modules. Reuse the existing validated usage_report without changing it.")
+PRESERVE = ("Without --usage preserve history text and JSON, repeated status filters, ordering and limits. "
+            "Preserve standalone usage output, read-only inspection, private directory and project/run "
+            "identity checks. No Git, model, network or writes during inspection.")
+ACCEPT = ('With --usage apply the existing exact status union, ordering and limit before reading usage. '
+          'Check all run identities as before. Use the same validated snapshot per run. Read receipts only '
+          'for selected runs. Invalid selected evidence must return exit 2 with empty stdout and no private '
+          'data. JSON must contain only runs and totals. Each run has run_id, updated_at, status and these '
+          'six metrics: reserved_calls, recorded_calls, unknown_outcomes, not_dispatched, reported_tokens, '
+          'partial. Totals have only the same six metrics over selected runs. Sum observed input plus '
+          'output once. Never add cache or estimates. Use null when neither counter was observed and '
+          'preserve reported zero. Partial is true for unknown outcomes or any recorded call missing input '
+          'or output. Not-dispatched alone is not partial. Empty selection gives runs=[], zero counts, null '
+          'tokens and partial=false. Text shows the same metrics per run and a Total row, with - for null '
+          'and a visible partial marker. Exclude objectives, prompts, raw receipts and provider metadata. '
+          'Test the public CLI with temporary records, including filtered totals, zero, incomplete usage '
+          'and corrupt evidence. Assert exit status before parsing JSON so unsupported options fail by '
+          'assertion on the base.')
+BOUNDARIES = (
+    " Reject invalid status and updated_at separately, including INTERNAL_MARKER_A85. Preserve supported "
+    "historical timestamps and statuses. Missing and legacy started dispatch count as unknown for unresolved "
+    "model calls. Test pending and consumed request shape and identity with balanced reservations and valid "
+    "controls. Preserve valid historical Codex details. In text print counts in the stated order followed by "
+    "tokens and mark partial rows with partial or *.")
+STRATEGIES = (
+    "",
+    " Plan from the actual read and write sites in store.py, recovery.py and usage.py and existing history "
+    "fixtures. Group related checks into one request. Preserve historical variants and test each rejected "
+    "field with a valid control, keeping unrelated fingerprints and accounting consistent.",
+    " Trace each output field from its trusted source. Check empty, filtered, pending, consumed and abandoned "
+    "cases in one table. Group independent counterexamples and their passing controls before submitting.")
+
+
+def checkout(source, product):
+    """Fetch only the named local commit. Do not copy remotes, hooks, local changes or state."""
+    product.mkdir(mode=0o700)
+    repo = GitRepository(product, "lab")
+    repo.command("init", "--quiet", "--initial-branch=lab", "--template=")
+    repo.command("-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+                 "fetch", "--no-tags", "--no-recurse-submodules", str(source.resolve(strict=True)), BASE)
+    repo.command("checkout", "--quiet", "-B", "lab", BASE)
+    require(repo.resolve("HEAD") == BASE and not repo.text("remote"), "Expected the isolated benchmark revision.")
+
+
+def configure(project, args, index):
+    options = ["init", "--test-file", "tests/test_history_usage_{id}.py", "--no-related-tests",
+               "--min-tests", str(MINIMUM), "--tokens", str(args.tokens), "--model-calls", str(args.calls)]
+    for path in SOURCES:
+        options.extend(["--allow", path])
+    for pattern in PATTERNS:
+        options.extend(["--test-pattern", pattern])
+    project.configure(parser().parse_args(options))
+    checkout_repo, head, policy, goal, _ = project.inputs(
+        OBJECTIVE + STRATEGIES[index], ACCEPT + BOUNDARIES, keep=[PRESERVE])
+    require(head == BASE and policy["reasoning"]["kind"] == "codex" and policy["execution"]["kind"] == "podman"
+            and policy["project_workflow"]["autonomous_repair"] == "v1"
+            and set(policy["allowed_paths"]) == set(SOURCES), "Wrong benchmark profile.")
+    policy["project_workflow"]["coordinated_review"] = "v1"
+    _doctor(checkout_repo, head, policy, goal)
+    return policy, goal
+
+
+def settled(status, usage):
+    return not (status["paused"] or status["pending_effect"] or usage["unknown_outcomes"]
+                or usage["not_dispatched"] or usage["recorded_calls"] != status["model_calls"]
+                or usage["token_budget"]["overrun"])
+
+
+def classify(status, usage):
+    """Only a settled engineering failure can spend another trial's allocation."""
+    code = (status.get("diagnostic") or {}).get("code")
+    if settled(status, usage):
+        if status["status"] == "FAILED" and code in {"VERIFICATION_FAILED", "CONTEXT_LIMIT"}:
+            return "retry"
+        if status["status"] == "BLOCKED_POLICY" and code == "TOKEN_BUDGET_EXHAUSTED":
+            return "retry"
+    return "hold"
+
+
+def await_recovery(status, stop):
+    """Wait only for a controller-scheduled technical retry. The tick rechecks it."""
+    recovery = status.get("technical_recovery") or {}
+    if (recovery.get("failure_kind") not in {"transport", "not_dispatched"}
+            or recovery.get("exhausted") is not False
+            or recovery.get("pending_id") != status.get("pending_effect")):
+        return False
+    deadline = recovery.get("next_attempt")
+    if type(deadline) is not int or deadline - time.time() > 3600:
+        return False
+    while (delay := deadline - time.time()) > 0:
+        if stop.exists():
+            return False
+        time.sleep(min(delay, 2))
+    return not stop.exists()
+
+
+def drive(service, grant, execution, stop, *, failures=None):
+    """One foreground writer. A stale snapshot or an uncertain result never triggers a retry."""
+    from agent_runtime.project_revision import _intent
+    repo = GitRepository(service.root / "product.git", "lab")
+    approved = None
+    for _ in range(256):
+        status = service.status()
+        if stop.exists() or status["paused"]:
+            return "hold"
+        if status["status"] == "WAITING_EXTERNAL" and not await_recovery(status, stop):
+            return "hold"
+        if status["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
+            if apply_pause(service.root):
+                return "hold"
+            require(service.tick()["outcome"] == "observed", "Another writer is active.")
+            current = service.status()
+            print(current["status"], current["phase"], "| calls", current["model_calls"], flush=True)
+            continue
+        usage = service.usage()
+        if status["status"] not in {"NEEDS_DECISION", "COMPLETED"}:
+            if approved or service.decision()["approval_findings"]:
+                return "hold"
+            return classify(status, usage)
+        require(settled(status, usage), "Unsettled calls or token overrun.")
+        if status["status"] == "COMPLETED":
+            merge = grant.completed(service, repo, approved)
+            require(external_checks(repo, merge, execution), "External checks failed on the private merge.")
+            return "verified"
+        if approved:
+            return "hold"
+        candidate = grant.candidate(service)
+        problems = []
+        passed = external_checks(repo, candidate["head"], execution, problems=problems)
+        if not grant.allow_private_merge:
+            print("External checks", "passed" if passed else "failed", "| private decision not delegated.")
+            return "hold"
+        if stop.exists() or apply_pause(service.root):
+            return "hold"
+        if passed:
+            grant.approve(service, candidate)
+            approved = candidate
+            continue
+        require(problems, "Unknown external check failure. Inspect Podman before retrying.")
+        if failures is not None:
+            failures.append(sorted(problems))
+        print("External checks failed", *sorted(problems), flush=True)
+        state = Store(service.root).state
+        if not can_revise(state, service.root):
+            return "retry"
+        message = "External CLI checks failed. Correct and reproduce the affected cases. " + " ".join(
+            DIAGNOSTICS[name] for name in sorted(set(problems)))
+        binding, _, _ = _intent(state, repo, message, (), False)
+        service.act("revise", candidate["decision_hash"], binding=binding, reason=message)
+    return "hold"
+
+
+DIAGNOSTICS = {
+    "test_selected_receipts_and_binding": "Check filtering, ordering, totals, binding and non-model receipt payloads.",
+    "test_partial": "Check partial totals with missing usage, reported zero, and not-started reservations.",
+    "test_selected_metadata": "Validate statuses and real dates, preserving fractional UTC timestamps.",
+    "test_legacy_and_binding": "Check started, missing dispatch, pending ID, payload, fingerprint and owner.",
+}
+
+
+def record(session, results, outcome, service, failures):
+    from agent_runtime.project_context_report import context_report
+    status, usage = service.status(), service.usage()
+    fields = ("role", "round", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
+              "requested_files", "searches_with_hits", "omitted", "dropped")
+    calls = context_report(Store(service.root))["calls"]
+    results.append(dict(outcome=outcome, run=service.root.name, status=status["status"],
+                        phase=status["phase"], stop=(status["diagnostic"] or {}).get("code"),
+                        turns=[{key: row[key] for key in fields if key in row} for row in calls],
+                        failed_checks=failures,
+                        calls=usage["reserved_calls"], unknown=usage["unknown_outcomes"],
+                        tokens=usage["token_budget"]["charged"], merge=status["merge_sha"]))
+    atomic_json(session / "results.json", results)
+    print("Trial", len(results), "|", outcome, "|", status["status"], "| tokens", results[-1]["tokens"],
+          "| private merge", status["merge_sha"] or "-", flush=True)
+
+
+def options(argv=None):
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument("--source", type=Path, default=Path.home() / "agentctl-repair.b22o0H2r/product",
+                     help="Local Git checkout containing the pinned history-multi-status revision")
+    cli.add_argument("--start", action="store_true", help="Allow Codex calls. Default runs preflight only.")
+    cli.add_argument("--allow-private-merge", action="store_true",
+                     help="Delegate only the lab's verified local candidate decision, never export or push.")
+    cli.add_argument("--debug-controller", action="store_true",
+                     help="After settled failures, allow one extra 20-minute Codex session outside trial "
+                          "budgets to diagnose and edit an offline controller copy.")
+    cli.add_argument("--attempts", type=int, default=1, choices=range(1, len(STRATEGIES) + 1))
+    cli.add_argument("--successes", type=int, default=1, help="Number of verified independent runs to request")
+    cli.add_argument("--tokens", type=int, default=450000, help="Estimated admission per fresh trial")
+    cli.add_argument("--calls", type=int, default=20, help="Maximum model calls per fresh trial")
+    args = cli.parse_args(argv)
+    if not 1 <= args.successes <= args.attempts or not 1 <= args.calls <= 40 or not 1 <= args.tokens <= 1000000:
+        cli.error("Use 1..attempts successes, 1..40 calls and 1..1000000 estimated tokens per trial.")
+    if (args.allow_private_merge or args.debug_controller) and not args.start:
+        cli.error("Private merge delegation and controller diagnosis require --start.")
+    return args
+
+
+def run(args, session):
+    stop = session / "STOP"
+    results = []
+    print("Session", session, "| touch", stop, "to stop after a step.", flush=True)
+    print("Local Codex receives tracked product content, test diagnostics and this goal.")
+    print("Authorized trials", args.attempts if args.start else 0, "| maximum calls",
+          args.attempts * args.calls if args.start else 0, "| estimated admission",
+          args.attempts * args.tokens if args.start else 0, "| delegate private merge", args.allow_private_merge)
+    for index in range(args.attempts):
+        if stop.exists():
+            break
+        product = session / f"product-{index + 1}"
+        checkout(args.source, product)
+        project = Project(product)
+        print("Trial", index + 1, "| product", product, flush=True)
+        policy, goal = configure(project, args, index)
+        if not args.start:
+            print("Preflight passed. No generation or merge.")
+            return 0
+        if stop.exists():
+            break
+        engine = project.start(policy, goal, BASE)
+        service = RunService(engine.root)
+        print("Run", service.root, flush=True)
+        grant = Grant(engine.root, product, BASE, engine.state["policy_hash"], engine.state["runtime_hash"],
+                      frozenset(SOURCES), frozenset(policy["test_paths"]), MINIMUM, args.allow_private_merge)
+        outcome, failures = "hold", []
+        try:
+            with locked(service.root / "project-driver"):
+                outcome = drive(service, grant, policy["execution"], stop, failures=failures)
+        finally:
+            record(session, results, outcome, service, failures)
+        if sum(row["outcome"] == "verified" for row in results) >= args.successes:
+            print("Verified COMPLETED. Nothing exported or pushed.")
+            return 0
+        if outcome == "hold":
+            break
+    if (args.debug_controller and results and results[-1]["outcome"] == "retry"
+            and not stop.exists()):
+        from tools.legion.diagnosis import diagnose
+        diagnose(ROOT, session, results)
+    print("Stopped without the requested number of verified completions. No implicit restart.")
+    return 2
+
+
+def main():
+    args = options()
+    os.umask(0o077)
+    for name in list(os.environ):
+        if name.startswith("GIT_"):
+            del os.environ[name]
+    os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    os.environ.setdefault("CODEX_HOME", str(Path.home() / ".codex-gitops49"))
+    session = Path(tempfile.mkdtemp(prefix="agentctl-legion.", dir=Path.home()))
+    os.environ["XDG_STATE_HOME"] = str(session / "state")
+    try:
+        return run(args, session)
+    except (Closed, Unavailable, OSError) as exc:
+        print("Stopped.", ascii(str(exc)[:400]), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Interrupted. Inspect the retained run before any further dispatch.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

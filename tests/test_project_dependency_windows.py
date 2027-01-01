@@ -4,12 +4,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from control_plane_core import context_checkpoint
+from control_plane_core import context_checkpoint, fingerprint
 
 from agent_runtime.context import context_revision
 from agent_runtime.git import GitRepository
 from agent_runtime.io import canonical
-from agent_runtime.project_context import read_sources
+from agent_runtime.project_context import read_sources, remember_requests
 from agent_runtime.project_edits import editable_regions, region_sources
 from agent_runtime.project_handoff import quality_handoff, shared_sources
 from agent_runtime.project_test_sources import planning_test_paths
@@ -86,9 +86,9 @@ class Dependencies(unittest.TestCase):
             revision=context_revision(self.task, "scope"), phase=role,
             summary="Private " + role, sources=sources, requests={}, facts={})
 
-    def view(self, requests=()):
+    def view(self, requests=(), *, guided=False):
         task = self.task
-        task.update(requested_files=list(requests), context_rounds=int(bool(requests)))
+        task.update(requested_files=list(requests), context_rounds=int(bool(requests) and not guided))
         spans = task["edit_regions"]["spans"]
         regions = editable_regions(self.repo, task, spans, 100000)
         rows, omitted = read_sources(self.repo, task["head"], [*requests, *region_sources(spans)], [], 100000)
@@ -199,3 +199,116 @@ class Dependencies(unittest.TestCase):
         self.assertEqual(names, ["tests/test_base.py", self.fixture])
         policy["execution"]["commands"][0][2] = "raise AssertionError()"
         self.assertEqual(planning_test_paths(tree, policy, self.engine.goal["objective"]), [])
+
+    def recovered_project(self):
+        """A retained suite is bound to the draft but cannot become a fixture."""
+        self.choice, self.route = "pkg/kinds.py", "pkg/route.py"
+        self.other = "tests/test_more_backlog.py"
+        self.incidental = "pkg/incidental.py"
+        self.files.update({
+            self.allowed[0]: self.files[self.allowed[0]].replace(
+                "def execute", "from .kinds import TERMINAL\ndef execute"),
+            self.storage: self.files[self.storage] +
+                "        self._frame()\n    def _frame(self):\n"
+                "        return {'submitted': 1, 'processed': 0}\n",
+            self.choice: "TERMINAL = frozenset({'CLOSED', 'ARCHIVED'})\nUNUSED = 'IGNORE'\n",
+            self.route: "def run(row):\n    if row['processed'] in {'WAITING', 'DONE'}:\n        return\n",
+            self.incidental: "def skip(row):\n    if row['processed'] in {'INCIDENTAL'}:\n        return\n",
+            self.fixture: "class QueueTest:\n    def setUp(self):\n        self.add('HISTORICAL')\n"
+                          "    def add(self, qty):\n        return dict(submitted=qty, processed=0)\n"
+                          "    def test_skip(self):\n        raise AssertionError('UNRELATED')\n",
+            self.other: "class Results:\n    def build(self):\n        return {'submitted': 5, 'processed': 3}\n",
+        })
+        for path, text in self.files.items():
+            (self.product / path).write_bytes(text.replace("\n", "\r\n").encode())
+        self.repo.command("add", ".")
+        self.repo.command("commit", "-qm", "Evidence producers and historical examples")
+        head = self.repo.resolve("main")
+        self.task["edit_regions"]["spans"][0].update(start=2, end=3)
+        frozen = dict(edits=[dict(path=self.reserved, content="FROZEN")])
+        extra = dict(frozen_hash=fingerprint(frozen))
+        draft = dict(base=head)
+        draft["digest"] = fingerprint(draft)
+        self.policy["project_workflow"]["draft_digest"] = draft["digest"]
+        self.task.update(id="T", base=head, head=head, frozen_tests=frozen, supplement=extra)
+        self.task["role_results"]["architect"].update(base=head, head=head)
+        self.engine.state.update(policy=self.policy, task=self.task, project_draft=draft, base=head,
+                                 carried_tests={"T": frozen},
+                                 recovery_binding=fingerprint([draft["digest"], "scope", extra]))
+        self.record("architect", self.repo.context(head, [*self.allowed, self.api+"#L1-L400",
+                                                           self.storage+"#L1-L400"], 100000))
+
+    def lookup(self, direct, hits=()):
+        data = self.view([*direct, *hits])
+        self.record("developer", data["sources"])
+        self.task["context_activity"] = [dict(kind="need_context", direct_count=len(direct), searches=len(hits),
+                                              files=len(direct))]
+        remember_requests(self.task, "developer", data)
+        return data
+
+    def test_recovered_developer_keeps_verified_producers_values_and_legacy_builders(self):
+        self.recovered_project()
+        initial = self.view()
+        self.assertIn(b"def _frame", canonical(initial))
+        self.assertNotIn(b"HISTORICAL", canonical(initial))
+        self.record("developer", initial["sources"])
+        self.lookup([self.choice, self.fixture, self.other], [self.incidental])
+        self.lookup([self.route])
+        requests = [self.storage + "#L1-L5"]
+        final = self.view(requests)
+        self.assertEqual(final, self.view(requests))
+        self.assertEqual(initial["retrieval"]["editable_regions"], final["retrieval"]["editable_regions"])
+        body = canonical(final["sources"])
+        for expected in (b"def _frame", b"def submit", b"def summarize_queue", b"TERMINAL =",
+                         b"WAITING", b"HISTORICAL", b"def build"):
+            self.assertIn(expected, body)
+        for bad in (b"UNRELATED", b"INCIDENTAL", b"FROZEN", b"UNUSED"):
+            self.assertNotIn(bad, body)
+        for selector, row in final["sources"].items():
+            if selector.startswith(self.storage + "#L"):
+                self.assertNotIn("Unrelated implementation", row["content"])
+        prior = {self.fixture, self.choice, self.route, self.other}
+        retained = [row for q, row in final["sources"].items() if q.rsplit("#L", 1)[0] in prior]
+        self.assertLessEqual(sum(len(row["content"].encode()) for row in retained), 6000)
+
+    def test_retention_rejects_changed_or_unrequested_examples_and_ordinary_repairs(self):
+        self.recovered_project()
+        self.record("developer", self.view()["sources"])
+        self.lookup([self.choice, self.fixture, self.reserved, self.blocked], [self.other])
+        memory = self.task["memory"]["developer"]
+        with patch.dict(memory["sources"][self.fixture], observed_sha256="changed"):
+            result = self.view([self.route])
+            self.assertIn(b"TERMINAL =", canonical(result))
+            self.assertNotIn(b"HISTORICAL", canonical(result))
+        with patch.dict(self.engine.state, recovery_binding="changed"):
+            result = self.view([self.route])
+            self.assertNotIn("existing_test_paths", result["retrieval"])
+            self.assertNotIn(b"HISTORICAL", canonical(result))
+        with patch.dict(self.policy, critical_paths=[self.choice]):
+            result = self.view([self.route])
+            self.assertIn(b"HISTORICAL", canonical(result))
+            for bad in (b"TERMINAL =", b"def build", b"Never share", b"Protected"):
+                self.assertNotIn(bad, canonical(result["sources"]))
+
+    def test_only_same_turn_chief_referral_can_reuse_a_bound_recovery_checkpoint(self):
+        self.recovered_project()
+        self.record("developer", self.view()["sources"])
+        self.lookup([self.choice, self.fixture])
+        advice = dict(role="developer", target="developer", recovered_draft=True, resume_repair=True,
+                      head=self.task["head"], turn=7)
+        self.task.update(repairs=1, consultations=[advice], turn=7)
+        self.task.pop("context_activity")
+        for requested in ([], [self.route]):
+            data = self.view(requested, guided=True)
+            self.assertTrue(all(q in data["sources"] for q in requested))
+            self.assertIn(b"HISTORICAL", canonical(data["sources"]))
+            self.assertIn(b"def _frame", canonical(data["sources"]))
+            self.assertEqual(self.task["repairs"], 1)
+            self.assertEqual(self.task["context_rounds"], 0)
+        for changes in (dict(turn=6), dict(head="old"), dict(target="tester"), dict(recovered_draft=False)):
+            with self.subTest(changes=changes), patch.dict(advice, changes):
+                self.assertNotIn(b"HISTORICAL", canonical(self.view([self.route], guided=True)))
+        with patch.dict(self.task["memory"]["developer"], revision="old"):
+            self.assertNotIn(b"HISTORICAL", canonical(self.view([self.route], guided=True)))
+        with patch.dict(self.task, critical=True):
+            self.assertNotIn(b"HISTORICAL", canonical(self.view([self.route], guided=True)))

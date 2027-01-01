@@ -144,6 +144,28 @@ def install(engine, draft, recovery):
     if repo.text("rev-parse", head+"^{tree}") != recovery["tree"]:
         raise Closed("The retained tree was not reconstructed exactly.")
     engine.state.update(carried(engine.goal, policy, recovery, head))
+    # The new negative-control commit is different from both the old
+    # candidate and this run's base. Bind it after the exact tree check.
+    item, = engine.goal["items"]
+    supplement = engine.state["carried_checks"][item["id"]]["supplement"]
+    engine.state["recovery_binding"] = fingerprint([draft["digest"], engine.state["policy_hash"], supplement])
+
+
+def is_recovered_developer(state):
+    """True only while implementing the authorized recovery on the clean base."""
+    task, policy = state.get("task") or {}, state.get("policy", {})
+    draft = state.get("project_draft")
+    extra, tests = task.get("supplement"), task.get("frozen_tests")
+    if (not state.get("recovery_binding") or not project_repairs.coordinated(policy)
+            or not project_repairs.autonomous(policy) or not isinstance(draft, dict)
+            or not extra or not tests or task.get("merge_sha") or task.get("revision_hunks")):
+        return False
+    expected = policy["project_workflow"].get("draft_digest")
+    return (task.get("head") == task.get("base") == draft.get("base") == state["base"]
+            and draft.get("digest") == expected == fingerprint({k: v for k, v in draft.items() if k != "digest"})
+            and state["recovery_binding"] == fingerprint([expected, state["policy_hash"], extra])
+            and tests == state.get("carried_tests", {}).get(task["id"])
+            and fingerprint(tests) == extra.get("frozen_hash"))
 
 
 def carried(goal, policy, recovery, head):

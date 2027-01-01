@@ -174,6 +174,22 @@ def read_sources(repo, head, paths, omitted, maximum, *, observed=None):
     return sources, omitted
 
 
+def remember_requests(task, phase, payload):
+    """Keep provenance of delivered files, never the requests for the next turn."""
+    activity = task.get("context_activity", [])
+    if phase != "developer" or not activity or activity[-1]["kind"] != "need_context":
+        return
+    last = activity[-1]
+    count = last.get("direct_count")
+    if count is None:
+        return
+    entry = task["memory"][phase]["entries"][-1]
+    entry["requested_sources"] = [
+        path for path in task["requested_files"][:count]
+        if path in entry["source_paths"] and "content" in payload["sources"].get(path, {})
+    ]
+
+
 def compact_memory(previous, sources):
     """Send notes and provenance, not duplicate file metadata. Keep the durable checkpoint intact."""
     if not previous:
@@ -190,7 +206,12 @@ def compact_memory(previous, sources):
                     and prior["sha256"] == full.get("sha256")):
                 continue
         visible[query] = prior
-    return {**previous, "sources": visible}
+    memory = {**previous, "sources": visible}
+    if any("requested_sources" in row for row in previous.get("entries", [])):
+        # Local ranking metadata would repeat paths already sent to the model.
+        memory["entries"] = [{k: v for k, v in row.items() if k != "requested_sources"}
+                             for row in previous["entries"]]
+    return memory
 
 
 def _known(query, row, seen):

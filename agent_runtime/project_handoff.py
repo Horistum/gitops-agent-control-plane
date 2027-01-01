@@ -70,10 +70,17 @@ def _dependencies(policy, task, objective, seen, supplied, design, followup, *, 
         excluded.update(active)
     terms = _terms(objective)
     protected = policy["protected_paths"] + policy["test_paths"]
+    if retain and coordinated(policy):
+        protected += policy.get("critical_paths", [])
     roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
     ranks = {}
     for entry in reversed(entries):
-        for query in entry["source_paths"]:
+        selectors = entry["source_paths"]
+        if followup and retain and coordinated(policy) and entry is not entries[0]:
+            # A search result or an optional reread cannot promote itself to
+            # a seed. Older checkpoints have only the original selector list.
+            selectors = entry.get("requested_sources", selectors)
+        for query in selectors:
             row = seen["sources"].get(query, {})
             path = _path(query)
             if (not row.get("observed_sha256") or not 0 < row.get("observed_bytes", 0) <= 24_000
@@ -215,6 +222,19 @@ def _continuations(repo, task, sources, observed, budget):
             if row.get("content") and row["sha256"] == observed[_path(q)]["sha256"]}
 
 
+def _guided_recovery(engine, phase):
+    """The chief resumed the same developer on the exact recovered draft."""
+    task = engine.task
+    if phase != "developer" or task.get("repairs") != 1 or not task.get("consultations"):
+        return False
+    advice = task["consultations"][-1]
+    from .project_recovery import is_recovered_developer
+    return (advice.get("recovered_draft") and advice.get("resume_repair")
+            and advice.get("role") == advice.get("target") == phase
+            and advice.get("head") == task["head"] and advice.get("turn") == task.get("turn")
+            and not task.get("context_rounds") and is_recovered_developer(engine.state))
+
+
 def shared_sources(engine, payload):
     """Return optional Git rows only. Scope, independent evidence and role memory stay separate."""
     task, policy = engine.task, engine.policy
@@ -223,8 +243,11 @@ def shared_sources(engine, payload):
         return named_dependency(engine, payload)
     result = task.get("role_results", {}).get("architect", {})
     sources = payload["sources"]
-    followup = bool(task.get("context_rounds"))
-    retain = developer_window(policy, task, payload["phase"])
+    guided = _guided_recovery(engine, payload["phase"])
+    followup = guided or bool(task.get("context_rounds"))
+    # A referral consumes repair capacity. Only its source view can reuse the
+    # initial window rules. Neither the live counter nor edit authority changes.
+    retain = developer_window(policy, dict(task, repairs=0) if guided else task, payload["phase"])
     if followup:
         # Keep dependencies on implementation lookups, not on unrelated reads.
         # Reopen only this developer's own observed Git rows on this revision.
@@ -232,11 +255,12 @@ def shared_sources(engine, payload):
         requests = task.get("requested_files", [])
         missed = retain and not requests and task.get("search_results")
         if (payload["phase"] != "developer" or not payload["retrieval"].get("editable_regions")
-                or not (missed or any(PurePosixPath(_path(q)).suffix in suffixes for q in requests))):
+                or (guided and not retain)
+                or not (guided or missed or any(PurePosixPath(_path(q)).suffix in suffixes for q in requests))):
             return {}
     seen = task.get("memory", {}).get("developer" if followup else "architect", {})
     if (payload["phase"] not in {"developer", "test_design"} or result.get("verdict") != "ready"
-            or (not followup and task.get("requested_files")) or task.get("repairs")
+            or (not followup and task.get("requested_files")) or (task.get("repairs") and not guided)
             or not task.get("working_set") or task.get("revision_hunks") or payload.get("omitted_paths")
             or any(row.get("omitted") for row in sources.values())
             or any(result.get(key) != task[key] for key in ("base", "head", "spec_hash"))
@@ -289,20 +313,28 @@ def shared_sources(engine, payload):
             chosen[name] = row
             paths.add(_path(name))
             remaining -= size
-    if (retain and editable and coordinated(policy)
-            and not task.get("frozen_tests") and not task.get("supplement")):
+    if retain and editable and coordinated(policy) and _initial_development(engine):
         from .project_dependency_windows import developer_dependencies
         # A dependency may consist of several methods. Share the same two
         # dependency allowances across them, plus the usual continuations.
         used = sum(len(row["content"].encode()) for row in chosen.values())
         room = CONTINUATION_BYTES + len(chosen) * DEPENDENCY_BYTES - used
-        return developer_dependencies(engine, seen, sources, chosen, slots, min(room, remaining))
+        return developer_dependencies(engine, seen, sources, chosen, slots, min(room, remaining), followup=followup,
+                                      examples=payload["retrieval"].get("existing_test_paths", ()))
     if not followup and chosen and editable and len(task["working_set"]) > 1 and len(chosen) < slots and remaining:
         extra = _continuations(engine.repo, task, sources, seen["sources"], remaining)
         for name, row in extra.items():
             if len(chosen) < slots:
                 chosen[name] = row
     return chosen
+
+
+def _initial_development(engine):
+    """Recovered work also starts on the base, with earlier tests kept separate."""
+    if not engine.task.get("frozen_tests") and not engine.task.get("supplement"):
+        return True
+    from .project_recovery import is_recovered_developer
+    return is_recovered_developer(engine.state)
 
 
 def quality_facts(task):
@@ -355,9 +387,10 @@ def quality_handoff(engine, payload):
     if not task or role not in {"test_design", "developer", "tester", *REVIEW_ROLES}:
         return
     economy = engine.policy["project_workflow"].get("delivery_economy") == "v1"
-    if (coordinated(engine.policy)
-            and role in {"developer", "test_design", "tester"} and not task.get("repairs")
-            and not task.get("supplement") and not task.get("frozen_tests")):
+    initial = not task.get("repairs") and not task.get("supplement") and not task.get("frozen_tests")
+    if (coordinated(engine.policy) and role in {"developer", "test_design", "tester"}
+            and (initial or _guided_recovery(engine, role)
+                 or (role == "developer" and not task.get("repairs") and _initial_development(engine)))):
         from .project_navigation import _eligible
         from .project_test_sources import planning_test_paths
         if _eligible(engine):

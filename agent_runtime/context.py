@@ -126,7 +126,14 @@ def resolve_context(engine, task, phase):
     from .project_context import is_project, requested_windows
     if requested and is_project(state):
         required = len(set(task.get("context", [])))
-        requested, split, rejected = requested_windows(requested, engine.policy["limits"]["context_files"] - required)
+        slots = engine.policy["limits"]["context_files"] - required
+        if phase == "developer" and state["policy"]["project_workflow"].get("coordinated_review") == "v1":
+            # Searches append incidental matches after explicit requests. Use
+            # the same spare slot count for splitting the explicit prefix.
+            direct = list(dict.fromkeys(output["requested_files"]))
+            prefix, _, _ = requested_windows(direct, slots - (len(requested) - len(direct)))
+            task["context_activity"][-1]["direct_count"] = len(prefix)
+        requested, split, rejected = requested_windows(requested, slots)
         if split or rejected:
             task["context_activity"][-1].update(split=split, rejected=rejected)
         if rejected:

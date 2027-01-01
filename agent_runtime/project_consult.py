@@ -9,13 +9,13 @@ from copy import copy, deepcopy
 from pathlib import PurePosixPath
 import re
 
-from control_plane_core import fingerprint
+from control_plane_core import context_view, fingerprint
 from control_plane_core.schema import validate_instance
 
 from . import project_checks, project_repairs
 from .authorization import risk_exceeded
 from .change_review import REVIEW_ROLES
-from .context import role_view
+from .context import context_revision, role_view
 from .contracts import normalize_role_output, response_schema
 from .git import EXCERPT, EXCERPT_LINES, safe_path
 from .io import Closed, canonical
@@ -49,6 +49,16 @@ def _resume_repair(policy, task, role):
     charge = next((r for r in reversed(task.get("feedback", [])) if r.get("repair_counter")), {})
     return (charge.get("repair_counter") == "repairs" and charge.get("repair_target") == role
             and charge.get("head") == task["head"] and charge.get("kind") in {"coverage", "chief_guidance"})
+
+
+def _recovery_retry(state, role):
+    """Only the first developer on an owner-confirmed recovery can use this route."""
+    from .project_recovery import is_recovered_developer
+    task = state["task"]
+    return (role == "developer" and task.get("repairs") == 0
+            and not any(row["role"] == role for row in task.get("consultations", []))
+            and is_recovered_developer(state)
+            and project_repairs.available(state["policy"], task, role))
 
 
 def can_consult(policy, task, phase):
@@ -117,12 +127,24 @@ def _advice(issue, target, head, summary):
     return row
 
 
-def _reset_context(task, role, target, reads):
-    task["role_results"].pop(role, None)
+def _same_role_advice(policy, task, issue, advice):
+    # A resumed correction was already charged. A fresh recovery starts
+    # on the product base and its first retry uses a production repair.
+    if not issue.get("resume_repair") or issue.get("recovered_draft"):
+        target = issue["role"]
+        counter = project_repairs.charge(policy, task, target)
+        if "causes" in issue:
+            advice.update(repair_target=target, repair_counter=counter)
+    task["feedback"].append(advice)
+
+
+def _reset_context(task, issue, target, reads):
+    task["role_results"].pop(issue["role"], None)
     for key in ("context_rounds", "context_activity", "search_results", "external_facts"):
         task.pop(key, None)
     task["requested_files"] = reads
-    task.get("memory", {}).pop(target, None)
+    if not issue.get("recovered_draft"):
+        task.get("memory", {}).pop(target, None)
 
 
 def _retry_size(engine, issue):
@@ -136,9 +158,10 @@ def _retry_size(engine, issue):
     task = projected.task
     task["turn"] += 1
     task.setdefault("consultations", []).append(dict(issue, target="developer", head=task["head"], turn=task["turn"]))
-    task["feedback"].append(_advice(issue, "developer", task["head"], "."))
-    _reset_context(task, "developer", "developer", [])
-    payload = projected.model_payload("developer", task, {})
+    _same_role_advice(engine.policy, task, issue, _advice(issue, "developer", task["head"], "."))
+    _reset_context(task, issue, "developer", [])
+    previous = context_view(task.get("memory", {}), "developer", context_revision(task, engine.state["policy_hash"]))
+    payload = projected.model_payload("developer", task, previous)
     # The chief's selections can displace optional windows. Omit those and
     # count only the minimum one-character guidance until the real retry.
     payload.update(sources={}, omitted_paths=[], effect_id="0" * 64)
@@ -180,6 +203,10 @@ def request(engine, role, reason, *, kind="blocked", review=None):
             # review must send the defect to a real repair with fresh proof.
             # A tester can correct its own evidence, never a production defect.
             proof_only = role == "tester" and kinds <= {"testing", "evidence"}
+            if (kind == "blocked" and row.get("verdict") == "blocked" and kinds == {"evidence"}
+                    and all(f["severity"] != "critical" for f in findings) and _recovery_retry(state, role)):
+                resume = True
+                issue.update(recovered_draft=True, resume_repair=True, binding=_identity(task, resume=True))
             if (not project_repairs.autonomous(policy) or kind != "blocked"
                     or (role not in REVIEW_ROLES and not resume and not proof_only)
                     or not kinds <= {"security", "correctness", "testing", "evidence"}):
@@ -350,6 +377,10 @@ def route_options(state):
     issue = task["consultation"]
     role = issue["role"]
     policy = state.get("policy", {})
+    if issue.get("recovered_draft"):
+        valid = (issue.get("resume_repair") and issue.get("severe") and issue.get("kinds") == ["evidence"]
+                 and issue["binding"] == _identity(task, resume=True) and _recovery_retry(state, role))
+        return {"ready": role} if valid else {}
     if issue.get("resume_repair"):
         # No new charge, route, or test slot. Advice returns to the same
         # authorized source edit or the run stops.
@@ -630,11 +661,7 @@ def decide(engine):
     if target == role:
         # This is another attempt at the same role, not an advance. A blocked
         # review cannot approve itself or change the independent tests.
-        if not issue.get("resume_repair"):
-            counter = project_repairs.charge(engine.policy, task, target)
-            if "causes" in issue:
-                advice.update(repair_target=target, repair_counter=counter)
-        task["feedback"].append(advice)
+        _same_role_advice(engine.policy, task, issue, advice)
     else:
         if returning is not engine.state:
             task["supplement"] = returning["task"]["supplement"]
@@ -645,4 +672,4 @@ def decide(engine):
                 raise Closed("Invalid transfer of production repair capacity.")
             task["proof_reserve_used"] = True
         repair(engine, target, advice)
-    _reset_context(task, role, target, reads)
+    _reset_context(task, issue, target, reads)
