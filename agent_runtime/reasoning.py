@@ -145,6 +145,12 @@ def provider_request(payload):
         if phase in {"architect", "developer"} and payload["retrieval"].get("delivery_economy") == "v1":
             role += (" Name missing files and line ranges in the summary. Missing context alone is a "
                      "retrieval obstacle. Base finding severities on actual defects and risks.")
+    if payload.get("retrieval", {}).get("symbol_locations"):
+        role += (" symbol_locations lists possible declarations [name,first,last] at this revision. "
+                 "Use as navigation only. Batch essential missing declarations in one lookup.")
+        if phase == "architect":
+            role += (" Bind exact edit anchors. Leave detailed implementation and test fixture choices "
+                     "to downstream roles. Avoid exploratory reads once the interfaces are clear.")
     handoff = payload.get("retrieval", {}).get("quality_handoff", {})
     if "repair_delta" in handoff:
         role += (" Use repair_delta [first line, added count, removed count] to check the correction and "

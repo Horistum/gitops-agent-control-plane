@@ -7,7 +7,7 @@ from .git import GitRepository, sha
 from .io import Closed, canonical, digest
 from .paths import edit_scope, may_write
 from .project_context import is_project
-from .project_repairs import autonomous, repaired
+from .project_repairs import autonomous, coordinated, repaired
 from .store import validate_authority
 
 REVIEW_ROLES = {"reviewer", "architect_accept", "challenge_review", "chief_accept"}
@@ -161,7 +161,12 @@ def add_review_context(engine, payload):
         retrieval["change_review"] = _change_evidence(engine.repo, task)
         if phase == "tester" and autonomous(engine.policy) and not task.get("test_correction"):
             from .project_evidence import targets
-            locations = targets(engine)
+            first = (coordinated(engine.policy) and not task.get("supplement")
+                     and not task.get("context_rounds") and not task.get("frozen_tests"))
+            navigation = {} if first else None
+            locations = targets(engine, navigation)
+            if navigation:
+                retrieval["validation_paths"] = navigation
             if locations and len(canonical(locations)) <= 1024:
                 retrieval["guard_targets"] = locations
     if phase in {"test_design", "tester"}:

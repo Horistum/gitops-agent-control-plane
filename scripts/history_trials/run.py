@@ -16,10 +16,13 @@ from agent_runtime.git import GitRepository, sha
 from agent_runtime.io import Closed, Unavailable, atomic_json, locked
 from agent_runtime.project import Project
 from agent_runtime.project_cli import _doctor, parser
+from agent_runtime.project_forecast import progress_estimate
 from agent_runtime.project_pause import apply_pause
 from agent_runtime.project_revision import can_revise
 from agent_runtime.service import RunService
 from agent_runtime.store import Store
+from agent_runtime.token_budget import TokenBudget
+from scripts.history_trials import continuation
 from scripts.history_trials.gates import Grant, external_checks, require
 
 
@@ -140,7 +143,14 @@ def drive(service, grant, execution, stop, *, failures=None):
                 return "hold"
             require(service.tick()["outcome"] == "observed", "Another writer is active.")
             current = service.status()
-            print(current["status"], current["phase"], "| calls", current["model_calls"], flush=True)
+            detail = ""
+            if current["model_calls"] > status["model_calls"]:
+                state = Store(service.root).state
+                ledger = TokenBudget.for_run(service.root, state)
+                if ledger is not None:
+                    budget = ledger.report()
+                    detail = f" | tokens left {budget['remaining']}" + progress_estimate(state, budget)
+            print(current["status"], current["phase"], "| calls", str(current["model_calls"]) + detail, flush=True)
             continue
         usage = service.usage()
         if status["status"] not in {"NEEDS_DECISION", "COMPLETED"}:
@@ -188,7 +198,7 @@ DIAGNOSTICS = {
 }
 
 
-def record(session, results, outcome, service, failures):
+def record(session, results, outcome, service, failures, *, grant=None):
     from agent_runtime.project_context_report import context_report
     status, usage = service.status(), service.usage()
     fields = ("role", "round", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
@@ -200,27 +210,51 @@ def record(session, results, outcome, service, failures):
                         failed_checks=failures,
                         calls=usage["reserved_calls"], unknown=usage["unknown_outcomes"],
                         tokens=usage["token_budget"]["charged"], merge=status["merge_sha"]))
+    if grant is not None:
+        continuation.seal(results[-1], grant, status, usage)
     atomic_json(session / "results.json", results)
-    print("Trial", len(results), "|", outcome, "|", status["status"], "| tokens", results[-1]["tokens"],
-          "| private merge", status["merge_sha"] or "-", flush=True)
+    report = results[-1]
+    print("Trial", len(results), "|", outcome, "|", report["status"], "| tokens", report["tokens"],
+          "| private merge", report["merge"] or "-", flush=True)
+    if report["stop"]:
+        print("Stop", report["stop"], "| run", report["run"], flush=True)
+    if report.get("checkpoint"):
+        print("Minimum total for next admission", report["needed"], "| short by", report["needed"] - report["limit"],
+              "| keep this session and run ID for --resume-session.", flush=True)
 
 
 def options(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("--source", type=Path, required=True,
+    target = cli.add_mutually_exclusive_group(required=True)
+    target.add_argument("--resume-session", type=Path, help="Continue the last settled run-level token stop")
+    cli.add_argument("--run-id", help="Full run ID for --resume-session")
+    target.add_argument("--source", type=Path,
                      help="Local Git checkout containing the pinned history-multi-status revision")
-    cli.add_argument("--base", required=True, help="Full local source commit ID")
+    cli.add_argument("--base", help="Full local source commit ID")
     cli.add_argument("--start", action="store_true", help="Allow Codex calls. Default runs preflight only.")
     cli.add_argument("--allow-private-merge", action="store_true",
                      help="Delegate only the lab's verified local candidate decision, never export or push.")
     cli.add_argument("--debug-controller", action="store_true",
                      help="After settled failures, allow one extra 20-minute Codex session outside trial "
                           "budgets to diagnose and edit an offline controller copy.")
-    cli.add_argument("--attempts", type=int, default=1, choices=range(1, len(STRATEGIES) + 1))
-    cli.add_argument("--successes", type=int, default=1, help="Number of verified independent runs to request")
-    cli.add_argument("--tokens", type=int, default=450000, help="Estimated admission per fresh trial")
-    cli.add_argument("--calls", type=int, default=20, help="Maximum model calls per fresh trial")
+    cli.add_argument("--attempts", type=int, choices=range(1, len(STRATEGIES) + 1))
+    cli.add_argument("--successes", type=int, help="Number of verified independent runs to request")
+    cli.add_argument("--tokens", type=int, help="Estimated admission per fresh trial or explicit new total for this run")
+    cli.add_argument("--calls", type=int, help="Maximum model calls per fresh trial")
     args = cli.parse_args(argv)
+    if args.resume_session is not None:
+        if not (args.start and args.run_id and args.tokens is not None and 1 <= args.tokens <= 1000000):
+            cli.error("--resume-session requires --start --run-id ID --tokens NEW_TOTAL (up to 1000000)")
+        if args.debug_controller or any(value is not None for value in
+                                        (args.calls, args.attempts, args.successes, args.base)):
+            cli.error("Continuation preserves the existing trial and cannot start new attempts or diagnosis.")
+        return args
+    if not args.base or args.run_id is not None:
+        cli.error("--source requires --base. Only --resume-session takes a --run-id.")
+    args.attempts = 1 if args.attempts is None else args.attempts
+    args.successes = 1 if args.successes is None else args.successes
+    args.calls = 20 if args.calls is None else args.calls
+    args.tokens = 450000 if args.tokens is None else args.tokens
     try:
         sha(args.base)
     except Closed as exc:
@@ -230,6 +264,30 @@ def options(argv=None):
     if (args.allow_private_merge or args.debug_controller) and not args.start:
         cli.error("Private merge delegation and controller diagnosis require --start.")
     return args
+
+
+def _execute(session, results, service, grant, execution, failures, granted_revision=None):
+    """The driver lock spans every dispatch and the durable final report."""
+    outcome = None
+    try:
+        outcome = drive(service, grant, execution, session / "STOP", failures=failures)
+    finally:
+        # A durable intent advances the revision before any new reservation.
+        # Preserve the checkpoint on interruption before the first such step.
+        # Reopening still checks the exact grant, state and ledger.
+        if outcome is not None or granted_revision is None or Store(service.root).state["revision"] != granted_revision:
+            record(session, results, outcome or "hold", service, failures, grant=grant)
+    return outcome
+
+
+def resume(args, session):
+    with continuation.reopen(args, session, SOURCES, MINIMUM) as retained:
+        outcome = _execute(session, *retained)
+    if outcome == "verified":
+        print("Verified COMPLETED. Nothing exported or pushed.")
+        return 0
+    print("Stopped without a verified completion. No implicit restart.")
+    return 2
 
 
 def run(args, session):
@@ -258,12 +316,8 @@ def run(args, session):
         print("Run", service.root, flush=True)
         grant = Grant(engine.root, product, args.base, engine.state["policy_hash"], engine.state["runtime_hash"],
                       frozenset(SOURCES), frozenset(policy["test_paths"]), MINIMUM, args.allow_private_merge)
-        outcome, failures = "hold", []
-        try:
-            with locked(service.root / "project-driver"):
-                outcome = drive(service, grant, policy["execution"], stop, failures=failures)
-        finally:
-            record(session, results, outcome, service, failures)
+        with locked(service.root / "project-driver"):
+            outcome = _execute(session, results, service, grant, policy["execution"], [])
         if sum(row["outcome"] == "verified" for row in results) >= args.successes:
             print("Verified COMPLETED. Nothing exported or pushed.")
             return 0
@@ -285,10 +339,14 @@ def main():
             del os.environ[name]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     os.environ.setdefault("CODEX_HOME", str(Path.home() / ".codex"))
-    session = Path(tempfile.mkdtemp(prefix="agentctl-trials.", dir=Path.home()))
-    os.environ["XDG_STATE_HOME"] = str(session / "state")
     try:
-        return run(args, session)
+        session = (continuation.session_directory(args.resume_session) if args.resume_session is not None
+                   else Path(tempfile.mkdtemp(prefix="agentctl-trials.", dir=Path.home())))
+        os.environ["XDG_STATE_HOME"] = str(session / "state")
+        with locked(session):
+            if args.resume_session is not None:
+                return resume(args, session)
+            return run(args, session)
     except (Closed, Unavailable, OSError) as exc:
         print("Stopped.", ascii(str(exc)[:400]), file=sys.stderr)
         return 2

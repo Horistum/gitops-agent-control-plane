@@ -212,7 +212,9 @@ def _drive(engine, one, review_code=False):
             if round_info["kind"] == "need_context":
                 detail += f" | files {round_info['files']}, searches {round_info['searches']}"
         if summary["model_calls"] > calls and engine.store.token_budget is not None:
-            detail += f" | tokens left {engine.store.token_budget.report()['remaining']}"
+            from .project_forecast import progress_estimate
+            budget = engine.store.token_budget.report()
+            detail += f" | tokens left {budget['remaining']}" + progress_estimate(engine.state, budget)
         print(f"{summary['status']:<18} {before} -> {summary['phase']} | "
               f"calls {summary['model_calls']}/{engine.policy['limits']['model_calls']}{detail}", flush=True)
         if progress.stop_requested:

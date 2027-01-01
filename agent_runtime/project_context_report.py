@@ -121,6 +121,17 @@ def _row(request, output, status, reasoning):
                requested_files=[_path(name) for name in response.get("requested_files", [])],
                requested_searches=len(response.get("requested_searches", [])),
                edits=len(response.get("edits", [])) if response else None)
+    if role in {"reviewer", "architect_accept"} and response.get("findings"):
+        # Count provider observations, never report private finding text.
+        counts = dict(product=0, proof=0, advisory=0)
+        for finding in response["findings"]:
+            if finding["severity"] == "low":
+                counts["advisory"] += 1
+            elif finding["kind"] in {"testing", "evidence"}:
+                counts["proof"] += 1
+            else:
+                counts["product"] += 1
+        row["review_findings"] = counts
     if "lookup_limit" in retrieval:
         reason = retrieval["lookup_limit"]
         if not isinstance(reason, str) or reason not in LOOKUP_LIMITS:
@@ -131,7 +142,10 @@ def _row(request, output, status, reasoning):
     incremental = retrieval.get("change_review", {}).get("incremental")
     if incremental is not None:
         paths = incremental.get("paths")
-        if (role != "reviewer" or not isinstance(paths, list) or not paths
+        current = incremental.get("same_head") is True
+        eligible = (role in {"tester", "architect_accept"} and "added_test" not in incremental
+                    if current else role == "reviewer" and "same_head" not in incremental)
+        if (not eligible or not isinstance(paths, list) or not paths
                 or not all(valid_path(path) for path in paths) or len(set(paths)) != len(paths)):
             raise Closed("Invalid incremental review observation")
         row["incremental_paths"] = len(paths)
@@ -246,8 +260,13 @@ def _summary(rows):
         total = sum(v["input_tokens"] + v["output_tokens"] for v in observed)
         if total:
             print("Lookup share of reported tokens", f"{100 * sum(values) / total:.1f}%")
-    for reason in ("stalled", "synthesis", "overlap"):
-        decisions = [r for r in rows if r.get("lookup_limit") == reason]
+    findings = [r["review_findings"] for r in rows if "review_findings" in r]
+    if findings:
+        print("Review findings across calls |",
+              " | ".join(f"{key} {sum(row[key] for row in findings)}" for key in ("product", "proof", "advisory")))
+    for reason in ("stalled", "synthesis", "overlap", "coordination"):
+        decisions = [r for r in rows if r.get("lookup_limit") == reason
+                     and (reason != "coordination" or r["followups_remaining"] == 0)]
         if decisions:
             print("Final turns due to", LOOKUP_LIMITS[reason], "| prepared", len(decisions),
                   "| ready", sum(r["verdict"] == "ready" for r in decisions),

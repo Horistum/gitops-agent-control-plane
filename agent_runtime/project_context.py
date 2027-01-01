@@ -27,6 +27,7 @@ LOOKUP_LIMITS = {
     "overlap": "repeated direct reads with only small search additions",
     "calls": "remaining calls needed for delivery",
     "capacity": "calls protected for recovery",
+    "coordination": "preserving a joint review and verified correction",
     "measured": "observed delivery or recovery costs",
     "tokens": "remaining tokens needed for delivery",
     "role": "role token limit",
@@ -421,6 +422,9 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             from .project_repair_sources import repair_sources
             optional = repair_sources(engine, payload)
             repair_evidence = bool(optional)
+    if ("validation_paths" in retrieval
+            and len(canonical(payload)) > limits["context_bytes"] + 200_000):
+        retrieval.pop("validation_paths")
     if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
             limits["context_bytes"] + 200_000):
         optional = {}
@@ -428,6 +432,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         # Rebuild from Git. Freeze only the prior capacity decisions because the
         # ledger now includes this reservation. Store still checks exact identity.
         original = pending["request"]["payload"]
+        if "validation_paths" not in original["retrieval"]:
+            retrieval.pop("validation_paths", None)
         saved = original["retrieval"][key]
         if type(saved) is not int or not 0 <= saved <= retrieval[key]:
             raise Closed("Invalid follow-up limit in the pending model request")
@@ -445,6 +451,9 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             restore(engine, payload, previous, original_sources, original["retrieval"]["delivery_compaction"])
         if economy:
             payload["sources"].update(accepted)
+        if "symbol_locations" in original["retrieval"]:
+            from .project_map import navigation
+            payload["retrieval"]["symbol_locations"] = navigation(engine, payload)
         return
     later = downstream_roles(state, phase)
     reserved = len(later)
@@ -491,6 +500,11 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     discretionary = available
     if economy:
         room = capacity(state, report, [(phase, current), *floors])
+        if coordinated and retrieval[key] and previous:
+            from .project_review_plan import lookup_limit
+            bound = lookup_limit(state, report, [(phase, current), *floors], payload, previous)
+            if bound is not None:
+                limit_followups(bound, "coordination")
         if room:
             limit_followups(room.optional_calls, "capacity")
             discretionary = min(discretionary, current + room.optional_tokens)
@@ -527,6 +541,21 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             if reduced < current:
                 payload.update(candidate)
                 current = reduced
+    if current > available and "validation_paths" in payload["retrieval"]:
+        payload["retrieval"].pop("validation_paths")
+        current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
+    # Navigation hints are optional. Price them after compaction so they
+    # never evict a requested line or the last affordable follow-up.
+    if coordinated and current < allowance and payload["retrieval"][key]:
+        from .project_map import navigation
+        hints = navigation(engine, payload)
+        if hints:
+            payload["retrieval"]["symbol_locations"] = hints
+            quote = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
+            if turns * quote > allowance or len(canonical(payload)) > limits["context_bytes"] + 200_000:
+                payload["retrieval"].pop("symbol_locations")
+            else:
+                current = quote
     if cap is not None and current > cap["remaining"]:
         # The ledger reports the immutable role cap before the run cap.
         return

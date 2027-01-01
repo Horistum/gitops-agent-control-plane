@@ -23,13 +23,30 @@ def _gaps(result):
     return [row for row in result["acceptance_evidence"] if row["status"] == "gap"]
 
 
+def _proof_findings(result):
+    """Bind the reviewer and its measured guard to one method, keeping both reasons."""
+    repairs = {(row["target"], row["receipt"]) for row in result.get("guard_repairs", [])}
+    findings = result["findings"]
+    linked, reminders = {}, set()
+    for link in result.get("guard_links", []):
+        pair = link["target"], link["receipt"]
+        report, reminder = link["finding"], link["reminder"]
+        if (pair in repairs and 0 <= report < reminder < len(findings)
+                and link["binding"] == fingerprint([*pair, findings[report], findings[reminder]])):
+            linked[report] = findings[reminder]["description"]
+            reminders.add(reminder)
+    for index, finding in enumerate(findings):
+        if index not in reminders and finding["severity"] in {"medium", "high", "critical"}:
+            yield dict(finding, guard_evidence=linked[index]) if index in linked else finding
+
+
 def _cases(results):
     """Deduplicate identical findings only. An AC number does not identify a defect."""
     seen, rows = set(), []
     for role, result in results:
         gaps = _gaps(result)
         affected = sorted({row["criterion_id"] for row in gaps})
-        examples = _blocking(result)
+        examples = list(_proof_findings(result))
         pairs = [(finding, affected) for finding in examples]
         for gap in gaps:
             evidence = gap.get("evidence") or result["summary"]
@@ -41,7 +58,8 @@ def _cases(results):
                 pairs.append((dict(kind="evidence", severity="medium", description=evidence),
                               [gap["criterion_id"]]))
         for finding, ids in pairs:
-            key = (finding["kind"], " ".join(finding["description"].split()),
+            key = (finding["kind"], finding["severity"], " ".join(finding["description"].split()),
+                   finding.get("guard_evidence"),
                    finding.get("gap_evidence"), tuple(ids))
             if key not in seen:
                 seen.add(key)
@@ -123,7 +141,7 @@ def collect(engine, role, output):
             or any(row["severity"] != "medium" for row in findings)):
         return False
     result = {key: output[key] for key in ("summary", "findings", "acceptance_evidence",
-                                          "verdict", "guard_repairs") if key in output}
+                                          "verdict", "guard_repairs", "guard_links") if key in output}
     batch = dict(checkpoint=task["review_checkpoint"], review=result,
                  binding=fingerprint([task["review_checkpoint"], result]))
     if not _affordable(engine, batch):
@@ -155,6 +173,7 @@ def combine(task, role, output):
     merged = dict(output, findings=[*review["findings"], *output["findings"]],
                   summary=review["summary"][:900] + "\n" + output["summary"][:900],
                   coordinated_cases=_cases([("reviewer", review), (role, output)]))
+    merged.pop("guard_links", None)  # Positions were local to each independent review.
     merged["acceptance_evidence"] = [*_gaps(review), *output["acceptance_evidence"]]
     guards = {r["target"]: r for result in (review, output) for r in result.get("guard_repairs", [])}
     if guards:

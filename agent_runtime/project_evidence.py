@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from pathlib import PurePosixPath
+import re
 
 from control_plane_core import fingerprint
 
@@ -35,7 +36,7 @@ class _Trial:
             yield root
 
 
-def _guards(engine):
+def _guards(engine, navigation=None):
     task = engine.task
     scope = edit_scope(engine.policy, tester=False)
     paths = [path for path in task["working_set"] if may_write(path, **scope)]
@@ -43,7 +44,8 @@ def _guards(engine):
     pinned = [r["target"] for r in task.get("supplement", {}).get("guard_repairs", [])]
     pinned.extend(_repairs(task))
     return select(engine.repo, task["base"], task["head"], paths, autonomous=automatic,
-                  tracked=pinned if automatic else None, isolate_fields=coordinated(engine.policy))
+                  tracked=pinned if automatic else None, isolate_fields=coordinated(engine.policy),
+                  navigation=navigation)
 
 
 def guard_location(row):
@@ -68,10 +70,10 @@ def retain(task, tests):
         tests["guard_repairs"] = [*prior, *(dict(row, module=module) for row in requested)]
 
 
-def targets(engine):
+def targets(engine, navigation=None):
     """Direct the tester to changed branches without exposing reviews, receipts or source bytes."""
     locations = {}
-    for guard in _guards(engine):
+    for guard in _guards(engine, navigation):
         target = guard_location(guard)
         locations.setdefault(target.pop("path"), []).append(target)
     return locations
@@ -286,6 +288,41 @@ def _retry_survivors(engine):
     return True
 
 
+def _guard_links(task, findings, gaps):
+    """Pair a controller-generated reminder with one explicit reviewer finding.
+
+    Never match two model findings. A site shared by several mutations needs
+    its exact guard ID. The fallback covers older reviewer wording, only on
+    unambiguous whole-guard removals in this very review.
+    """
+    guards = list(_observations(task))
+    links = []
+    for offset, key in enumerate(gaps):
+        guard = guards[int(key[1:]) - 1]
+        if (guard["status"] != "survived" or not guard.get("target") or not guard.get("receipt")
+                or guard.get("prior_location")):
+            continue
+        path, line = guard["path"], guard["line"]
+        unique = (not ("call_line" in guard or "last_or_line" in guard)
+                  and sum((row["path"], row["line"]) == (path, line) for row in guards) == 1)
+        matches = []
+        for i, finding in enumerate(findings):
+            if (finding["kind"], finding["severity"]) != ("testing", "medium"):
+                continue
+            description = finding["description"]
+            ids = re.findall(r"\[(G[0-9]+)\]", description)
+            if ids == [key] and description.startswith(f"[{key}] "):
+                matches.append(i)
+            elif (unique and not ids and len(re.findall(r":\d+", description)) == 1
+                  and re.search(r"(?<!\S)" + re.escape(f"{path}:{line} survived removal") + r"\b", description)):
+                matches.append(i)
+        if len(matches) == 1:
+            evidence = [guard["target"], guard["receipt"], findings[matches[0]], gaps[key]]
+            links.append(dict(finding=matches[0], reminder=len(findings) + offset,
+                              target=guard["target"], receipt=guard["receipt"], binding=fingerprint(evidence)))
+    return links
+
+
 def review(task, output, *, batch=False):
     """Route gaps through normal bounded coverage repair. Never infer equivalence from a pass."""
     if output["verdict"] not in {"ready", "fix", "replan"} and not (batch and output["verdict"] == "blocked"):
@@ -324,6 +361,9 @@ def review(task, output, *, batch=False):
                        if f"G{i}" in gaps and row.get("target")]
             if repairs:
                 output["guard_repairs"] = repairs
+                links = _guard_links(task, output["findings"], gaps)
+                if links:
+                    output["guard_links"] = links
         return dict(output, findings=[*output["findings"], *gaps.values()])
     return output
 

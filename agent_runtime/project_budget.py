@@ -159,7 +159,22 @@ def _position(state):
     return {"status": state["status"], "phase": state["phase"], "head": (state.get("task") or {}).get("head")}
 
 
-def _increase(review, total):
+def _check_total(review, total):
+    state, estimate = review.store.state, review.estimate
+    limit, charged = review.budget["limit"], review.budget["charged"]
+    if state["model_calls"] >= state["policy"]["limits"]["model_calls"]:
+        raise Closed("The model call limit has already been reached. Raising tokens cannot change it.")
+    if _role_hold(state):
+        raise Closed("Increasing the run total cannot change a role limit.")
+    if type(total) is not int or not max(limit, charged) < total <= 10**12:
+        raise Closed("Choose a new total above the current limit and charge, up to 1000000000000.")
+    if not state.get("pending") and estimate is not None and total < charged + estimate:
+        raise Closed(f"The next admission needs an estimated total of at least {charged + estimate}.")
+
+
+def _increase(review, total, *, before_save=None):
+    """Persist the authorized increase under the caller's run lock."""
+    _check_total(review, total)
     store, budget = review.store, review.budget
     state = store.state
     before = _position(state)
@@ -180,6 +195,8 @@ def _increase(review, total):
               "token_budget": grant}
     action["binding"] = fingerprint(action)
     state.setdefault("human_actions", []).append(action)
+    if before_save is not None:
+        before_save(state)
     store.save()
 
 
@@ -247,10 +264,7 @@ def budget_command(root, total=None):
     if total is None:
         print("To raise only this run's limit, use agentctl budget --tokens NEW_TOTAL.")
         return 0
-    if type(total) is not int or not max(limit, charged) < total <= 10**12:
-        raise Closed("Choose a new total above the current limit and charge, up to 1000000000000.")
-    if not state.get("pending") and estimate is not None and total < charged + estimate:
-        raise Closed(f"The next admission needs an estimated total of at least {charged + estimate}.")
+    _check_total(review, total)
     from .project_supervisor import supervisor_active
     supervised = supervisor_active(root)
     if supervised:

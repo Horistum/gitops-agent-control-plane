@@ -264,7 +264,8 @@ class Controller:
             from .project_focus import focus_sources
             from .project_repairs import autonomous
             tester_imports = phase == "tester" and not previous and not supplement and autonomous(self.policy)
-            original_sources = dict(sources) if quality and (review or tester_imports) else None
+            test_repair = quality and supplement and self.policy["project_workflow"].get("coordinated_review") == "v1"
+            original_sources = dict(sources) if quality and (review or tester_imports or test_repair) else None
             focus_sources(self, payload)
             if quality:
                 from .project_handoff import quality_handoff

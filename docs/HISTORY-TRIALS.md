@@ -61,7 +61,57 @@ Omit the delegation flag to stop at the owner decision. Uncertain calls,
 provider errors, authority changes, severe findings and unrecognized failures
 stop the session. A settled verification or context failure, admission
 exhaustion, or a known failed external check with no revision available can
-use a remaining pre-authorized trial. The launcher never raises a run limit.
+use a remaining pre-authorized trial. The launcher never raises a limit
+automatically. Use one attempt when comparing the cost of a new controller
+with an earlier run.
+
+## Continue one budget stop
+
+After each model reservation the progress line shows remaining tokens.
+When available, it also compares a single pass with coordinated review
+and correction. These are alternative projections. Actual usage can differ.
+A line containing `retry` describes eligibility for another **fresh** trial.
+It is unrelated to `agentctl retry`, which authorizes a replacement for an
+uncertain effect.
+
+A settled, run-wide admission stop on an active task can retain an exact
+continuation checkpoint in the final row of `results.json`. Inspect the
+forecast and the unmet findings first, under the same controller and
+`CODEX_HOME`. Use the session directory and trial number from the log.
+
+```bash
+export XDG_STATE_HOME="$session/state"
+scripts/agentctl budget --product "$session/product-1"
+scripts/agentctl diff --product "$session/product-1"
+```
+
+If you choose to increase the allowance, set `run_id` to the full retained
+run ID and `new_total` to the desired **lifetime** limit including prior
+charges. This command authorizes more model calls without a further prompt.
+
+```bash
+python3 -IBS scripts/history_trials/run.py --resume-session "$session" \
+  --run-id "$run_id" --tokens "$new_total" --start --allow-private-merge
+```
+
+The new total must cover the next admission and exceed the prior limit.
+It cannot exceed 1,000,000. The minimum does not guarantee completion.
+Omit `--allow-private-merge` to stop before approval. Delegation requires
+the flag both at launch and at continuation. The caller cannot raise the
+call cap or change the checkout, policy, verification or repair limits.
+
+Continuation replaces the last trial report in place and preserves its
+existing receipts, new test names, prior failures and charged usage. The
+budget increase is recorded in the run's owner action history. No additional
+trials or controller diagnosis are scheduled. An interruption immediately
+after the grant and before the first tick permits the exact same command
+again without a second increase. Once work advances, the old checkpoint
+cannot grant more calls.
+
+A different runtime, edited trial scripts, changed state or ledger, unknown
+outcome, active writer, stop file or missing checkpoint prevents continuation.
+Older sessions without this checkpoint require their original controller
+and ordinary owner recovery. Keep the original worktree available.
 
 ## Observe or stop
 

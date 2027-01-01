@@ -140,6 +140,46 @@ def _scenarios(state, roles, overhead, output, estimate, budget):
                                                 sum(r.base for r in pair[1])))
 
 
+def _review_forecast(state, budget, rows):
+    """Quote alternative paths, never sum the review plan and full recovery."""
+    from .project_review_plan import plan
+    estimate = plan(state, budget, [(r.role, r.base) for r in rows],
+                    current=_next_request(state, None, 0) is not None)
+    if not estimate:
+        return ""
+    text = f"one pass ~{estimate.delivery}"
+    if estimate.coordinated:
+        text += f" | with joint review and correction ~{estimate.coordinated} ({estimate.calls} calls)"
+        if estimate.headroom < 0:
+            text += f" | short ~{-estimate.headroom} tokens"
+        calls = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
+        if estimate.calls > calls:
+            text += f" | short {estimate.calls - calls} calls"
+        if estimate.short_roles:
+            text += " | role limits " + ", ".join(estimate.short_roles)
+    return text
+
+
+def progress_estimate(state, budget):
+    """A read-only progress suffix. Never interrupt a completed tick for a forecast."""
+    from .io import Closed
+    from .project_repairs import coordinated
+    if not budget or not coordinated(state["policy"]) or state.get("pending"):
+        return ""
+    try:
+        if state["status"] != "RUNNING":
+            return ""
+        roles = remaining_roles(state)
+        if not roles:
+            return ""
+        output = state["policy"]["limits"]["tokens"]["output_reserve"]
+        scenarios = _scenarios(state, roles, budget["calibrated_overhead"], output, None, budget)
+        value = _review_forecast(state, budget, scenarios[0][1]) if scenarios else ""
+        return " | remaining " + value if value else ""
+    except (Closed, ValueError, KeyError, TypeError):
+        return " | forecast unavailable"
+
+
 def status_forecast(state, budget):
     """A current one-pass estimate. Do not treat already reserved requests as new work."""
     if (state["policy"].get("project_workflow", {}).get("quality_control") != "v2"
@@ -167,7 +207,11 @@ def status_forecast(state, budget):
         line += f" | short by {cost - budget['remaining']} at base"
     elif planning > budget["remaining"]:
         line += " | context may exceed budget"
-    return [("Token forecast", line)]
+    result = [("Token forecast", line)]
+    route = _review_forecast(state, budget, quotes[0][1])
+    if route:
+        result.append(("Working estimate", route))
+    return result
 
 
 def _show_contingency(state, budget, rows, base, context):
@@ -234,6 +278,11 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     print(f"  {'Remaining':<18} {minimum:>12} {context:>14}")
     if budget:
         print("Estimated total including later role minimums", charged + minimum)
+    route = _review_forecast(state, budget, rows)
+    if route:
+        print("Remaining work |", route)
+        print("Uses observed role charges or a source window. Joint review includes a shared test "
+              "correction and fresh reviews. Alternative estimates only.")
     total = charged + context
     print("Planning total with context", total, "| including charges so far", charged)
     _show_contingency(state, budget, rows, charged + minimum, total)

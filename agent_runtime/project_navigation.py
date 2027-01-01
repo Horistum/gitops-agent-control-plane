@@ -29,7 +29,9 @@ def named_dependency(engine, payload, *, import_sources=None):
     is no inference from model prose. The ledger prices this optional read.
     """
     sources, policy, task = payload["sources"], engine.policy, engine.task
-    if (not _eligible(engine) or task.get("context_rounds") or task.get("supplement")
+    supplement = task.get("supplement")
+    if (not _eligible(engine) or task.get("context_rounds")
+            or (supplement and (payload["phase"] != "tester" or not import_sources))
             or task.get("requested_files") or payload.get("omitted_paths")
             or len(sources) >= policy["limits"]["context_files"]
             or any(row.get("omitted") for row in sources.values())):
@@ -76,8 +78,16 @@ def named_dependency(engine, payload, *, import_sources=None):
     if len(names) != 1:
         return {}
     name, = names
+    if supplement:
+        # A coverage correction can need the original API contract as well as
+        # the frozen fixture. Reopen only an exact reviewer input on this head.
+        from .project_incremental import review_inputs
+        from .project_repeats import reviewed
+        observations, prior = review_inputs(engine, payload, import_sources)
+        if not reviewed(observations, name, prior.get(name, {}).get("sha256")):
+            return {}
     row = engine.repo.context(task["head"], [name], min(budget, NAMED_BYTES))[name]
-    if not row.get("content") or "\0" in row["content"]:
+    if not row.get("content") or "\0" in row["content"] or (supplement and prior[name] != row):
         return {}
     return {name: row}
 

@@ -55,6 +55,10 @@ def module():
 
 
 class IncrementalReview(TestCase):
+    # The primary regression exercises 'other'. Only an unrelated sibling
+    # qualifies for omission after additional test modules are appended.
+    sibling = "sibling"
+
     def setUp(self):
         fixture = self.fixture = fixtures.EvidenceViews()
         self.addCleanup(fixture.doCleanups)
@@ -69,7 +73,7 @@ class IncrementalReview(TestCase):
         build_product(product)
         repo = self.engine.repo = GitRepository(product, "main")
         original = repo.resolve("HEAD")
-        before = module()
+        before = module().replace("'other'", repr(self.sibling))
         after = before.replace("type=int)\n", "type=validate)\n").replace(
             "        return value\n    return fallback", "        return validate(value)\n    return fallback")
         base = repo.commit(original, [edit("app.py", before, repo.read(original, "app.py"))],
@@ -128,7 +132,7 @@ class IncrementalReview(TestCase):
             self.assertIn("unused-50", self.fixture.trial.visible(ordinary))
             self.assertNotIn("unused-50", after)
             self.assertNotIn("normalize(value, 50)", after)
-            for needed in ("if op == 'other'", "if op in ('active', 'alias')", "return validate(value)",
+            for needed in ("if op == 'sibling'", "if op in ('active', 'alias')", "return validate(value)",
                            "def validate", "def check_environment", "def fallback", "malformed value",
                            "'--keep'", "'--limit', type=validate", "test_preserve", "case.assertIsNone"):
                 self.assertIn(needed, after)

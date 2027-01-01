@@ -1,8 +1,9 @@
-"""Narrow a repeated reviewer read only after one append-only test commit."""
+"""Narrow repeated reads on a reviewed tree or after one append-only test commit."""
 from __future__ import annotations
 
 import ast
 from collections import Counter
+import re
 
 from control_plane_core import fingerprint
 
@@ -11,17 +12,18 @@ from .project_repeats import explicit, reviewed, reviewer_reads
 from .project_repairs import coordinated
 
 
-def _prior_input(engine, review):
+def _prior_input(engine, review, *, same_head=False):
     """Bind the preceding reviewer input, without carrying forward its output."""
     task, state = engine.task, engine.state
     prior = task.get("review_checkpoint") or {}
     edits = task["frozen_tests"]["edits"]
-    parent = task.get("production_head")
+    parent = task["head"] if same_head else task.get("production_head")
+    expected = edits if same_head else edits[:-1]
     key = prior.get("reviewer_effect")
-    if (len(edits) < 2 or not parent or parent == task["head"] or parent != prior.get("head")
+    if (not parent or parent != prior.get("head") or not expected
             or any(not task.get(k) or prior.get(k) != task[k] for k in ("base", "spec_hash", "attempt"))
-            or prior.get("tests") != [e["path"] for e in edits[:-1]]
-            or prior.get("edits_hash") != fingerprint(edits[:-1])
+            or prior.get("tests") != [e["path"] for e in expected]
+            or prior.get("edits_hash") != fingerprint(expected)
             or not isinstance(key, str) or state.get("receipts", {}).get(key, {}).get("kind") != "model"):
         return {}
     try:
@@ -41,10 +43,15 @@ def _prior_input(engine, review):
             or not prior.get("frozen_hash")
             or frame.get("proposed_tests", {}).get("proposal_hash") != prior["frozen_hash"]
             or old.get("head") != parent or old.get("base") != task["base"]
-            or old.get("truncated") is not False or old.get("patch_sha256") != review["patch_sha256"]
-            or engine.repo.parents(task["head"]) != [parent]
-            or engine.repo.changed(parent, task["head"]) != [edits[-1]["path"]]
-            or engine.repo.read(parent, edits[-1]["path"]) is not None):
+            or old.get("truncated") is not False or old.get("patch_sha256") != review["patch_sha256"]):
+        return {}
+    if same_head:
+        if (prior["frozen_hash"] != fingerprint(task["frozen_tests"]) or old.get("changed") != review["changed"]
+                or old.get("modified_originals") != review["modified_originals"]):
+            return {}
+    elif (parent == task["head"] or engine.repo.parents(task["head"]) != [parent]
+          or engine.repo.changed(parent, task["head"]) != [edits[-1]["path"]]
+          or engine.repo.read(parent, edits[-1]["path"]) is not None):
         return {}
     return payload.get("sources", {})
 
@@ -159,9 +166,11 @@ def sibling_spans(tree, hunks, lines, appended_test):
         if edits:
             skipped.extend(_other_options(fn, edits, lines))
             skipped.extend(_other_arms(fn, edits, lines))
-    # A new regression can deliberately exercise an unchanged neighbor.
-    # Reopen the ordinary view rather than hiding that evidence.
-    if any(label in appended_test for _, _, labels in skipped for label in labels):
+    # Match command names as words (e.g. "__init__" is not a request for
+    # "init"). Keep literal matching for punctuation-bearing option flags.
+    words = set(re.findall(r"\w+", appended_test))
+    if any(label in (words if label.isidentifier() else appended_test)
+           for _, _, labels in skipped for label in labels):
         return []
     return [(start, end) for start, end, _ in skipped]
 
@@ -184,37 +193,69 @@ def _read_before(engine, path, source, seen, prior, parts):
     return matches(parts) or matches(_excerpts(engine, path, source, targeted=True))
 
 
-def narrow_review(engine, payload, originals):
-    """Use only the current Git sources and require exact observations on the prior input."""
-    from .project_focus import _excerpts, _verified_repair
+def review_inputs(engine, payload, originals):
+    """Require a matching checkpoint and exact observations before reusing reads."""
+    from .project_focus import _verified_repair
 
     task = engine.task
-    review = payload["retrieval"]["change_review"]
+    review = payload["retrieval"].get("change_review", {})
     patch = review.get("modified_patch", "")
-    if (not coordinated(engine.policy)
-            or not task.get("test_repairs") or not task.get("review_checkpoint")
-            or task.get("revision_hunks") or task.get("supplement") or task.get("requested_files")
+    role = payload["phase"]
+    if (role not in {"tester", "architect_accept", "reviewer"}
+            or not coordinated(engine.policy) or not task.get("review_checkpoint")
+            or task.get("revision_hunks") or task.get("requested_files") or task.get("context_rounds")
             or payload.get("omitted_paths") or not patch or review.get("truncated") is not False
             or review.get("base") != task["base"] or review.get("head") != task["head"]
-            or review.get("patch_sha256") != digest(patch.encode())
-            or not _verified_repair(task, review, originals)
-            or task["acceptance"].get("baseline_receipt_hash") != fingerprint(task["independent_baseline"])
-            or task["acceptance"].get("candidate_receipt_hash") != fingerprint(task["candidate_evidence"])):
-        return
-    seen = reviewer_reads(engine.state, task, "reviewer")
-    prior = _prior_input(engine, review) if seen else {}
+            or review.get("patch_sha256") != digest(patch.encode())):
+        return {}, {}
+    same = role in {"tester", "architect_accept"}
+    frozen = task.get("frozen_tests") or {}
+    if role == "tester":
+        # A test return invalidates prior verification. It can reuse *reads*
+        # on the very same revision, never that verification or a prior result.
+        extra = task.get("supplement") or {}
+        if (not task.get("test_repairs") or not extra.get("cases") or "unfixed_head" in extra
+                or extra.get("frozen_hash") != fingerprint(frozen)
+                or any(case.get("kind") not in {"testing", "evidence"} for case in extra["cases"])
+                or any("content" not in originals.get(path, {}) for path in review["changed"])
+                or any(originals.get(e["path"], {}).get("content") != e["content"] for e in frozen["edits"])):
+            return {}, {}
+    else:
+        if (task.get("supplement") or (not same and not task.get("test_repairs"))
+                or not _verified_repair(task, review, originals)
+                or task["acceptance"].get("baseline_receipt_hash") != fingerprint(task["independent_baseline"])
+                or task["acceptance"].get("candidate_receipt_hash") != fingerprint(task["candidate_evidence"])):
+            return {}, {}
+    seen = reviewer_reads(engine.state, task, role)
+    return seen, _prior_input(engine, review, same_head=same) if seen else {}
+
+
+def narrow_review(engine, payload, originals):
+    """Use only current Git sources, without carrying forward a prior verdict."""
+    from .project_focus import _excerpts
+
+    seen, prior = review_inputs(engine, payload, originals)
     if not prior:
         return
+    task, role = engine.task, payload["phase"]
+    review = payload["retrieval"]["change_review"]
+    frozen = task["frozen_tests"]
+    same = role in {"tester", "architect_accept"}
+    # A preserved command may be exercised only by an older frozen test
+    # or explicitly named in the owner's compatibility criteria.
+    references = "\n".join(edit["content"] for edit in frozen["edits"])
+    references += canonical(payload.get("goal", {})).decode()
+    if role == "tester":
+        references += canonical(task["supplement"]).decode()
     sources = payload["sources"]
     pinned = explicit(task) | set(engine.policy["test_paths"])
-    extra = task["frozen_tests"]["edits"][-1]
     trimmed = []
     for path in review["modified_originals"]:
         if path in pinned or path not in task["working_set"] or not path.endswith(".py") or "#L" in path:
             continue
         source = originals[path]
         rows = {k: v for k, v in sources.items() if k == path or v.get("excerpt") and k.startswith(path + "#L")}
-        parts = _excerpts(engine, path, source, targeted=True, appended_test=extra["content"])
+        parts = _excerpts(engine, path, source, targeted=True, appended_test=references)
         if (not parts or len(sources) - len(rows) + len(parts) > engine.policy["limits"]["context_files"]
                 or len(canonical(parts)) + 512 >= len(canonical(rows))):
             continue
@@ -226,7 +267,13 @@ def narrow_review(engine, payload, originals):
         trimmed.append(path)
     if trimmed:
         review["focused_files"] = list(dict.fromkeys(review.get("focused_files", []) + trimmed))
-        review["incremental"] = dict(added_test=extra["path"], paths=trimmed)
-        review["source_note"] = ("Only a test module was added since the preceding review. Excerpts omit "
-                                 "unchanged functions, unrelated dispatch bodies and option declarations. Recheck the "
-                                 "complete patch and all tests. Request full paths if needed or block.")
+        if same:
+            review["incremental"] = dict(same_head=True, paths=trimmed)
+            review["source_note"] = ("Excerpts omit unchanged functions, unrelated dispatch bodies and option "
+                                     "declarations. Check the complete patch and all tests independently. "
+                                     "Request full paths if needed or block.")
+        else:
+            review["incremental"] = dict(added_test=frozen["edits"][-1]["path"], paths=trimmed)
+            review["source_note"] = ("Only a test module was added since the preceding review. Excerpts omit "
+                                     "unchanged functions, unrelated dispatch bodies and option declarations. Recheck the "
+                                     "complete patch and all tests. Request full paths if needed or block.")

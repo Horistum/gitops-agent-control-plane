@@ -229,7 +229,7 @@ def _alter_site(raw, fn, call):
 
 
 def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False, tracked=None,
-           isolate_fields=False):
+           isolate_fields=False, navigation=None):
     """Keep the usual sample order, reserving slots for previously disputed sites.
 
     Identifiers only help relocate checks. Each alternative still needs a fresh
@@ -258,6 +258,12 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
             rows = list(_candidates(old, new))
         except (ValueError, SyntaxError, RecursionError, OverflowError):
             continue
+        if navigation is not None:
+            from .project_guard_map import add_paths
+            try:
+                add_paths(navigation, path, old, new)
+            except (RecursionError, OverflowError, MemoryError):
+                pass  # An optional hint never changes the mutation sample.
         if rows:
             sources[path] = raw
             for key, rank, guard in rows:

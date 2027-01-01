@@ -35,7 +35,7 @@ class _Modules:
         self.repo, self.head = engine.repo, engine.task["head"]
         self.tree = self.repo.tree(self.head)
         self.blocked = [*policy["test_paths"], *policy["protected_paths"], *policy.get("critical_paths", ())]
-        self.working = set(engine.task["working_set"])
+        self.working = set(engine.task.get("working_set") or ())
         self.writable = policy["allowed_paths"]
         self.syntax = policy["path_syntax"]
         self.roots = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}

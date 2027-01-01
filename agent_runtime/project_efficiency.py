@@ -58,18 +58,7 @@ def converged(task, previous, sources):
     return additions <= 2_000 and repeated >= max(1, 10 * additions)
 
 
-def prompt_view(payload):
-    """Project a checkpoint for direct Codex only. Receipts retain every original hash.
-
-    All delivered sources, edit anchors and evidence travel intact. Historical
-    request hashes, byte counts and per-excerpt digests serve the controller,
-    not a role deciding what to read at the same revision.
-    """
-    from .prompts import PROJECT_PROFILE
-
-    retrieval = payload.get("retrieval", {})
-    if retrieval.get("codex_profile") != PROJECT_PROFILE or retrieval.get("memory_index") != "v1":
-        return payload
+def _index_memory(payload):
     memory = payload["memory"]
     notes = [{k: entry[k] for k in ("phase", "summary", "source_paths") if k in entry}
              for entry in memory["entries"]]
@@ -78,3 +67,79 @@ def prompt_view(payload):
         fallback = "previously read" if row.get("observed_sha256") else "unknown"
         history[query] = next((k for k in ("missing", "omitted", "binary", "truncated") if row.get(k)), fallback)
     return dict(payload, memory=dict(entries=notes, prior_sources=history))
+
+
+def _index_evidence(payload, check):
+    """Reuse exact test IDs already visible in this same prompt.
+
+    Only structured observation fields are eligible. Never rewrite diagnostics,
+    test bodies, evidence hashes, bindings or author-provided strings.
+    """
+    from .io import canonical
+
+    task = payload["task"]
+    baseline = task.get("independent_baseline", {})
+    junit = baseline.get("junit", {})
+    if not junit:
+        return payload
+    proposal = task.get("proposed_tests", {})
+    bindings = proposal.get("bindings", {})
+    tester = payload["phase"] == "tester"
+    if tester:
+        if not check.get("supplement"):
+            return payload
+        rows = [dict(row, ref=f"B{index}") for index, row in enumerate(bindings.get("sample", []), 1)]
+    else:
+        rows = check.get("observed", [])
+    refs = {row["test_id"]: row["ref"] for row in rows}
+    aliases = set(refs.values())
+    if not refs or len(refs) != len(rows) or len(aliases) != len(rows):
+        return payload
+
+    def shorten(ids):
+        return [refs.get(name, name) for name in ids]
+
+    observed = dict(junit)
+    if "failed_identities" in junit:
+        group = junit["failed_identities"]
+        if not aliases.isdisjoint(group["sample"]):
+            return payload
+        observed["failed_identities"] = dict(group, sample=shorten(group["sample"]))
+    if "details" in junit:
+        details = junit["details"]
+        if any(row["id"] in aliases for row in details["sample"]):
+            return payload
+        observed["details"] = dict(details, sample=[
+            dict(row, id=refs.get(row["id"], row["id"])) for row in details["sample"]])
+    updated = dict(task, independent_baseline=dict(baseline, junit=observed))
+    data = dict(check)
+    if tester:
+        updated["proposed_tests"] = dict(proposal, bindings=dict(bindings, sample=rows))
+        data["test_refs"] = "Input-only B aliases in baseline observations use proposed_tests.bindings.sample."
+    else:
+        data["test_refs"] = "P references in baseline observations and reproductions use observed."
+        if "reproduced" in check:
+            row = check["reproduced"]
+            data["reproduced"] = dict(row, failed=shorten(row["failed"]))
+        if "earlier_reproductions" in check:
+            data["earlier_reproductions"] = [
+                dict(row, failed=shorten(row["failed"])) for row in check["earlier_reproductions"]]
+    if len(canonical([updated, data])) + 128 >= len(canonical([task, check])):
+        return payload
+    return dict(payload, task=updated, retrieval=dict(payload["retrieval"], independent_checks=data))
+
+
+def prompt_view(payload):
+    """Project direct Codex inputs only. Receipts retain every original hash."""
+    from .prompts import PROJECT_PROFILE
+
+    retrieval = payload.get("retrieval", {})
+    if retrieval.get("codex_profile") != PROJECT_PROFILE:
+        return payload
+    if retrieval.get("memory_index") == "v1":
+        payload = _index_memory(payload)
+    check = retrieval.get("independent_checks", {})
+    if (payload.get("task") and payload["phase"] in {"tester", "reviewer", "architect_accept"}
+            and all(check.get(key) == "v1" for key in ("evidence_review", "delivery_economy", "coordinated_review"))):
+        return _index_evidence(payload, check)
+    return payload

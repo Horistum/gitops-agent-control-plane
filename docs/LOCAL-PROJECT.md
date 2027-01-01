@@ -323,6 +323,33 @@ critical severity and uncertain outcomes cannot use this exception. A return
 spends a production repair and allows one final developer response. A severe
 finding stays on the approval record, including in disposable trials.
 
+With `agentctl run --coordinate`, the controller prices a second, blind
+opinion before spending on repeated lookups. The working estimate compares
+a clean pass with a coverage repair. The latter includes a second opinion,
+a supplemental test module and fresh reviews, plus a batched lookup for
+each remaining design and development role. It uses observed charges when
+available and a bounded source window for unobserved roles. This is an
+alternative to the full recovery forecast. Do not add the projections.
+
+This extra limit applies to noncritical low and medium risk work after
+a requested batch arrives. The controller checks requested files, search
+hits and planning targets before shortening retrieval. It skips this
+optimization on repairs and incomplete requests. The ordinary admission
+checks and role limits still apply. The actual decision to collect an
+early opinion is priced again on the specific reviewer findings. A blind
+opinion cannot approve a change. Every new candidate must pass the
+required reviews and verification.
+
+For direct Codex, `symbol_locations` lists candidate declarations from
+the current Git revision. The first tester can receive a bounded index
+of changed Python rejection conditions, including sibling field names.
+These are hints only. A surviving mutation and a single, unambiguous
+review finding about that same guard can share one required test method.
+Both reasons remain available. Distinct or ambiguous cases still need
+distinct new methods. `agentctl context --summary` counts provider findings
+across calls, grouped by product, proof and low-severity advice. These
+counts can include repeats and do not determine approval.
+
 When multiple routes fit, a coordinated chief can compare estimated calls
 and tokens for the work after the decision. Estimates include required checks
 and observed role costs. The comparison is omitted if adding it could crowd
@@ -612,10 +639,12 @@ was added. It compares the preceding review request and recorded reads
 with the current Git content before omitting unrelated command bodies or
 option declarations. The previous request must contain the entire file,
 the exact focused excerpts or the complete wider set of excerpts. Partial
-overlaps do not qualify. The added test can reopen a sibling command by
-referencing it. Both the repeat
-review and architect acceptance require fresh verification of the
-repaired candidate and intact independent tests before using excerpts.
+overlaps do not qualify. On the same Git revision, blind architecture
+review and a supplemental tester can reuse verified read locations
+without inheriting a reviewer's verdict. The objective, earlier frozen
+tests and the current supplement can keep a sibling command in view.
+Both repeat review and architect acceptance require fresh verification
+of the repaired candidate and intact independent tests before using excerpts.
 Critical work, truncated patches and unsupported syntax keep the normal
 source selection. Source limits apply throughout. Missing essential
 evidence still calls for a lookup or a block.

@@ -69,7 +69,7 @@ def _optional(engine, payload, previous):
         payload["memory"] = compact_memory(previous, sources)
 
 
-def compact(engine, payload, previous, original_sources):
+def compact(engine, payload, previous, original_sources, *, same_head=True):
     """Return one smaller view or None. Never edit the original on a failed quote."""
     task = engine.task
     if (engine.policy.get("project_workflow", {}).get("quality_control") != "v2" or not task
@@ -95,6 +95,11 @@ def compact(engine, payload, previous, original_sources):
             narrow_review(engine, candidate, original_sources)
     elif phase != "reviewer":
         _optional(engine, candidate, previous)
+        if (same_head and phase in {"tester", "architect_accept"} and original_sources and separate(engine.policy)
+                and task.get("review_checkpoint") and "change_review" in retrieval):
+            from .project_incremental import narrow_review
+            retrieval["change_review"] = dict(retrieval["change_review"])
+            narrow_review(engine, candidate, original_sources)
     repair = (phase == "developer" and autonomous(engine.policy) and task.get("repairs")
               and not task.get("revision_hunks") and retrieval.get("editable_regions"))
     if ((phase in {"tester", "reviewer", "architect_accept"} or repair) and separate(engine.policy)
@@ -105,12 +110,16 @@ def compact(engine, payload, previous, original_sources):
     if saved <= 128:
         return None
     retrieval["delivery_compaction"] = {"level": level, "saved_bytes": saved}
+    if retrieval.get("change_review", {}).get("incremental", {}).get("same_head"):
+        retrieval["delivery_compaction"]["same_head"] = True
     return candidate
 
 
 def restore(engine, payload, previous, original_sources, tag):
     """The saved tag requests a view, never supplies replacement content."""
-    candidate = compact(engine, payload, previous, original_sources)
+    # Older pending inputs may already have a different optional reduction.
+    # Never narrow one during replay just because today's view supports it.
+    candidate = compact(engine, payload, previous, original_sources, same_head=tag.get("same_head") is True)
     if not candidate or candidate["retrieval"]["delivery_compaction"] != tag:
         raise Closed("Cannot reproduce the pending model context reduction.")
     payload.update(candidate)
