@@ -6,7 +6,7 @@ import tempfile
 
 from agent_runtime.git import GitRepository
 from agent_runtime.io import isolated_environment, run
-from tools.legion.gates import require
+from scripts.history_trials.gates import require
 
 
 def diagnose(root, session, trials):

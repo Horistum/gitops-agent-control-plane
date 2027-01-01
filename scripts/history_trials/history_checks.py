@@ -227,4 +227,4 @@ if __name__ == "__main__":
             for name in sorted(cases[test] for test in failed if test in cases):
                 print(name)
         raise SystemExit(1)
-    print("LEGION_CHECKS_PASSED")
+    print("HISTORY_CHECKS_PASSED")

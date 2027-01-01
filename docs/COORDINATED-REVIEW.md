@@ -127,7 +127,7 @@ on the same revision. The return consumes one production repair. The
 original correction, frozen tests and negative-control tree remain bound.
 The high-severity finding still requires owner review before merging.
 
-The [disposable WSL benchmark](../tools/legion/README.md) runs separate
+The [disposable WSL benchmark](HISTORY-TRIALS.md) runs separate
 Codex trials for the usage-history task. Its optional delegation is limited
 to fresh, isolated private merges. It cannot authorize a recovery with
 severe findings or change the approval policy of an existing project.

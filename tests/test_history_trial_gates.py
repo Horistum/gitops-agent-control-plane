@@ -12,7 +12,7 @@ from agent_runtime.git import GitRepository
 from agent_runtime.io import Closed
 from agent_runtime.service import RunService
 import test_project_consult as fixtures
-from tools.legion.gates import Grant, external_checks
+from scripts.history_trials.gates import Grant, external_checks
 
 
 class PrivateTrial(unittest.TestCase):
@@ -101,8 +101,8 @@ class IndependentChecks(unittest.TestCase):
 
         repo = SimpleNamespace(snapshot=snapshot)
         execution = {"kind": "podman"}
-        passed = b"LEGION_CHECKS_PASSED\n"
-        with patch("tools.legion.gates.Verification") as factory:
+        passed = b"HISTORY_CHECKS_PASSED\n"
+        with patch("scripts.history_trials.gates.Verification") as factory:
             verifier = factory.return_value
             with self.assertRaises(Closed):
                 external_checks(repo, revision, dict(kind="trusted-local"))
@@ -129,7 +129,7 @@ class IndependentChecks(unittest.TestCase):
         names = ["test_selected_receipts_and_binding", "test_partial", "test_selected_metadata",
                  "test_legacy_and_binding"]
         report = ("\n".join(names) + "\n").encode()
-        with patch("tools.legion.gates.Verification") as factory:
+        with patch("scripts.history_trials.gates.Verification") as factory:
             verifier = factory.return_value
             verifier.preflight.return_value = dict(kind="podman", rootless=True, resource_limits="delegated")
             repo = SimpleNamespace(snapshot=lambda _: tempfile.TemporaryDirectory())

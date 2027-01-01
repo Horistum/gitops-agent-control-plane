@@ -1,4 +1,4 @@
-"""Bounded local Codex development trials. Run with python3 -IBS tools/legion/run.py."""
+"""Bounded local Codex development trials. Run with python3 -IBS scripts/history_trials/run.py."""
 from __future__ import annotations
 
 import argparse
@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
-from agent_runtime.git import GitRepository
+from agent_runtime.git import GitRepository, sha
 from agent_runtime.io import Closed, Unavailable, atomic_json, locked
 from agent_runtime.project import Project
 from agent_runtime.project_cli import _doctor, parser
@@ -20,12 +20,11 @@ from agent_runtime.project_pause import apply_pause
 from agent_runtime.project_revision import can_revise
 from agent_runtime.service import RunService
 from agent_runtime.store import Store
-from tools.legion.gates import Grant, external_checks, require
+from scripts.history_trials.gates import Grant, external_checks, require
 
 
-BASE = "d0759e4e6aa5024eedf4b4b161605c2dd137467b"
 SOURCES = ("agent_runtime/project.py", "agent_runtime/project_cli.py", "agent_runtime/project_status.py")
-PATTERNS = ("test_project_history.py", "test_agentctl_da92b8c850e9.py", "test_usage_*.py")
+PATTERNS = ("test_project_history.py", "test_agentctl_*.py", "test_usage_*.py")
 MINIMUM = 32
 OBJECTIVE = ("Add agentctl history --usage so operators can compare reported model consumption across local "
              "runs and see a combined total. Separate CLI options, project selection and presentation across "
@@ -62,15 +61,15 @@ STRATEGIES = (
     "cases in one table. Group independent counterexamples and their passing controls before submitting.")
 
 
-def checkout(source, product):
+def checkout(source, product, base):
     """Fetch only the named local commit. Do not copy remotes, hooks, local changes or state."""
     product.mkdir(mode=0o700)
     repo = GitRepository(product, "lab")
     repo.command("init", "--quiet", "--initial-branch=lab", "--template=")
     repo.command("-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
-                 "fetch", "--no-tags", "--no-recurse-submodules", str(source.resolve(strict=True)), BASE)
-    repo.command("checkout", "--quiet", "-B", "lab", BASE)
-    require(repo.resolve("HEAD") == BASE and not repo.text("remote"), "Expected the isolated benchmark revision.")
+                 "fetch", "--no-tags", "--no-recurse-submodules", str(source.resolve(strict=True)), base)
+    repo.command("checkout", "--quiet", "-B", "lab", base)
+    require(repo.resolve("HEAD") == base and not repo.text("remote"), "Expected the isolated benchmark revision.")
 
 
 def configure(project, args, index):
@@ -83,7 +82,7 @@ def configure(project, args, index):
     project.configure(parser().parse_args(options))
     checkout_repo, head, policy, goal, _ = project.inputs(
         OBJECTIVE + STRATEGIES[index], ACCEPT + BOUNDARIES, keep=[PRESERVE])
-    require(head == BASE and policy["reasoning"]["kind"] == "codex" and policy["execution"]["kind"] == "podman"
+    require(head == args.base and policy["reasoning"]["kind"] == "codex" and policy["execution"]["kind"] == "podman"
             and policy["project_workflow"]["autonomous_repair"] == "v1"
             and set(policy["allowed_paths"]) == set(SOURCES), "Wrong benchmark profile.")
     policy["project_workflow"]["coordinated_review"] = "v1"
@@ -208,8 +207,9 @@ def record(session, results, outcome, service, failures):
 
 def options(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument("--source", type=Path, default=Path.home() / "agentctl-repair.b22o0H2r/product",
+    cli.add_argument("--source", type=Path, required=True,
                      help="Local Git checkout containing the pinned history-multi-status revision")
+    cli.add_argument("--base", required=True, help="Full local source commit ID")
     cli.add_argument("--start", action="store_true", help="Allow Codex calls. Default runs preflight only.")
     cli.add_argument("--allow-private-merge", action="store_true",
                      help="Delegate only the lab's verified local candidate decision, never export or push.")
@@ -221,6 +221,10 @@ def options(argv=None):
     cli.add_argument("--tokens", type=int, default=450000, help="Estimated admission per fresh trial")
     cli.add_argument("--calls", type=int, default=20, help="Maximum model calls per fresh trial")
     args = cli.parse_args(argv)
+    try:
+        sha(args.base)
+    except Closed as exc:
+        cli.error(str(exc))
     if not 1 <= args.successes <= args.attempts or not 1 <= args.calls <= 40 or not 1 <= args.tokens <= 1000000:
         cli.error("Use 1..attempts successes, 1..40 calls and 1..1000000 estimated tokens per trial.")
     if (args.allow_private_merge or args.debug_controller) and not args.start:
@@ -240,7 +244,7 @@ def run(args, session):
         if stop.exists():
             break
         product = session / f"product-{index + 1}"
-        checkout(args.source, product)
+        checkout(args.source, product, args.base)
         project = Project(product)
         print("Trial", index + 1, "| product", product, flush=True)
         policy, goal = configure(project, args, index)
@@ -249,10 +253,10 @@ def run(args, session):
             return 0
         if stop.exists():
             break
-        engine = project.start(policy, goal, BASE)
+        engine = project.start(policy, goal, args.base)
         service = RunService(engine.root)
         print("Run", service.root, flush=True)
-        grant = Grant(engine.root, product, BASE, engine.state["policy_hash"], engine.state["runtime_hash"],
+        grant = Grant(engine.root, product, args.base, engine.state["policy_hash"], engine.state["runtime_hash"],
                       frozenset(SOURCES), frozenset(policy["test_paths"]), MINIMUM, args.allow_private_merge)
         outcome, failures = "hold", []
         try:
@@ -267,7 +271,7 @@ def run(args, session):
             break
     if (args.debug_controller and results and results[-1]["outcome"] == "retry"
             and not stop.exists()):
-        from tools.legion.diagnosis import diagnose
+        from scripts.history_trials.diagnosis import diagnose
         diagnose(ROOT, session, results)
     print("Stopped without the requested number of verified completions. No implicit restart.")
     return 2
@@ -280,8 +284,8 @@ def main():
         if name.startswith("GIT_"):
             del os.environ[name]
     os.environ.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
-    os.environ.setdefault("CODEX_HOME", str(Path.home() / ".codex-gitops49"))
-    session = Path(tempfile.mkdtemp(prefix="agentctl-legion.", dir=Path.home()))
+    os.environ.setdefault("CODEX_HOME", str(Path.home() / ".codex"))
+    session = Path(tempfile.mkdtemp(prefix="agentctl-trials.", dir=Path.home()))
     os.environ["XDG_STATE_HOME"] = str(session / "state")
     try:
         return run(args, session)

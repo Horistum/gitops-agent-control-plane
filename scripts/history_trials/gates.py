@@ -30,7 +30,7 @@ def external_checks(repo, revision, execution, *, problems=None):
     if result.stderr:
         return False
     if result.returncode == 0:
-        return result.stdout == b"LEGION_CHECKS_PASSED\n"
+        return result.stdout == b"HISTORY_CHECKS_PASSED\n"
     if result.returncode == 1 and problems is not None and result.stdout.endswith(b"\n"):
         # A diagnostic, partial report, or unrecognized method must never be
         # forwarded as a prompt or authorize another trial.

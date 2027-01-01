@@ -11,9 +11,13 @@ from unittest.mock import patch
 
 from agent_runtime.git import GitRepository
 from agent_runtime.service import RunService
-from tools.legion import run as lab
+from scripts.history_trials import run as lab
 import test_project_cli
 import test_project_consult as fixtures
+
+
+def options(args):
+    return lab.options(["--source", ".", "--base", "a" * 40, *args])
 
 
 class Trials(unittest.TestCase):
@@ -27,8 +31,8 @@ class Trials(unittest.TestCase):
         case.setUp()
         base = case.git("rev-parse", "HEAD")
         (case.product / "untracked").write_text("private")
-        args = lab.options(["--source", str(case.product)])
-        with patch.object(lab, "BASE", base), patch.object(lab, "configure", return_value=({}, {})), \
+        args = lab.options(["--source", str(case.product), "--base", base])
+        with patch.object(lab, "configure", return_value=({}, {})), \
                 patch.object(lab.Project, "start") as start:
             self.assertEqual(lab.run(args, self.home), 0)
             start.assert_not_called()
@@ -38,17 +42,17 @@ class Trials(unittest.TestCase):
         self.assertFalse((repo.directory / "untracked").exists())
 
     def test_defaults_and_limits(self):
-        self.assertFalse(lab.options([]).start)
-        self.assertFalse(lab.options(["--start"]).allow_private_merge)
-        for args in (["--allow-private-merge"], ["--attempts", "4"], ["--successes", "2"],
+        self.assertFalse(options([]).start)
+        self.assertFalse(options(["--start"]).allow_private_merge)
+        for args in (["--base", "HEAD"], ["--allow-private-merge"], ["--attempts", "4"], ["--successes", "2"],
                      ["--calls", "0"], ["--tokens", "-1"]):
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-                lab.options(args)
+                options(args)
 
     def test_attempts_are_bounded_and_stops_are_not_retried(self):
         self.enterContext(patch("agent_runtime.project_context_report.context_report", return_value={"calls": []}))
         self.enterContext(patch.object(lab, "Store"))
-        args = lab.options(["--start", "--allow-private-merge", "--attempts", "3"])
+        args = options(["--start", "--allow-private-merge", "--attempts", "3"])
         for outcomes, code in ((["retry", "verified"], 0), (["hold"], 2), (["retry"]*3, 2)):
             with self.subTest(outcomes=outcomes), patch.object(lab, "checkout") as checkout, \
                     patch.object(lab, "configure", return_value=({"test_paths": [], "execution": {}}, {})), \
@@ -113,7 +117,7 @@ class Trials(unittest.TestCase):
             self.assertNotIn("summary", report["turns"][0])
 
     def test_controller_diagnosis_is_disposable_and_has_no_run_authority(self):
-        from tools.legion import diagnosis
+        from scripts.history_trials import diagnosis
         from types import SimpleNamespace
         case = test_project_cli.ProjectTests()
         self.addCleanup(case.doCleanups)

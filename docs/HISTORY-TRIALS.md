@@ -6,18 +6,17 @@ It does not attach this computer to a ChatGPT conversation. Use a clean,
 trusted controller revision and the dedicated, already authenticated
 `CODEX_HOME`. Run from the controller repository root.
 
-The source is a local checkout containing commit
-`d0759e4e6aa5024eedf4b4b161605c2dd137467b`, including the multi-status tests.
-A different product or a remote PR checkout alone cannot substitute for that
-commit. The working tree, existing runs and their budgets remain separate.
+Use a local checkout at the multi-status revision, before history gained
+usage reporting. The benchmark requires the original project history,
+multi-status and usage tests (at least 32 tests). The working tree, existing runs and their budgets remain separate.
 The provider can receive tracked product files, paths, the goal and test diagnostics.
 
 ## Preflight without generation
 
 ```bash
-export CODEX_HOME="$HOME/.codex-gitops49"
-product="$HOME/agentctl-repair.b22o0H2r/product"
-python3 -IBS tools/legion/run.py --source "$product"
+product="$HOME/history-multi-status"
+base=$(git -C "$product" rev-parse HEAD)
+python3 -IBS scripts/history_trials/run.py --source "$product" --base "$base"
 ```
 
 This creates a fresh checkout, validates the configuration and executes
@@ -27,7 +26,7 @@ Normal live runs include the same preflight.
 ## Run without interactive prompts
 
 ```bash
-python3 -IBS tools/legion/run.py --source "$product" \
+python3 -IBS scripts/history_trials/run.py --source "$product" --base "$base" \
   --start --allow-private-merge --attempts 2 --calls 20 --tokens 450000
 ```
 
