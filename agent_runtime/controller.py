@@ -39,9 +39,10 @@ def replan_feedback(state, item, head):
 
 
 class Controller:
-    def __init__(self, root, *, reasoning=None, verification=None, github=None, clock=time.time):
+    def __init__(self, root, *, reasoning=None, verification=None, github=None, clock=time.time, production_checks=None):
         self.root = Path(root).resolve()
         self.clock = clock
+        self.production_checks = production_checks
         self.store = Store(self.root)
         self.policy, self.goal = self.store.state["policy"], self.store.state["goal"]
         validate_authority(self.store.state)
@@ -406,6 +407,14 @@ class Controller:
                 raise Closed("Runtime changed during this run", code="RUNTIME_CHANGED")
             if self.state["paused"] or (not self.state.get("owner_intent") and self.state["status"] in {"COMPLETED", "CANCELLED", "NEEDS_DECISION", "FAILED", "BLOCKED_POLICY"}):
                 return self.summary()
+            if self.policy.get("project_workflow", {}).get("production_checks"):
+                from .production_checks import require_driver
+                # A non-delegated trial may finish via the ordinary CLI after
+                # explicit approval. No development or verification can be skipped.
+                finishing = ((self.task or {}).get("phase") in {"merge", "postmerge", "done"}
+                             or (not self.task and len(self.state["completed"]) == len(self.goal["items"])))
+                if not finishing or self.production_checks is not None:
+                    require_driver(self.policy, self.production_checks)
             self.store.require_token_budget()
             if "tokens" in self.policy["limits"]:
                 self.store.token_budget.check_run(self.state)

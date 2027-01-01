@@ -13,7 +13,8 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 from agent_runtime.git import GitRepository, sha
-from agent_runtime.io import Closed, Unavailable, atomic_json, locked
+from agent_runtime.io import Closed, Unavailable, atomic_json, digest, locked
+from agent_runtime.production_checks import ProductionChecks, require_driver
 from agent_runtime.project import Project
 from agent_runtime.project_cli import _doctor, parser
 from agent_runtime.project_forecast import progress_estimate
@@ -23,7 +24,7 @@ from agent_runtime.service import RunService
 from agent_runtime.store import Store
 from agent_runtime.token_budget import TokenBudget
 from scripts.history_trials import continuation
-from scripts.history_trials.gates import Grant, external_checks, require
+from scripts.history_trials.gates import DIAGNOSTICS, Grant, external_checks, require
 
 
 SOURCES = ("agent_runtime/project.py", "agent_runtime/project_cli.py", "agent_runtime/project_status.py")
@@ -50,11 +51,12 @@ ACCEPT = ('With --usage apply the existing exact status union, ordering and limi
           'and corrupt evidence. Assert exit status before parsing JSON so unsupported options fail by '
           'assertion on the base.')
 BOUNDARIES = (
-    " Reject invalid status and updated_at separately, including INTERNAL_MARKER_A85. Preserve supported "
-    "historical timestamps and statuses. Missing and legacy started dispatch count as unknown for unresolved "
-    "model calls. Test pending and consumed request shape and identity with balanced reservations and valid "
-    "controls. Preserve valid historical Codex details. In text print counts in the stated order followed by "
-    "tokens and mark partial rows with partial or *.")
+    " Preserve NEEDS_DECISION, other actual run statuses and historical timestamps. Reject invalid status "
+    "and date separately. Legacy pending and abandoned intents may omit request. Only not_started counts "
+    "as unsent and cannot have a receipt. Missing dispatch or started is unknown without a receipt. "
+    "Only model intents carry dispatch_state. Validate every supplied request including verify: object "
+    "payload, run, kind and fingerprint. Use balanced reservations and valid controls. Preserve historical "
+    "Codex details. Print counts in order, then tokens and partial or *.")
 STRATEGIES = (
     "",
     " Plan from the actual read and write sites in store.py, recovery.py and usage.py and existing history "
@@ -75,6 +77,12 @@ def checkout(source, product, base):
     require(repo.resolve("HEAD") == base and not repo.text("remote"), "Expected the isolated benchmark revision.")
 
 
+def production_driver():
+    directory = Path(__file__).parent
+    return ProductionChecks((directory / "history_checks.py").read_text(encoding="utf-8"),
+                            DIAGNOSTICS, external_checks, digest((directory / "gates.py").read_bytes()))
+
+
 def configure(project, args, index):
     options = ["init", "--test-file", "tests/test_history_usage_{id}.py", "--no-related-tests",
                "--min-tests", str(MINIMUM), "--tokens", str(args.tokens), "--model-calls", str(args.calls)]
@@ -88,7 +96,7 @@ def configure(project, args, index):
     require(head == args.base and policy["reasoning"]["kind"] == "codex" and policy["execution"]["kind"] == "podman"
             and policy["project_workflow"]["autonomous_repair"] == "v1"
             and set(policy["allowed_paths"]) == set(SOURCES), "Wrong benchmark profile.")
-    policy["project_workflow"]["coordinated_review"] = "v1"
+    policy["project_workflow"].update(coordinated_review="v1", production_checks=production_driver().identity)
     _doctor(checkout_repo, head, policy, goal)
     return policy, goal
 
@@ -132,6 +140,8 @@ def drive(service, grant, execution, stop, *, failures=None):
     from agent_runtime.project_revision import _intent
     repo = GitRepository(service.root / "product.git", "lab")
     approved = None
+    driver = production_driver()
+    require_driver(Store(service.root).state["policy"], driver)
     for _ in range(256):
         status = service.status()
         if stop.exists() or status["paused"]:
@@ -141,8 +151,16 @@ def drive(service, grant, execution, stop, *, failures=None):
         if status["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
             if apply_pause(service.root):
                 return "hold"
-            require(service.tick()["outcome"] == "observed", "Another writer is active.")
+            require(service.tick(production_checks=driver)["outcome"] == "observed", "Another writer is active.")
             current = service.status()
+            if status["phase"] == "verify":
+                task = Store(service.root).state.get("task") or {}
+                checks = task.get("production_checks", [])
+                if checks and checks[-1]["head"] == status["head"]:
+                    failed = checks[-1]["failed"]
+                    print("Early CLI checks", "failed" if failed else "passed", *failed, flush=True)
+                    if failures is not None and failed:
+                        failures.append(failed)
             detail = ""
             if current["model_calls"] > status["model_calls"]:
                 state = Store(service.root).state
@@ -160,13 +178,13 @@ def drive(service, grant, execution, stop, *, failures=None):
         require(settled(status, usage), "Unsettled calls or token overrun.")
         if status["status"] == "COMPLETED":
             merge = grant.completed(service, repo, approved)
-            require(external_checks(repo, merge, execution), "External checks failed on the private merge.")
+            require(external_checks(repo, merge, execution, script=driver.script), "External checks failed on the private merge.")
             return "verified"
         if approved:
             return "hold"
         candidate = grant.candidate(service)
         problems = []
-        passed = external_checks(repo, candidate["head"], execution, problems=problems)
+        passed = external_checks(repo, candidate["head"], execution, script=driver.script, problems=problems)
         if not grant.allow_private_merge:
             print("External checks", "passed" if passed else "failed", "| private decision not delegated.")
             return "hold"
@@ -190,27 +208,23 @@ def drive(service, grant, execution, stop, *, failures=None):
     return "hold"
 
 
-DIAGNOSTICS = {
-    "test_selected_receipts_and_binding": "Check filtering, ordering, totals, binding and non-model receipt payloads.",
-    "test_partial": "Check partial totals with missing usage, reported zero, and not-started reservations.",
-    "test_selected_metadata": "Validate statuses and real dates, preserving fractional UTC timestamps.",
-    "test_legacy_and_binding": "Check started, missing dispatch, pending ID, payload, fingerprint and owner.",
-}
-
-
 def record(session, results, outcome, service, failures, *, grant=None):
     from agent_runtime.project_context_report import context_report
     status, usage = service.status(), service.usage()
     fields = ("role", "round", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
               "lookup_reason", "followups_remaining", "requested_files", "requested_searches",
               "searches_with_hits", "secondary_matches", "omitted", "dropped")
-    calls = context_report(Store(service.root))["calls"]
+    store = Store(service.root)
+    calls = context_report(store)["calls"]
+    task = store.state.get("task") or next(iter(reversed(store.state.get("archive", []))), {})
     results.append(dict(outcome=outcome, run=service.root.name, status=status["status"],
                         phase=status["phase"], stop=(status["diagnostic"] or {}).get("code"),
                         turns=[{key: row[key] for key in fields if key in row} for row in calls],
                         failed_checks=failures,
                         calls=usage["reserved_calls"], unknown=usage["unknown_outcomes"],
                         tokens=usage["token_budget"]["charged"], merge=status["merge_sha"]))
+    if task.get("production_checks"):
+        results[-1]["early_checks"] = task["production_checks"]
     if grant is not None:
         continuation.seal(results[-1], grant, status, usage)
     atomic_json(session / "results.json", results)

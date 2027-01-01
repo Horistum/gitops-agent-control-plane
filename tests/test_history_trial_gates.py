@@ -1,7 +1,8 @@
 """Private trial authorization with disposable Git products and offline peers."""
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -12,7 +13,8 @@ from agent_runtime.git import GitRepository
 from agent_runtime.io import Closed
 from agent_runtime.service import RunService
 import test_project_consult as fixtures
-from scripts.history_trials.gates import Grant, external_checks
+from scripts.history_trials import history_checks as driver
+from scripts.history_trials.gates import DIAGNOSTICS, Grant, external_checks
 
 
 class PrivateTrial(unittest.TestCase):
@@ -121,7 +123,7 @@ class IndependentChecks(unittest.TestCase):
                 command, workdir = verifier.command.call_args.args
                 self.assertEqual(workdir, entered[-1])
                 self.assertFalse(workdir.exists())
-                self.assertEqual(command[:3], ["python3", "-BS", "-c"])
+                self.assertEqual(command[:3], ["python3", "-IBS", "-c"])
                 self.assertIn("class HistoryChecks", command[3])
                 self.assertEqual(command[4:], ["--identify"])
 
@@ -143,3 +145,87 @@ class IndependentChecks(unittest.TestCase):
                     problems = []
                     self.assertFalse(external_checks(repo, "a"*40, {"kind": "podman"}, problems=problems))
                     self.assertEqual(problems, expected)
+
+    def test_targeted_cases_cannot_certify_full_results_or_unrequested_repairs(self):
+        repo = SimpleNamespace(snapshot=lambda _: tempfile.TemporaryDirectory())
+        selection = {"test_not_started", "test_verify_payload"}
+        ok = b"HISTORY_SUBSET_PASSED test_not_started test_verify_payload\n"
+        with patch("scripts.history_trials.gates.Verification") as factory:
+            for bad in (set(), "", "test_partial", ["test_partial"]*2, {"untrusted"}, [None]):
+                with self.subTest(bad=bad), self.assertRaises(Closed):
+                    external_checks(repo, "a"*40, {"kind": "podman"}, only=bad)
+            factory.assert_not_called()
+            verifier = factory.return_value
+            verifier.preflight.return_value = dict(kind="podman", rootless=True, resource_limits="delegated")
+            for code, out, passed, errors in (
+                    (0, ok, True, []),
+                    (0, b"HISTORY_CHECKS_PASSED\n", False, []),
+                    (0, b"HISTORY_SUBSET_PASSED test_not_started\n", False, []),
+                    (1, b"test_not_started\n", False, ["test_not_started"]),
+                    (1, b"test_not_started\ntest_requestless\n", False, [])):
+                verifier.command.return_value = SimpleNamespace(returncode=code, stdout=out, stderr=b"")
+                problems = []
+                with self.subTest(out=out):
+                    self.assertIs(external_checks(repo, "a"*40, {"kind": "podman"},
+                                                  problems=problems, only=selection), passed)
+                    self.assertEqual(problems, errors)
+                    self.assertEqual(verifier.command.call_args.args[0][4:], ["--identify", "--only", *sorted(selection)])
+            verifier.command.return_value = SimpleNamespace(returncode=0, stdout=ok, stderr=b"")
+            self.assertFalse(external_checks(repo, "a"*40, {"kind": "podman"}))
+
+    def test_bound_driver_is_not_reread_from_disk(self):
+        repo = SimpleNamespace(snapshot=lambda _: tempfile.TemporaryDirectory())
+        with patch("scripts.history_trials.gates.Verification") as factory, \
+                patch.object(Path, "read_text", side_effect=AssertionError("driver changed")):
+            verifier = factory.return_value
+            verifier.preflight.return_value = dict(kind="podman", rootless=True, resource_limits="delegated")
+            verifier.command.return_value = SimpleNamespace(returncode=0, stdout=b"HISTORY_CHECKS_PASSED\n", stderr=b"")
+            for bad in (b"bytes", "", "  "):
+                with self.assertRaises(Closed):
+                    external_checks(repo, "a"*40, {"kind": "podman"}, script=bad)
+            verifier.command.assert_not_called()
+            self.assertTrue(external_checks(repo, "a"*40, {"kind": "podman"}, script="bound driver"))
+            self.assertEqual(verifier.command.call_args.args[0][3], "bound driver")
+
+
+class CheckProtocol(unittest.TestCase):
+    def report(self, *args):
+        output = StringIO()
+        with redirect_stdout(output):
+            code = driver.main(["--identify", *args])
+        return code, output.getvalue()
+
+    def test_targeted_and_full_reports_are_distinct_and_exact(self):
+        seen = []
+
+        def good(case):
+            seen.append(case.id().split(".")[-1])
+
+        with patch.multiple(driver.HistoryChecks, **dict.fromkeys(DIAGNOSTICS, good)):
+            self.assertEqual(self.report("--only", "test_requestless"), (0, "HISTORY_SUBSET_PASSED test_requestless\n"))
+            self.assertEqual(seen, ["test_requestless"])
+            seen.clear()
+            self.assertEqual(self.report(), (0, "HISTORY_CHECKS_PASSED\n"))
+            self.assertEqual(seen, sorted(DIAGNOSTICS))
+        self.assertLessEqual(len(" ".join(DIAGNOSTICS.values())), 900)
+
+    def test_no_diagnostics_for_incomplete_driver_or_infrastructure_failure(self):
+        for args in (("--only",), ("--only", "bad"), ("--only", "test_partial", "test_partial"),
+                     ("--only", "test_partial", "test_not_started"), ("--unknown",)):
+            self.assertEqual(self.report(*args), (2, ""))
+        with patch.object(driver.HistoryChecks, "test_requestless", None):
+            self.assertEqual(self.report("--only", "test_partial"), (2, ""))
+        for error in (unittest.SkipTest("private"), TimeoutError("private")):
+            with patch.object(driver.HistoryChecks, "test_partial", side_effect=error):
+                self.assertEqual(self.report("--only", "test_partial"), (2, ""))
+
+    def test_d409_failures_are_distinguishable_without_forwarding_product_text(self):
+        def assertion(case):
+            case.fail("PRIVATE_CANARY")
+
+        names = ["test_not_started", "test_requestless", "test_verify_payload"]
+        replacements = dict.fromkeys(DIAGNOSTICS, lambda case: None)
+        replacements.update(dict.fromkeys(names, assertion))
+        with patch.multiple(driver.HistoryChecks, **replacements):
+            self.assertEqual(self.report(), (1, "\n".join(names) + "\n"))
+            self.assertEqual(self.report("--only", names[0]), (1, names[0] + "\n"))

@@ -51,7 +51,7 @@ class Trials(unittest.TestCase):
 
     def test_attempts_are_bounded_and_stops_are_not_retried(self):
         self.enterContext(patch("agent_runtime.project_context_report.context_report", return_value={"calls": []}))
-        self.enterContext(patch.object(lab, "Store"))
+        self.enterContext(patch.object(lab, "Store")).return_value.state = {}
         args = options(["--start", "--allow-private-merge", "--attempts", "3"])
         for outcomes, code in ((["retry", "verified"], 0), (["hold"], 2), (["retry"]*3, 2)):
             with self.subTest(outcomes=outcomes), patch.object(lab, "checkout") as checkout, \
@@ -168,7 +168,8 @@ class Trials(unittest.TestCase):
         stop = self.home / "STOP"
         original = service.act
 
-        def failed_check(repo, head, execution, *, problems):
+        def failed_check(repo, head, execution, *, problems, script):
+            self.assertEqual(script, lab.production_driver().script)
             problems.append("test_selected_metadata")
             return False
 

@@ -654,6 +654,11 @@
           "enum": [
             "v1"
           ]
+        },
+        "production_checks": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64
         }
       },
       "required": [

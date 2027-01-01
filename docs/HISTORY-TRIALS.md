@@ -43,6 +43,66 @@ a turn's `lookup_reason` explains an available follow-up and `lookup_limit`
 identifies a restriction. `secondary_matches` counts extra search locations.
 Neither an allowed follow-up nor a search match proves a file was read.
 
+## Early production verification
+
+The history trial pins the owner's CLI checks, adapter and diagnostic vocabulary
+in the local project policy. This is an opt-in controller feature. Other
+projects keep their verification workflow and do not load a history task.
+The controller never resolves an executable from a product path or a saved
+policy value.
+
+1. After a developer commit passes the original suite with retained identities,
+   the controller runs the fixed CLI scenarios in rootless Podman during
+   `verify`, before paying for the first independent test proposal.
+2. It saves the outcome in the same verification receipt, bound to the exact
+   revision. Recovery reuses a saved receipt. A complete failure report sends
+   one bounded correction to the developer for all failed cases. Only trusted
+   descriptions are included. Candidate output and hidden assertions stay
+   out of the advice.
+3. On the next production revision it checks the failed cases first, then
+   the remaining cases on another clean snapshot. Each scenario runs once
+   during this observation. A missing result, a changed driver, a lost baseline
+   test or an identical failing tree cannot trigger another paid correction.
+4. An early pass does not authorize delivery. The tester still has to demonstrate
+   negative controls on the original code and pass on the candidate. Frozen
+   tests stay in force. Both final reviews and the normal merge gates still
+   apply. A delegated trial independently rechecks the entire CLI suite on
+   the exact candidate and again on the resulting private merge.
+
+The launcher prints `Early CLI checks` and records the head, tree and failed
+case names in `results.json` under `early_checks`. An early correction consumes
+one existing production repair. It cannot grant extra calls, tokens, file
+access or approval. A manually approved run can finish its normal merge
+and postmerge stages with the same controller. Only the local trial driver
+can attest to a verified trial.
+
+## Compare a retained candidate and a diagnostic patch offline
+
+From a trusted controller checkout, set `run` to the absolute run directory
+containing `state.json`, `head` to its exact 40-character candidate ID and
+`patch` to a full-index Git diff or a ZIP containing one such patch. Keep the
+original trial directory and locally cached Podman image available.
+
+```bash
+python3.15 -IBS scripts/history_trials/replay.py \
+  --state "$run" --head "$head" --patch "$patch"
+```
+
+This command reads the patch as data. It does not import ZIP code, resume
+a run, edit its checkout, call a provider or change a budget. It validates
+the retained policy and scope, then runs the CLI scenarios and the original
+plus generated tests on separate disposable copies. It checks the identities
+across both versions and distinguishes base and generated test methods.
+One method can have several failing subtests. The report shows their event
+counts separately, with bounded in-file frame locations where available.
+A new failure after applying the patch is marked `new`. The output excludes
+raw tracebacks, subtest values and stored request bodies.
+
+Exit 0 means the patched copy passed this diagnostic. Exit 1 means a check
+failed on the patched copy. Exit 2 means the comparison could not be verified.
+None of these results grants approval or replaces evidence in the retained run.
+If the original controller has changed, use a fresh trial for development.
+
 ## Preflight without generation
 
 ```bash

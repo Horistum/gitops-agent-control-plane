@@ -15,9 +15,10 @@ class RunService:
     def __init__(self, root):
         self.root = Path(root).resolve()
 
-    def tick(self):
+    def tick(self, *, production_checks=None):
         try:
-            return {"outcome": "observed", "state": Controller(self.root).tick()}
+            engine = Controller(self.root, production_checks=production_checks)
+            return {"outcome": "observed", "state": engine.tick()}
         except Busy:
             return {"outcome": "busy", "retryable": True}
 

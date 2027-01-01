@@ -193,6 +193,7 @@ PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["evidence_review"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["autonomous_repair"] = enum("v1")
 PROJECT_WORKFLOW["properties"]["coordinated_review"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["production_checks"] = text(64, 64)
 POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
@@ -239,6 +240,10 @@ def validate_configuration(policy, goal):
     validate_patterns(policy)
     workflow = policy.get("project_workflow", {})
     quality = workflow.get("quality_control") == "v2"
+    if "production_checks" in workflow and (workflow.get("autonomous_repair") != "v1"
+            or policy["publication"]["kind"] != "local"
+            or any(c not in "0123456789abcdef" for c in workflow["production_checks"])):
+        raise Closed("Production checks require a pinned local autonomous project.")
     if "coordinated_review" in workflow and workflow.get("autonomous_repair") != "v1":
         raise Closed("Coordinated review requires autonomous repair.")
     if "autonomous_repair" in workflow and workflow.get("evidence_review") != "v1":

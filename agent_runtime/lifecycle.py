@@ -21,10 +21,22 @@ def observe(engine, phase, head, *, external=False):
     request = {"phase": phase, "head": head, "base": task["base"], "spec_hash": task["spec_hash"], "external": external}
     if task.get("reverifications"):
         request["reverification"] = task["reverifications"]
+    profile = engine.policy.get("project_workflow", {}).get("production_checks") if phase == "verify" else None
+    if profile:
+        previous = task.get("production_checks", [])
+        request["production_checks"] = profile
+        request["priority"] = previous[-1]["failed"] if previous else []
 
     def perform(_):
         try:
-            return engine.verification.observe(engine.repo, head, task["base"], task["spec_hash"], cases=external)
+            result = engine.verification.observe(engine.repo, head, task["base"], task["spec_hash"], cases=external)
+            if profile and result["passed"] and preserved(task, result):
+                # Same durable verify effect. Replaying a receipt after interruption
+                # does not repeat either the original suite or the production checks.
+                result["production_failures"] = engine.production_checks.observe(
+                    engine.repo, head, engine.policy["execution"], request["priority"])
+                result["passed"] = result["production_failures"] == []
+            return result
         except ObservationRejected as exc:
             # Only a positively terminated verification can close this intent.
             # Unknown I/O failures and interrupted writes retain their pending ID.
@@ -218,6 +230,13 @@ def verification_step(engine):
             task["head"] = task.pop("saved_candidate")
             task["phase"] = "verify"
         return
+    if (phase == "verify" and engine.policy.get("project_workflow", {}).get("production_checks")
+            and preserved(task, receipt) and (receipt["passed"] or "production_failures" in receipt)):
+        from .production_checks import assess
+        require_retained(engine, task["head"], receipt)
+        if assess(engine, receipt):
+            engine.advance()
+        return
     if not receipt["passed"] or not preserved(task, receipt):
         target = verification_transition(phase, False, failure_kind=test_failure_kind(receipt))
         if target == "developer" and preserved(task, receipt):
@@ -251,6 +270,9 @@ def candidate_gate(engine):
     if not frozen_intact(engine, task["head"]):
         raise Closed("Frozen tests differ from reviewed candidate")
     frozen_paths = {row["path"] for row in task["frozen_tests"]["edits"]}
+    if engine.policy.get("project_workflow", {}).get("production_checks"):
+        from .production_checks import require_checked_sources
+        require_checked_sources(engine, frozen_paths)
     changed = set(engine.repo.changed(task["base"], task["head"]))
     if changed - set(task["working_set"]) - frozen_paths:
         raise Closed("Final diff exceeds the current architect working set")

@@ -256,6 +256,9 @@ def role_view(task, phase):
                                    "paths": _sample([e["path"] for e in tests["edits"]]),
                                    "bindings": _sample(tests["bindings"])}
     feedback = task.get("feedback", [])
+    # A resolved check must never displace a later review or owner correction.
+    feedback = [row for row in feedback if row.get("kind") != "production_checks"
+                or (phase == "developer" and row.get("head") == task.get("head"))]
     if phase == "architect_accept" and (task.get("coverage_review") or task.get("review_checkpoint")):
         feedback = [row for row in feedback if row.get("phase") == phase and row.get("kind") == "context_protocol"]
     if phase in {"reviewer", "challenge_review", "tester"}:
@@ -270,9 +273,10 @@ def role_view(task, phase):
             recent = [mismatch, *recent[-2:]]
     if phase == "developer" and len(feedback) > 3:
         # Further protocol or retrieval rounds must not evict the correction.
-        owner = next((row for row in reversed(feedback) if row.get("phase") == "owner"), None)
-        if owner and owner not in recent:
-            recent = [owner, *recent[-2:]]
+        correction = next((row for row in reversed(feedback) if row.get("phase") == "owner"
+                           or row.get("kind") == "production_checks"), None)
+        if correction and correction not in recent:
+            recent = [correction, *recent[-2:]]
     if phase == "developer" and (task.get("supplement") or {}).get("cases"):
         from .project_coordination import developer_feedback
         recent = [developer_feedback(row, task["supplement"]) for row in recent]

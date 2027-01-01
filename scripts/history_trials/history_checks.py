@@ -16,6 +16,23 @@ import unittest
 
 MARKER = "INTERNAL_MARKER_A85"
 FIELDS = ("reserved_calls", "recorded_calls", "unknown_outcomes", "not_dispatched", "reported_tokens")
+# Only identifiers cross the container boundary. The controller looks up its
+# own messages, never text or exception details from the candidate.
+DIAGNOSTICS = {
+    "test_selected_receipts_and_binding": "Select before reading receipts; retain identity checks and totals.",
+    "test_verify_payload": "Consumed verify: accept object payload, reject a rehashed list.",
+    "test_partial": "Missing or split usage is partial. Sum observed input and output once.",
+    "test_not_started": "A requestless not_started model is unsent, not unknown or partial.",
+    "test_selected_metadata": "Reject unsafe status and invalid dates. Keep fractional UTC timestamps.",
+    "test_decision_status": "Accept controller statuses including NEEDS_DECISION. Pause is a flag.",
+    "test_legacy_and_binding": "Missing or started dispatch is unknown. Check request fingerprint and run.",
+    "test_requestless": "A legacy model intent with just id and kind counts as unknown.",
+    "test_intent_payload": "Allow absent requests, reject explicit null or rehashed list payloads.",
+    "test_verify_intent": "A verify intent requires an object payload and no dispatch_state.",
+    "test_saved_intent": "Read requestless durable receipts and check the matching kind.",
+    "test_codex_details": "Reject detail-only Codex usage, invalid counts and malformed providers.",
+    "test_unsent_receipt": "A not_started model must not have a durable receipt.",
+}
 DRIVER = """
 import os, sys
 sys.path.insert(0, sys.argv.pop(1))
@@ -160,6 +177,9 @@ class HistoryChecks(unittest.TestCase):
         self.save(excluded)
         self.hidden.clear()
         self.reject("--status", "FAILED")
+
+    def test_verify_payload(self):
+        first = self.add("a", 4, "RUNNING", dict(input_tokens=13, output_tokens=4))
         # A non-model receipt avoids the model-only payload access later in
         # accounting. Keep all hashes, filenames and reservations consistent.
         request = dict(kind="verify", run_id=first["run_id"], payload={})
@@ -176,8 +196,16 @@ class HistoryChecks(unittest.TestCase):
     def test_partial(self):
         split = self.add("a", 3, "RUNNING", {"input_tokens": 11}, {"output_tokens": 7})
         absent = self.add("b", 2, "COMPLETED", None)
+        self.check([(split, metrics(2, 2, 0, 0, 18, True)), (absent, metrics(1, 1, 0, 0, None, True))],
+                   metrics(3, 3, 0, 0, 18, True))
+
+    def test_not_started(self):
         unsent = self.add("c", 1, "FAILED")
         self.save(unsent, model_calls=1, pending=dict(kind="model", id="a"*64, dispatch_state="not_started"))
+        counts = metrics(1, 0, 0, 1, None)
+        self.check([(unsent, counts)], counts)
+        split = self.add("a", 3, "RUNNING", {"input_tokens": 11}, {"output_tokens": 7})
+        absent = self.add("b", 2, "COMPLETED", None)
         self.check([(split, metrics(2, 2, 0, 0, 18, True)), (absent, metrics(1, 1, 0, 0, None, True)),
                     (unsent, metrics(1, 0, 0, 1, None))], metrics(4, 3, 0, 1, 18, True))
 
@@ -194,37 +222,135 @@ class HistoryChecks(unittest.TestCase):
             self.save(run, **{key: bad})
             self.reject()
 
+    def test_decision_status(self):
+        run = self.add("a", 1, "NEEDS_DECISION")
+        zero = metrics(0, 0, 0, 0, None)
+        for status in ("NEEDS_DECISION", "WAITING_EXTERNAL", "BLOCKED_POLICY", "CANCELLED"):
+            run["status"] = status
+            self.save(run)
+            self.check([(run, zero)], zero)
+        for status in ("WAITING_HUMAN", "AWAITING_HUMAN", "PAUSED"):
+            self.save(run, status=status)
+            self.reject()
+
+    def test_requestless(self):
+        run = self.add("a", 1, "RUNNING")
+        unknown = metrics(1, 0, 1, 0, None, True)
+        intent = dict(id="d"*64, kind="model")
+        for change in (dict(pending=intent), dict(abandoned_effects=[intent])):
+            self.save(run, model_calls=1, **change)
+            self.check([(run, unknown)], unknown)
+
     def test_legacy_and_binding(self):
         run = self.add("a", 1, "RUNNING")
         request = dict(kind="model", run_id=run["run_id"], payload=dict(phase="tester"))
         valid = dict(id=fingerprint(request), kind="model", request=request)
         unknown = metrics(1, 0, 1, 0, None, True)
-        for intent in (valid, dict(valid, dispatch_state="started"), dict(id="d"*64, kind="model")):
+        for intent in (valid, dict(valid, dispatch_state="started")):
             self.save(run, model_calls=1, pending=intent)
             self.check([(run, unknown)], unknown)
         foreign = dict(request, run_id="b"*32)
-        malformed = dict(request, payload=[MARKER])
         for bad in (dict(id="z"*64, kind="model"), dict(valid, id="c"*64),
                     dict(valid, request=foreign, id=fingerprint(foreign)),
-                    dict(valid, request=malformed, id=fingerprint(malformed)),
                     dict(valid, dispatch_state=MARKER)):
             self.save(run, model_calls=1, pending=bad)
             self.reject()
 
+    def test_intent_payload(self):
+        run = self.add("a", 1, "RUNNING")
+        request = dict(kind="model", run_id=run["run_id"], payload=dict(phase="tester"))
+        intent = dict(id=fingerprint(request), kind="model", request=request)
+        unknown = metrics(1, 0, 1, 0, None, True)
+        self.save(run, model_calls=1, pending=intent)
+        self.check([(run, unknown)], unknown)
+        malformed = dict(request, payload=[MARKER])
+        for bad in (dict(intent, request=None), dict(intent, request=malformed, id=fingerprint(malformed))):
+            self.save(run, model_calls=1, pending=bad)
+            self.reject()
 
-if __name__ == "__main__":
+    def test_verify_intent(self):
+        run = self.add("a", 1, "RUNNING")
+        request = dict(kind="verify", run_id=run["run_id"], payload={})
+        intent = dict(id=fingerprint(request), kind="verify", request=request)
+        zero = metrics(0, 0, 0, 0, None)
+        self.save(run, pending=intent)
+        self.check([(run, zero)], zero)
+        malformed = dict(request, payload=[MARKER])
+        for bad in (dict(intent, dispatch_state="dispatched"),
+                    dict(intent, request=malformed, id=fingerprint(malformed))):
+            self.save(run, pending=bad)
+            self.reject()
+
+    def test_saved_intent(self):
+        run = self.add("a", 1, "RUNNING", dict(input_tokens=2, output_tokens=3))
+        identity, = run["receipts"]
+        intent = dict(kind="model", id=identity)
+        full = metrics(1, 1, 0, 0, 5)
+        for change in (dict(pending=intent), dict(abandoned_effects=[intent])):
+            self.save(run, receipts={}, **change)
+            self.check([(run, full)], full)
+        self.save(run, receipts={}, pending=dict(intent, kind="verify"))
+        self.reject()
+
+    def test_codex_details(self):
+        run = self.add("a", 1, "RUNNING")
+        request = dict(kind="model", run_id=run["run_id"], payload=dict(phase="tester"))
+        valid = dict(input_tokens=4, output_tokens=2, reasoning_output_tokens=1)
+        self.consume(run, request, dict(usage=valid))
+        self.save(run, model_calls=1)
+        full = metrics(1, 1, 0, 0, 6)
+        self.check([(run, full)], full)
+        for output in (dict(usage=dict(reasoning_output_tokens=1)), dict(usage=valid, provider=[MARKER]),
+                       dict(usage=dict(valid, reasoning_output_tokens=-1)),
+                       dict(usage=dict(valid, cache_write_input_tokens=True))):
+            self.consume(run, request, output)
+            self.save(run, model_calls=1)
+            self.reject()
+
+    def test_unsent_receipt(self):
+        run = self.add("a", 1, "RUNNING")
+        request = dict(kind="model", run_id=run["run_id"], payload=dict(phase="tester"))
+        identity = self.consume(run, request, dict(usage=dict(input_tokens=0, output_tokens=0)))
+        run["receipts"].clear()
+        intent = dict(kind="model", id=identity, request=request, dispatch_state="dispatched")
+        recorded = metrics(1, 1, 0, 0, 0)
+        self.save(run, model_calls=1, pending=intent)
+        self.check([(run, recorded)], recorded)
+        self.save(run, model_calls=1, pending=dict(intent, dispatch_state="not_started"))
+        self.reject()
+
+
+def main(args):
     names = unittest.defaultTestLoader.getTestCaseNames(HistoryChecks)
+    if sorted(DIAGNOSTICS) != names:
+        return 2
+    marker = "HISTORY_CHECKS_PASSED"
+    if args[:2] == ["--identify", "--only"]:
+        names = args[2:]
+        if not names or names != sorted(set(names)) or not set(names) <= DIAGNOSTICS.keys():
+            return 2
+        marker = "HISTORY_SUBSET_PASSED " + " ".join(names)
+    elif args not in ([], ["--identify"]):
+        return 2
     cases = {HistoryChecks(name): name for name in names}
     result = unittest.TestResult()
     unittest.TestSuite(cases).run(result)
-    if not cases or result.errors or result.skipped or result.testsRun != len(cases):
+    if (not cases or result.errors or result.skipped or result.testsRun != len(cases)
+            or result.expectedFailures or result.unexpectedSuccesses):
         # A driver failure or timeout cannot authorize a product repair.
-        raise SystemExit(2)
+        return 2
     if not result.wasSuccessful():
-        if sys.argv[1:] == ["--identify"]:
+        failed = {test for test, _ in result.failures}
+        if not failed or not failed <= cases.keys():
+            return 2
+        if args:
             # Only fixed method names from this driver may leave the container.
-            failed = {test for test, _ in result.failures}
-            for name in sorted(cases[test] for test in failed if test in cases):
+            for name in sorted(cases[test] for test in failed):
                 print(name)
-        raise SystemExit(1)
-    print("HISTORY_CHECKS_PASSED")
+        return 1
+    print(marker)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

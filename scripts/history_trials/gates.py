@@ -6,6 +6,7 @@ from agent_runtime.git import GitRepository, sha
 from agent_runtime.io import Closed
 from agent_runtime.project import Project
 from agent_runtime.verification import Verification
+from scripts.history_trials.history_checks import DIAGNOSTICS
 
 
 def require(condition, message):
@@ -13,29 +14,38 @@ def require(condition, message):
         raise Closed(message)
 
 
-_CHECKS = frozenset({b"test_selected_receipts_and_binding", b"test_partial",
-                     b"test_selected_metadata", b"test_legacy_and_binding"})
-
-
-def external_checks(repo, revision, execution, *, problems=None):
-    """Run the controller's checks in a fresh container on the exact Git tree."""
+def external_checks(repo, revision, execution, *, problems=None, only=None, script=None):
+    """Run the controller's trusted checks in a fresh container on the exact Git tree."""
+    expected = b"HISTORY_CHECKS_PASSED\n"
+    args = ["--identify"]
+    allowed = DIAGNOSTICS.keys()
+    if only is not None:
+        require(isinstance(only, (list, tuple, set, frozenset)) and only
+                and all(isinstance(name, str) and name in allowed for name in only)
+                and len(set(only)) == len(only), "Invalid targeted history checks.")
+        allowed = sorted(only)
+        args.extend(["--only", *allowed])
+        expected = ("HISTORY_SUBSET_PASSED " + " ".join(allowed) + "\n").encode("ascii")
     require(execution["kind"] == "podman", "Independent checks require Podman.")
     verifier = Verification(execution)
     ready = verifier.preflight()
     require(ready.get("kind") == "podman" and ready.get("rootless") is True
             and ready.get("resource_limits") == "delegated", "Rootless verification unavailable.")
-    script = Path(__file__).with_name("history_checks.py").read_text(encoding="utf-8")
+    if script is None:
+        script = Path(__file__).with_name("history_checks.py").read_text(encoding="utf-8")
+    require(isinstance(script, str) and script.strip(), "Missing history check driver.")
     with repo.snapshot(sha(revision)) as directory:
-        result = verifier.command(["python3", "-BS", "-c", script, "--identify"], directory)
+        # Isolate the trusted test harness from imports in the product checkout.
+        result = verifier.command(["python3", "-IBS", "-c", script, *args], directory)
     if result.stderr:
         return False
     if result.returncode == 0:
-        return result.stdout == b"HISTORY_CHECKS_PASSED\n"
+        return result.stdout == expected
     if result.returncode == 1 and problems is not None and result.stdout.endswith(b"\n"):
         # A diagnostic, partial report, or unrecognized method must never be
         # forwarded as a prompt or authorize another trial.
         names = result.stdout[:-1].split(b"\n")
-        if len(set(names)) == len(names) and set(names) <= _CHECKS:
+        if len(set(names)) == len(names) and set(names) <= {name.encode("ascii") for name in allowed}:
             problems.extend(name.decode("ascii") for name in names)
     return False
 
