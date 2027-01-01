@@ -14,6 +14,7 @@ recursive-include schemas *.json *.md
 recursive-include examples *
 recursive-include scripts *.py *.sh agentctl
 recursive-include tests *.py
+include .github/.python-version
 recursive-include .github *.md *.yml *.json CODEOWNERS
 include validation/README.md
 prune .git

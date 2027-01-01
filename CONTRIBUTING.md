@@ -6,10 +6,11 @@ clear boundary between proposals, owner policy, execution, and observed results.
 
 ## Development and review
 
-Use Linux or WSL and Python 3.11 or later. The CI verification matrix covers
-Python 3.11, 3.12, and 3.13. Use a topic branch and a pull request rather than
-pushing directly to the default branch. Explain the problem and scope, add
-regression tests for changed behavior and fail-closed cases, and run:
+Use Linux or WSL with Python 3.15 to match CI. All repository workflows
+read the same minor version from [.github/.python-version](.github/.python-version)
+and select its latest patch. Use a topic branch and a pull request. Explain
+the problem and scope and add regression tests for changed behavior and
+fail-closed cases. Run the following checks before requesting review.
 
 ```bash
 ./scripts/agentctl validate

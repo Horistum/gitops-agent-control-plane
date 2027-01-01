@@ -44,8 +44,8 @@ python3 scripts/github_settings.py audit --output /absolute/private-audit/github
 scenarios from `examples/scenarios/`; publication checks must not rely on a stale
 hard-coded count. The separately available `./scripts/agentctl conformance`
 repeats those scenarios. Every scenario must reach its documented outcome,
-including the explicit `raw-outcome-forgery` known limit, on the supported CI
-matrix. Operational tests with controlled peers do not prove live model quality.
+including the explicit `raw-outcome-forgery` known limit, on the CI Python
+version. Operational tests with controlled peers do not prove live model quality.
 
 The package checker needs the declared setuptools build backend installed; see
 [RELEASES](RELEASES.md). The history workflow runs Gitleaks over a non-shallow

@@ -10,8 +10,10 @@ Within maintainer capacity, support covers the pure `control_plane_core`, the
 owner-operated `agent_runtime`, its bundled command adapters, published schemas,
 installation, and the documented deterministic `reference_runtime` scenarios.
 The supported runtime deployment is single-host Linux or WSL, with local durable
-state and one writer per run. CI verifies Python 3.11, 3.12, and 3.13; the declared
-Python minimum is 3.11. Newer Python versions are not automatically CI-certified.
+state and one writer per run. CI runs on the latest patch of Python 3.15.
+The package still permits Python 3.11 and later. Other versions no longer
+receive a full verification run on each pull request. Existing projects keep
+their configured container image digest.
 
 Report reproducible repository bugs and documentation defects through GitHub
 Issues. Focused pull requests should follow [CONTRIBUTING.md](CONTRIBUTING.md).

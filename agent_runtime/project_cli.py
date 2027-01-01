@@ -15,7 +15,7 @@ from .doctor import diagnose
 from .formatting import table
 from .io import Closed, locked
 from .planning import plan_table
-from .project import Project, export_result
+from .project import DEFAULT_IMAGE, Project, export_result
 from .project_forecast import print_run_forecast
 from .project_status import limit_rows, print_history, print_status, usage_table
 from .project_supervisor import start_background, supervisor_active
@@ -50,7 +50,7 @@ def parser():
     init = add("init", "Save private settings for this checkout, with no model or test execution.")
     init.add_argument("--allow", action="append", help="Editable file, directory or quoted pattern. Repeat for more.")
     init.add_argument("--protect", action="append", default=[], help="Protected pattern overriding write scope")
-    init.add_argument("--image", help="Local Podman name or digest (default python:3.12-slim from docker.io)")
+    init.add_argument("--image", help=f"Local Podman name or digest (default {DEFAULT_IMAGE})")
     init.add_argument("--codex-home", type=Path, help="Authenticated Codex home (default CODEX_HOME or ~/.codex)")
     init.add_argument("--model", help="Codex model override")
     init.add_argument("--provider-policy", type=Path, help="Trusted adapter and image profile instead of defaults")

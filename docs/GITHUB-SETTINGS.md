@@ -44,9 +44,14 @@ Do not change visibility as part of this configuration cleanup.
 In Settings > Branches or Rules > Rulesets, protect `main` with required pull
 requests, strict required status checks, resolved review conversations, stale
 approval dismissal, no force pushes, no deletion and no administrator bypass.
-Bind required check names to GitHub Actions App ID 15368. Use all seven exact
-contexts in the desired-state JSON; first confirm each has a successful run.
-A committed workflow does not make a check required on the server.
+Bind required check names to GitHub Actions App ID 15368. Use the exact
+contexts in the desired-state JSON after confirming each has a successful run.
+The reference job uses the stable name `validate-reference` across Python upgrades.
+When migrating an existing rule, confirm the new check on the candidate SHA
+and replace only the retired `validate-reference-py3.11`,
+`validate-reference-py3.12` and `validate-reference-py3.13` bindings in the
+same settings update. Preserve all unrelated checks. Committing this file
+does not update live branch protection.
 
 The initial minimum review count is zero to support a sole maintainer. This
 still requires a PR and CI, but is **not independent human review**. Raise the

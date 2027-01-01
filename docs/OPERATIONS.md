@@ -35,8 +35,8 @@ entrypoint are available; neither requires a hosted service.
    or enables the container network. For a Python-only experiment, for example:
 
    ```bash
-   podman pull docker.io/library/python:3.12-slim
-   podman image inspect docker.io/library/python:3.12-slim --format '{{index .RepoDigests 0}}'
+   podman pull docker.io/library/python:3.15-slim
+   podman image inspect docker.io/library/python:3.15-slim --format '{{index .RepoDigests 0}}'
    ```
 
 5. Provide the controller's GitHub credential through the configured environment

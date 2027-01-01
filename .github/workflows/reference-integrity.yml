@@ -15,32 +15,26 @@ concurrency:
 
 jobs:
   validate-reference:
-    name: validate-reference-py${{ matrix.python }}
+    name: validate-reference
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.12", "3.13"]
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python }}
+          python-version-file: .github/.python-version
+          check-latest: true
       - name: Repository, unit, and conformance validation
         run: ./scripts/agentctl validate
       - name: Install schema comparison dependency
-        if: matrix.python == '3.13'
         run: python -m pip install -r requirements-test.txt
       - name: Compare published schemas with standard JSON Schema validation
-        if: matrix.python == '3.13'
         env:
           PYTHONPATH: .
         run: python tests/test_schema_interoperability.py --require-reference -v
       - name: Preserve happy-path showcase in logs
-        if: matrix.python == '3.13'
         run: ./scripts/agentctl demo happy-path
 
   operational-container:
@@ -53,15 +47,17 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version-file: .github/.python-version
+          check-latest: true
       - name: Install rootless execution prerequisites
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y podman uidmap slirp4netns fuse-overlayfs
       - name: Prepare the test image and run the real isolated lifecycle
         run: |
-          podman pull docker.io/library/python:3.12-slim
-          test_image="$(podman image inspect docker.io/library/python:3.12-slim --format '{{index .RepoDigests 0}}')"
+          image="$(python -S -c 'from agent_runtime.project import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')"
+          podman pull "$image"
+          test_image="$(podman image inspect "$image" --format '{{index .RepoDigests 0}}')"
           python -S scripts/check_podman_runtime.py --image "$test_image"
 
   operational-package:
@@ -74,7 +70,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.12'
+          python-version-file: .github/.python-version
+          check-latest: true
       - name: Build and install the complete distribution
         run: |
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .

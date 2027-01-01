@@ -21,7 +21,7 @@ from .recovery import TERMINAL
 from .store import Store, validate_authority
 from .verification import validate_selectors
 
-DEFAULT_IMAGE = "docker.io/library/python:3.12-slim"
+DEFAULT_IMAGE = "docker.io/library/python:3.15-slim"
 REPORT = ".agent-control-junit.xml"
 TOKEN_ALLOWANCES = {"overhead": 10000, "output_reserve": 2000}
 

@@ -23,7 +23,7 @@ on PATH for the current shell.
 export PATH="$HOME/gitops-agent-control-plane/scripts:$PATH"
 hash -r
 command -v agentctl
-podman pull docker.io/library/python:3.12-slim
+podman pull docker.io/library/python:3.15-slim
 codex login status
 ```
 
