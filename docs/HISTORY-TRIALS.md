@@ -11,6 +11,38 @@ usage reporting. The benchmark requires the original project history,
 multi-status and usage tests (at least 32 tests). The working tree, existing runs and their budgets remain separate.
 The provider can receive tracked product files, paths, the goal and test diagnostics.
 
+## Pinned WSL trial
+
+Use an already fetched, trusted controller commit and a local product
+commit. Set `repo` and `product` to their absolute checkout paths and
+`rev` and `base` to their respective full commit IDs. Select the directory
+containing Codex CLI 0.180.0 with `CODEX_BIN` if needed.
+
+```bash
+(
+  set -euo pipefail
+  launch=$(mktemp)
+  trap 'rm -f -- "$launch"' EXIT
+  git -C "$repo" show "$rev:scripts/history_trials/pinned.sh" > "$launch"
+  bash "$launch" "$repo" "$rev" "$product" "$base"
+)
+```
+
+The launcher checks its own revision, stable Python 3.15 and Codex
+login. It creates a separate detached controller, runs its self-test,
+pulls the pinned Podman image if missing and checks the product without
+generation. Append `--start` to the **bash** invocation for one live
+trial with the same checks, up to 20 calls, 450,000 admission tokens
+and permission for a verified private merge. This can consume provider
+quota. It never pushes to the source repository. Concurrent launches
+for the same user are refused.
+
+Keep the printed session and log paths. The live trial prints status,
+context totals and usage when results are available. In `results.json`,
+a turn's `lookup_reason` explains an available follow-up and `lookup_limit`
+identifies a restriction. `secondary_matches` counts extra search locations.
+Neither an allowed follow-up nor a search match proves a file was read.
+
 ## Preflight without generation
 
 ```bash

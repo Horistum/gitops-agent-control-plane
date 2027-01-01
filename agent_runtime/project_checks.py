@@ -733,5 +733,5 @@ def route_gap(engine, output, blocking):
         task["supplement"]["unfixed_head"] = task["head"]
     if project_repairs.coordinated(engine.policy):
         from .project_coordination import attach, obligations
-        attach(task["supplement"], obligations(output, task["phase"]))
+        attach(task["supplement"], obligations(output, task["phase"]), acceptance=criteria)
     return target

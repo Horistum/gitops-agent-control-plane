@@ -129,6 +129,17 @@ def _index_evidence(payload, check):
     return dict(payload, task=updated, retrieval=dict(payload["retrieval"], independent_checks=data))
 
 
+def _index_cases(payload, check):
+    """Keep distinct instructions and every example. Suppress only entire repeated lines."""
+    examples = {row[key] for case in check["cases"] for row in (case, *case.get("also_reproduce", []))
+                for key in ("description", "guard_evidence", "gap_evidence") if key in row}
+    lines = [line for line in check["supplement"].split("\n") if line not in examples]
+    summary = "\n".join(lines) or "Address every case."
+    if len(summary) >= len(check["supplement"]):
+        return payload
+    return dict(payload, retrieval=dict(payload["retrieval"], independent_checks=dict(check, supplement=summary)))
+
+
 def prompt_view(payload):
     """Project direct Codex inputs only. Receipts retain every original hash."""
     from .prompts import PROJECT_PROFILE
@@ -136,10 +147,16 @@ def prompt_view(payload):
     retrieval = payload.get("retrieval", {})
     if retrieval.get("codex_profile") != PROJECT_PROFILE:
         return payload
+    if "lookup_reason" in retrieval:
+        # Keep cost diagnostics on the private receipt, outside the provider input.
+        payload = dict(payload, retrieval={k: v for k, v in retrieval.items() if k != "lookup_reason"})
     if retrieval.get("memory_index") == "v1":
         payload = _index_memory(payload)
     check = retrieval.get("independent_checks", {})
     if (payload.get("task") and payload["phase"] in {"tester", "reviewer", "architect_accept"}
             and all(check.get(key) == "v1" for key in ("evidence_review", "delivery_economy", "coordinated_review"))):
+        if payload["phase"] == "tester" and check.get("cases") and check.get("supplement"):
+            payload = _index_cases(payload, check)
+            check = payload["retrieval"]["independent_checks"]
         return _index_evidence(payload, check)
     return payload

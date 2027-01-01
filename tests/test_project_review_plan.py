@@ -13,7 +13,7 @@ from agent_runtime.project_context import protect_delivery
 from agent_runtime.project_context_report import _row, _summary
 from agent_runtime.project_forecast import progress_estimate
 from agent_runtime.project_map import MAX_BYTES, navigation
-from agent_runtime.project_review_plan import lookup_limit, plan
+from agent_runtime.project_review_plan import lookup_decision, plan
 from agent_runtime.prompts import PROJECT_PROFILE
 from control_plane_core import context_checkpoint
 import test_project_autonomous as delivery
@@ -51,7 +51,7 @@ class ReviewPlanning(TestCase):
                          memory={"architect": self.previous}, test_repairs=0)
 
     def limit(self):
-        return lookup_limit(self.state, self.budget, self.roles, self.payload, self.previous)
+        return lookup_decision(self.state, self.budget, self.roles, self.payload, self.previous)[0]
 
     def test_decide_after_delivering_dependencies_and_replay_without_repricing(self):
         state = deepcopy(self.state)
@@ -110,7 +110,7 @@ class ReviewPlanning(TestCase):
             self.assertEqual(plan(self.state, report, self.roles[-2:]).coordinated, 0)
 
     def test_never_force_a_decision_on_absent_evidence_or_a_repair(self):
-        self.assertIsNone(lookup_limit(self.state, self.budget, self.roles, self.payload, {}))
+        self.assertEqual(lookup_decision(self.state, self.budget, self.roles, self.payload, {}), (None, "initial"))
         for change in (dict(requested_files=["missing.py"]), dict(risk="high"), dict(critical=True),
                        dict(context_activity=[dict(kind="need_context", searches=1)]),
                        dict(repairs=1), dict(test_repairs=1), dict(consultation={"role": "tester"})):

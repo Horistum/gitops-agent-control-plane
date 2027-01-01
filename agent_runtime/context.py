@@ -81,6 +81,15 @@ def requested_context(engine, task, phase, output, *, repeat_limit=2):
     resolve_context(engine, task, phase)
 
 
+def search_excerpts(results):
+    """Only the first match of each literal search is scheduled for a read.
+
+    The remaining locations are navigation hints. A role can still request
+    one explicitly, in which case it must be delivered like any other file.
+    """
+    return [row["matches"][0]["excerpt"] for row in results.values() if row["matches"]]
+
+
 def resolve_context(engine, task, phase):
     """Recover the request from its model receipt, including after a restart."""
     cursor = task["context_retrieval"]
@@ -121,7 +130,7 @@ def resolve_context(engine, task, phase):
         observations[fact].update(head=pull.get("head", {}).get("sha"), base=pull.get("base", {}).get("sha"),
                                   repository=engine.policy["publication"]["repository"])
     found = cursor["search_results"]
-    excerpts = [row["matches"][0]["excerpt"] for row in found.values() if row["matches"]]
+    excerpts = search_excerpts(found)
     requested = list(dict.fromkeys(output["requested_files"] + excerpts))
     from .project_context import is_project, requested_windows
     if requested and is_project(state):
@@ -264,5 +273,8 @@ def role_view(task, phase):
         owner = next((row for row in reversed(feedback) if row.get("phase") == "owner"), None)
         if owner and owner not in recent:
             recent = [owner, *recent[-2:]]
+    if phase == "developer" and (task.get("supplement") or {}).get("cases"):
+        from .project_coordination import developer_feedback
+        recent = [developer_feedback(row, task["supplement"]) for row in recent]
     value["feedback"] = [_feedback(row, phase) for row in recent]
     return copy.deepcopy(value)

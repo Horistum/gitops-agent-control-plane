@@ -23,6 +23,11 @@ def _gaps(result):
     return [row for row in result["acceptance_evidence"] if row["status"] == "gap"]
 
 
+def production_required(review):
+    """Derive the return path from the same sealed review used for the correction."""
+    return any(f["kind"] in {"correctness", "security"} for f in _blocking(review))
+
+
 def _proof_findings(result):
     """Bind the reviewer and its measured guard to one method, keeping both reasons."""
     repairs = {(row["target"], row["receipt"]) for row in result.get("guard_repairs", [])}
@@ -58,13 +63,36 @@ def _cases(results):
                 pairs.append((dict(kind="evidence", severity="medium", description=evidence),
                               [gap["criterion_id"]]))
         for finding, ids in pairs:
-            key = (finding["kind"], finding["severity"], " ".join(finding["description"].split()),
+            # Whitespace can be the disputed input. Do not normalize examples.
+            key = (finding["kind"], finding["severity"], finding["description"],
                    finding.get("guard_evidence"),
                    finding.get("gap_evidence"), tuple(ids))
             if key not in seen:
                 seen.add(key)
                 rows.append(dict(id=f"Q{len(rows)+1}", role=role, criteria=ids, **finding))
     return rows
+
+
+def developer_feedback(row, supplement):
+    """Keep defects ahead of proof reminders in the bounded developer sample."""
+    if (row.get("kind") != "coverage" or row.get("repair_target") != "developer"
+            or not row.get("head") or row["head"] != supplement.get("unfixed_head")):
+        return row
+    descriptions = [finding["description"] for finding in row["findings"]]
+    standalone = {case["description"] for case in supplement["cases"]}
+    linked = {case["guard_evidence"] for case in supplement["cases"]
+              if "guard_evidence" in case and descriptions.count(case["description"]) == 1
+              and descriptions.count(case["guard_evidence"]) == 1} - standalone
+    findings = []
+    for finding in row["findings"]:
+        # A linked reminder stays in the test contract alongside the complete
+        # finding and in the original review. Never remove an unpaired reminder.
+        if (finding["kind"] == "testing" and finding["severity"] == "medium"
+                and finding["description"] in linked):
+            continue
+        findings.append(finding)
+    findings.sort(key=lambda f: f["kind"] in {"testing", "evidence"})
+    return dict(row, findings=findings)
 
 
 def _checkpoint(engine):
@@ -83,20 +111,39 @@ def preview_extension(state, task):
     affected = {r["criterion_id"] for r in _gaps(output)}
     if not affected:
         affected = {r["id"] for r in state["goal"]["items"][0]["acceptance"] if r["kind"] == "behavior"}
-    project_checks.request_extension(state["policy"], projected, output["summary"], affected,
+    reason = project_checks.repair_reason(_blocking(output), output["summary"], policy=state["policy"])
+    project_checks.request_extension(state["policy"], projected, reason, affected,
                                      guard_repairs=output.get("guard_repairs"))
-    attach(projected["supplement"], obligations(output, "reviewer"))
+    if production_required(output):
+        projected["supplement"]["unfixed_head"] = task["head"]
+    attach(projected["supplement"], obligations(output, "reviewer"),
+           acceptance=state["goal"]["items"][0]["acceptance"])
     return projected
+
+
+def _developer_request(trial):
+    """Quote the real edit regions and patch before spending on an optional opinion."""
+    from .roles import repair
+
+    projected = preview_extension(trial.state, trial.task)
+    review = projected.pop("coverage_review")["review"]
+    trial.state["task"] = projected
+    repair(trial, "developer", dict(phase="reviewer", kind="coverage", head=projected["head"],
+                                    summary=review["summary"], findings=review["findings"]))
+    return trial.model_payload("developer", projected, {})
 
 
 def _affordable(engine, batch):
     """Price a blind review plus the tester and all fresh reviews before diverting."""
     from .project_capacity import observed_cost
-    task, limits = engine.task, engine.policy["limits"]
+    limits = engine.policy["limits"]
     trial = copy(engine)
     trial.store = copy(engine.store)
-    trial.store.state = dict(engine.state, task=deepcopy(task))
+    trial.store.state = deepcopy(engine.state)
+    trial.policy, trial.goal = trial.state["policy"], trial.state["goal"]
     trial.task.update(coverage_review=batch, phase="architect_accept")
+    if "checkpoint" in batch:
+        trial.task["review_checkpoint"] = batch["checkpoint"]
     roles = ["architect_accept", *downstream_roles(trial.state, "architect_accept")]
     if len(roles) + engine.state["model_calls"] > limits["model_calls"]:
         return False
@@ -105,7 +152,20 @@ def _affordable(engine, batch):
         return True
     try:
         # Model payload construction includes bounded source packing and admission.
-        envelope = trial.model_payload("architect_accept", trial.task, {})
+        requests = [trial.model_payload("architect_accept", trial.task, {})]
+        if production_required(batch["review"]):
+            try:
+                requests.append(_developer_request(trial))
+            except Closed as exc:
+                # Editable region and blob bounds can fail before the
+                # context price is known. Only a live repair can decide.
+                if exc.code in {None, "EDIT_SIZE_LIMIT"}:
+                    return False
+                raise
+    except FileNotFoundError:
+        # A missing input to the forecast cannot approve anything. Fall
+        # back to the mandatory path, where all evidence checks run again.
+        return False
     except Closed as exc:
         if exc.code in {"CONTEXT_LIMIT", "TOKEN_BUDGET_EXHAUSTED", "MODEL_BUDGET_EXHAUSTED"}:
             return False
@@ -113,7 +173,8 @@ def _affordable(engine, batch):
     report = ledger.report()
     costs = {}
     for i, role in enumerate(roles):
-        request = reserve_request(trial.state, role) if i else provider_request(dict(envelope, effect_id="0"*64))
+        request = (provider_request(dict(requests[i], effect_id="0"*64)) if i < len(requests)
+                   else reserve_request(trial.state, role))
         cost = observed_cost(role, ledger.estimate(request), report["by_role"])
         costs[role] = costs.get(role, 0) + cost
     return (sum(costs.values()) <= report["remaining"] and
@@ -130,24 +191,37 @@ def collect(engine, role, output):
     if output["verdict"] not in {"ready", "fix"} or task.get("revision_hunks"):
         return False
     findings = _blocking(output)
-    if (not findings and output["verdict"] == "fix") or any(
-            row["kind"] not in {"testing", "evidence"} for row in findings):
+    kinds = {row["kind"] for row in findings}
+    proof = {"testing", "evidence"}
+    mixed = production_required(output)
+    if mixed:
+        # A known source defect cannot be waived by the second reviewer.
+        # Only collect advice when it can consolidate additional proof on
+        # the same candidate without displacing the mandatory source repair.
+        if (not kinds & proof or kinds - proof != {"correctness"}
+                or not project_repairs.autonomous(engine.policy)
+                or engine.policy["project_workflow"].get("architect_consultation") != "v1"
+                or task.get("risk") not in {"low", "medium"} or task.get("critical")
+                or task.get("candidate_critical_paths")):
+            return False
+    elif (not findings and output["verdict"] == "fix") or kinds - proof:
         return False
-    task["review_checkpoint"] = _checkpoint(engine)
+    if not mixed:
+        task["review_checkpoint"] = _checkpoint(engine)
     if (not findings and not _gaps(output)) or not project_checks.can_extend(engine.policy, task):
         return False
-    if (not project_repairs.available(engine.policy, task, "tester")
+    if (not project_repairs.available(engine.policy, task, "developer" if mixed else "tester")
             or "architect_accept" not in downstream_roles(engine.state, role)
             or any(row["severity"] != "medium" for row in findings)):
         return False
     result = {key: output[key] for key in ("summary", "findings", "acceptance_evidence",
                                           "verdict", "guard_repairs", "guard_links") if key in output}
-    batch = dict(checkpoint=task["review_checkpoint"], review=result,
-                 binding=fingerprint([task["review_checkpoint"], result]))
+    checkpoint = _checkpoint(engine) if mixed else task["review_checkpoint"]
+    batch = dict(checkpoint=checkpoint, review=result, binding=fingerprint([checkpoint, result]))
     if not _affordable(engine, batch):
         return False
     # Deliberately do not advance or mark the reviewer complete.
-    task.update(coverage_review=batch, phase="architect_accept")
+    task.update(review_checkpoint=checkpoint, coverage_review=batch, phase="architect_accept")
     return True
 
 
@@ -173,6 +247,9 @@ def combine(task, role, output):
     merged = dict(output, findings=[*review["findings"], *output["findings"]],
                   summary=review["summary"][:900] + "\n" + output["summary"][:900],
                   coordinated_cases=_cases([("reviewer", review), (role, output)]))
+    if (production_required(review) and output["verdict"] in {"ready", "fix"}
+            and all(f["kind"] in {"correctness", "testing", "evidence"} for f in _blocking(output))):
+        merged["mixed_review"] = True
     merged.pop("guard_links", None)  # Positions were local to each independent review.
     merged["acceptance_evidence"] = [*_gaps(review), *output["acceptance_evidence"]]
     guards = {r["target"]: r for result in (review, output) for r in result.get("guard_repairs", [])}
@@ -190,14 +267,19 @@ def obligations(output, role):
     return rows
 
 
-def attach(supplement, cases):
+def attach(supplement, cases, *, acceptance=()):
     if not cases:
         return
     selected = set(supplement["criteria"])
     if not selected:
         return
-    rows = [dict(row, criteria=sorted(selected.intersection(row["criteria"]) or selected))
+    # An unscoped opinion would use behavior criteria on its own. Preserve
+    # that binding when the other reviewer only flagged compatibility.
+    behavior = {r["id"] for r in acceptance if r["kind"] == "behavior"}
+    rows = [dict(row, criteria=sorted(selected.intersection(row["criteria"]) or behavior or selected))
             for row in cases]
+    selected.update(key for row in rows for key in row["criteria"])
+    supplement["criteria"] = sorted(selected)
     # The controller generates one paired red method per affected criterion.
     # Group its production findings there. Additional proof-only cases must
     # have their own distinct, newly observed methods.

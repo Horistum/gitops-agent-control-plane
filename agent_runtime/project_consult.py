@@ -310,8 +310,10 @@ def quality_referral(engine, role, output, blocking):
         # Keep the second referral available for a distinct last-chance
         # transfer. An ordinary proof correction can still run directly.
         return False
+    # A mixed batch already has a mandatory repair route. Obtain chief
+    # advice on a recurrence or systemic defect, not merely on its size.
     if (project_repairs.coordinated(engine.policy) and (kinds or gaps)
-            and (len(output.get("coordinated_cases", [])) > 1 or
+            and ((len(output.get("coordinated_cases", [])) > 1 and not output.get("mixed_review")) or
                  (kinds <= {"testing", "evidence"} and project_repairs.may_exchange(engine.policy, task)))):
         kind = "coverage_gap"
     elif repeated and (kinds or gaps):
@@ -371,7 +373,7 @@ def _return_state(state, action):
         amended["supplement"]["unfixed_head"] = task["head"]
     if issue.get("cases"):
         from .project_coordination import attach
-        attach(amended["supplement"], issue["cases"])
+        attach(amended["supplement"], issue["cases"], acceptance=rows)
     if issue.get("proof_exchange") and action == "test":
         amended["proof_reserve_used"] = True
     return dict(state, task=amended)

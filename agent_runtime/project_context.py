@@ -34,6 +34,21 @@ LOOKUP_LIMITS = {
 }
 
 
+# Retained with the reservation for operators, never derived from model prose.
+LOOKUP_REASONS = {
+    "ordinary": "ordinary role allowance applies",
+    "initial": "first opportunity to request dependencies",
+    "repair": "active correction may need additional evidence",
+    "recovery": "previous retrieval needs resolution",
+    "search": "search incomplete or without matches",
+    "incomplete": "requested or required content not fully supplied",
+    "review": "full change and independent tests not confirmed",
+    "anchors": "planning targets not fully supplied",
+    "surplus": "estimated room beyond the protected review and correction",
+    "calls": "call allowance only, no token ledger",
+}
+
+
 def is_project(state, *, allow_legacy=False):
     """Match the indexed single-goal profile used by agentctl init."""
     policy = state["policy"]
@@ -272,9 +287,11 @@ def downstream_roles(state, phase):
     task = state.get("task") or {}
     item, = state["goal"]["items"]
     if phase == "architect_accept" and task.get("coverage_review"):
-        # An advisory review cannot advance the candidate. A supplement
-        # and a full review of that new candidate are still required.
-        return ["tester", *downstream_roles(state, "tester")]
+        # A blind opinion never completes a gate. A mixed review must
+        # also leave a slot for development before independent testing.
+        from .project_coordination import production_required
+        repair = ["developer"] if production_required(task["coverage_review"]["review"]) else []
+        return [*repair, "tester", *downstream_roles(state, "tester")]
     # A consultation borrows chief_plan for one call. It does not replace
     # the original blocked role, or a later mandatory chief plan review.
     resume = (task.get("consultation") or {}).get("role") if phase == "chief_plan" else None
@@ -306,7 +323,7 @@ def reserve_request(state, role, *, consultation=False):
             key = state["goal"]["items"][0]["id"]
             task = dict(state.get("carried_checks", {}).get(key, {}),
                         frozen_tests=state["carried_tests"].get(key))
-        if role == "tester" and task.get("coverage_review") and not task.get("supplement"):
+        if role in {"developer", "tester"} and task.get("coverage_review") and not task.get("supplement"):
             from .project_coordination import preview_extension
             task = preview_extension(state, task)
         retrieval = dict(project_profile(state["policy"]))
@@ -428,6 +445,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if optional and len(canonical({**payload, "sources": {**payload["sources"], **optional}})) > (
             limits["context_bytes"] + 200_000):
         optional = {}
+    from .project_requested import recover_reads
     if replay:
         # Rebuild from Git. Freeze only the prior capacity decisions because the
         # ledger now includes this reservation. Store still checks exact identity.
@@ -446,11 +464,18 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         limit_followups(saved, reason)
         if autonomous and "lookup_limit" in original["retrieval"]:
             retrieval["lookup_limit"] = reason
+        if "lookup_reason" in original["retrieval"]:
+            why = original["retrieval"]["lookup_reason"]
+            if not (coordinated and saved and isinstance(why, str) and why in LOOKUP_REASONS):
+                raise Closed("Invalid pending lookup allowance.")
+            retrieval["lookup_reason"] = why
         if "delivery_compaction" in original["retrieval"]:
             from .project_compaction import restore
             restore(engine, payload, previous, original_sources, original["retrieval"]["delivery_compaction"])
         if economy:
             payload["sources"].update(accepted)
+        if coordinated:
+            recover_reads(engine, payload, lambda q, _: "content" in original["sources"].get(q, {}))
         if "symbol_locations" in original["retrieval"]:
             from .project_map import navigation
             payload["retrieval"]["symbol_locations"] = navigation(engine, payload)
@@ -485,6 +510,10 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             optional = dict(list(optional.items())[:slots])
     if ledger is None:
         payload["sources"].update(optional)
+        if coordinated:
+            if retrieval[key]:
+                retrieval["lookup_reason"] = "calls"
+            recover_reads(engine, payload, lambda q, view: True)
         return
     report = ledger.report()
     remaining = report["remaining"]
@@ -500,11 +529,6 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     discretionary = available
     if economy:
         room = capacity(state, report, [(phase, current), *floors])
-        if coordinated and retrieval[key] and previous:
-            from .project_review_plan import lookup_limit
-            bound = lookup_limit(state, report, [(phase, current), *floors], payload, previous)
-            if bound is not None:
-                limit_followups(bound, "coordination")
         if room:
             limit_followups(room.optional_calls, "capacity")
             discretionary = min(discretionary, current + room.optional_tokens)
@@ -526,8 +550,20 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
             break
         payload["sources"][query] = source
         current = cost
+    if coordinated and retrieval[key]:
+        # Include the dependency actually accepted in the price of this turn.
+        # A first review can otherwise spend its only affordable repair on
+        # rereading a complete candidate before making any decision.
+        from .project_review_plan import lookup_decision
+        bound, why = lookup_decision(state, report, [(phase, current), *floors], payload, previous)
+        if bound is not None:
+            limit_followups(bound, "coordination")
     reason = "role" if cap and available == cap["remaining"] else "tokens"
     limit_followups(discretionary // current - 1, "measured" if discretionary < available else reason)
+    if coordinated and retrieval[key]:
+        retrieval["lookup_reason"] = why
+    elif not retrieval[key]:
+        turns = 1
     adaptive = workflow.get("quality_control") == "v2"
     if adaptive or retrieval.get("final_test_turn") or retrieval.get("final_architect_turn"):
         # The final schema is narrower. Apply both guards to the actual request.
@@ -544,6 +580,17 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if current > available and "validation_paths" in payload["retrieval"]:
         payload["retrieval"].pop("validation_paths")
         current = ledger.estimate(provider_request({**payload, "effect_id": "0" * 64}))
+    if coordinated and current < allowance:
+        # Only the final compacted view can tell us how much room is left.
+        def admit_read(query, view):
+            nonlocal current
+            quote = ledger.estimate(provider_request({**view, "effect_id": "0" * 64}))
+            if turns * quote > allowance:
+                return False
+            current = quote
+            return True
+
+        recover_reads(engine, payload, admit_read)
     # Navigation hints are optional. Price them after compaction so they
     # never evict a requested line or the last affordable follow-up.
     if coordinated and current < allowance and payload["retrieval"][key]:

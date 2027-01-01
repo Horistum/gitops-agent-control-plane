@@ -241,7 +241,10 @@ def print_status(root, *, historical=False, limits=None):
     if task and task.get("consultation_skips"):
         rows.append(("Advice skipped", f"{len(task['consultation_skips'])} | reserved capacity for required work"))
     if task and task.get("coverage_review"):
-        rows.append(("Coverage", "Architect review pending before independent test correction."))
+        from .project_coordination import production_required
+        mixed = production_required(task["coverage_review"]["review"])
+        action = "production repair and independent tests" if mixed else "independent test correction"
+        rows.append(("Coverage", f"Architect review pending before {action}."))
     if task and task.get("supplement"):
         rows.append(("Coverage", "Additional independent tests required. Frozen tests retained."))
     elif task and (task.get("frozen_tests") or {}).get("checks"):

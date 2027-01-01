@@ -202,7 +202,8 @@ def record(session, results, outcome, service, failures, *, grant=None):
     from agent_runtime.project_context_report import context_report
     status, usage = service.status(), service.usage()
     fields = ("role", "round", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
-              "requested_files", "searches_with_hits", "omitted", "dropped")
+              "lookup_reason", "followups_remaining", "requested_files", "requested_searches",
+              "searches_with_hits", "secondary_matches", "omitted", "dropped")
     calls = context_report(Store(service.root))["calls"]
     results.append(dict(outcome=outcome, run=service.root.name, status=status["status"],
                         phase=status["phase"], stop=(status["diagnostic"] or {}).get("code"),

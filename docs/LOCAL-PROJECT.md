@@ -323,22 +323,31 @@ critical severity and uncertain outcomes cannot use this exception. A return
 spends a production repair and allows one final developer response. A severe
 finding stays on the approval record, including in disposable trials.
 
-With `agentctl run --coordinate`, the controller prices a second, blind
-opinion before spending on repeated lookups. The working estimate compares
-a clean pass with a coverage repair. The latter includes a second opinion,
-a supplemental test module and fresh reviews, plus a batched lookup for
-each remaining design and development role. It uses observed charges when
-available and a bounded source window for unobserved roles. This is an
-alternative to the full recovery forecast. Do not add the projections.
+With `agentctl run --coordinate`, the controller budgets optional lookups
+against the remaining delivery work. At review time, `agentctl budget`
+can compare a clean pass, a source repair, and a blind second opinion
+followed by a test or source correction. Each path includes its own
+independent tests and fresh reviews as applicable. Costs use observed
+charges and the request floor including required frozen tests. They are
+alternative forecasts. Do not add them together or to the recovery plan.
 
-This extra limit applies to noncritical low and medium risk work after
-a requested batch arrives. The controller checks requested files, search
-hits and planning targets before shortening retrieval. It skips this
-optimization on repairs and incomplete requests. The ordinary admission
-checks and role limits still apply. The actual decision to collect an
-early opinion is priced again on the specific reviewer findings. A blind
-opinion cannot approve a change. Every new candidate must pass the
-required reviews and verification.
+On noncritical low and medium risk work the controller can shorten
+retrieval after delivering a requested batch. For each search it checks
+the first scheduled excerpt. Additional matches are navigation hints.
+Every explicit request still counts, including a second match requested
+by range. For planning, the edit targets must also be present. For the
+first reviewer, a complete patch, changed sources and frozen tests for
+the current candidate can justify protecting repair capacity even before
+a lookup. A reviewer can still report a concrete blocker. No opinion
+on an old candidate can approve a changed one.
+
+When a whole Python dependency cannot fit, direct Codex planning and
+review may receive a matching declaration from the same Git revision.
+These reads share the original limits and add at most 2,000 source bytes
+per dependency and 6,000 per request. A partial read retains the omission
+and cannot satisfy a whole-file request. `agentctl context --role reviewer`
+explains why retrieval remained available. The summary counts actual
+requests by reason. Older receipts can lack this information.
 
 For direct Codex, `symbol_locations` lists candidate declarations from
 the current Git revision. The first tester can receive a bounded index

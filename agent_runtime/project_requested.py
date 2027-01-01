@@ -1,0 +1,118 @@
+"""Recover small, explicit dependency reads after the required evidence has been packed."""
+from __future__ import annotations
+
+import re
+
+from .git import EXCERPT_LINES
+from .io import canonical, digest
+from .paths import _matches, valid_path
+from .project_dependency_windows import _api_reads, _module
+from .project_map import _declarations
+from .project_navigation import _eligible
+from .project_windows import _gaps
+
+
+TOTAL_BYTES = 6_000
+ITEM_BYTES = 2_000
+
+
+def _requests(policy, task, payload):
+    """Only whole dependency requests. Never substitute an edit target or owner input."""
+    pinned = set(task.get("working_set", [])) | {q.rsplit("#L", 1)[0] for q in task.get("context", [])}
+    pinned.update(payload["retrieval"].get("change_review", {}).get("changed", []))
+    blocked = [*policy["allowed_paths"], *policy["test_paths"], *policy["protected_paths"],
+               *policy.get("critical_paths", [])]
+    for path in task["requested_files"]:
+        if (not valid_path(path) or "#L" in path or path in pinned or not path.endswith(".py")
+                or any(p.startswith(".") for p in path.split("/"))
+                or _matches(path, blocked, policy["path_syntax"])):
+            continue
+        row = payload["sources"].get(path)
+        if (row is None and path in payload.get("omitted_paths", ())) or (row and row.get("omitted")):
+            yield path
+
+
+def _choices(path, row, sources, terms, calls, api_calls):
+    """Prefer a complete declaration referenced by this input to an arbitrary prefix."""
+    text = row.get("content", "")
+    data = text.encode()
+    if not text or "\0" in text or len(data) > 100_000 or digest(data) != row.get("sha256"):
+        return
+    lines = text.splitlines(keepends=True)
+    visible = any(q.startswith(path + "#L") and r.get("content") for q, r in sources.items())
+    if not visible and len(data) <= ITEM_BYTES:
+        yield path, row
+    ranges = []
+    for _, fn in _declarations(_module(text)):
+        first = min([fn.lineno, *(n.lineno for n in fn.decorator_list)])
+        last = fn.end_lineno
+        if last - first >= EXCERPT_LINES or (first == 1 and last == len(lines) and not visible):
+            continue
+        parts = set(fn.name.split("_"))
+        priority = (fn.name in terms, fn.name in api_calls, len(terms & parts), fn.name.startswith("test_"),
+                    fn.name in calls and not fn.name.startswith("__"))
+        if any(priority):
+            ranges.append((priority, first, last))
+    for _, start, end in sorted(ranges, key=lambda x: x[0], reverse=True):
+        # A previous search may already supply a part of this declaration.
+        for first, last in _gaps(path, dict(start=start, end=end), sources):
+            query = f"{path}#L{first}-L{last}"
+            if query not in sources:
+                yield query, dict(content="".join(lines[first - 1:last]), sha256=row["sha256"],
+                                  excerpt=dict(start=first, end=last, total_lines=len(lines)))
+
+
+def recover_reads(engine, payload, accept):
+    """Offer one Git window per omitted dependency. Never displace a delivered line.
+
+    The caller prices each enlarged request, or selects the previously admitted
+    queries on replay. A partial read retains the original omission separately.
+    """
+    if payload["phase"] not in {"architect", "reviewer", "architect_accept"}:
+        return
+    task, policy = engine.task, engine.policy
+    if not task or not task.get("requested_files") or not _eligible(engine):
+        return
+    limits = policy["limits"]
+    sources = payload["sources"]
+    used = sum(len(r.get("content", "").encode()) for r in sources.values())
+    room = min(TOTAL_BYTES, limits["context_bytes"] - used)
+    if room <= 0:
+        return
+    paths = list(dict.fromkeys(_requests(policy, task, payload)))[:8]
+    if not paths:
+        return
+    terms = set(re.findall(r"\b\w{4,}\b", engine.goal["objective"]))
+    calls = {name for row in sources.values()
+             for name in re.findall(r"\b(\w{3,})\(", row.get("content", ""))}
+    # Methods called by the exact API named in the owner's goal outrank
+    # helpers incidentally used in the other modules in the same request.
+    api_calls, _ = _api_reads(sources, engine.goal["objective"])
+    rows = engine.repo.context(task["head"], paths, 384_000)
+    for path in paths:
+        if not room:
+            break
+        if path not in sources and len(sources) >= limits["context_files"]:
+            continue
+        priced = 0
+        for query, source in _choices(path, rows[path], sources, terms, calls, api_calls):
+            size = len(source["content"].encode())
+            if not size or size > min(room, ITEM_BYTES):
+                continue
+            if priced == 2:  # Bound full envelope serialization even on large test modules.
+                break
+            priced += 1
+            # Reuse the omission's slot, preserving a whole-path omission
+            # whenever we supply only a range.
+            candidate = dict(sources)
+            candidate.pop(path, None)
+            candidate[query] = source
+            omitted = [p for p in payload.get("omitted_paths", ()) if p != path]
+            if query != path:
+                omitted.append(path)
+            proposed = dict(payload, sources=candidate, omitted_paths=omitted)
+            if len(canonical(proposed)) <= limits["context_bytes"] + 200_000 and accept(query, proposed):
+                payload.update(sources=candidate, omitted_paths=omitted)
+                sources = candidate
+                room -= size
+                break

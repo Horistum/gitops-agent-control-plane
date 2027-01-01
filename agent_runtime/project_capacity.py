@@ -30,6 +30,19 @@ class Capacity:
     repair_lookup: int = 0
 
 
+def repair_state(state, task, *, production):
+    """Project a supplement without changing the live controller or granting test paths."""
+    projected = dict(task, memory={}, role_results={})
+    if task.get("frozen_tests") and not task.get("supplement"):
+        if not project_checks.can_extend(state["policy"], projected):
+            return None
+        criteria = [r["id"] for r in state["goal"]["items"][0]["acceptance"] if r["kind"] == "behavior"]
+        project_checks.request_extension(state["policy"], projected, "", criteria)
+        if production:
+            projected["supplement"]["unfixed_head"] = task.get("head") or "0" * 40
+    return dict(state, task=projected)
+
+
 def _repair_work(state, roles):
     """Quote corrections at the next review, preserving the already priced tail.
 
@@ -42,6 +55,11 @@ def _repair_work(state, roles):
 
     policy = state["policy"]
     task = state.get("task") or {}
+    if task.get("coverage_review"):
+        # Until the blind opinion lands, the current correction is already
+        # in downstream_roles but its path and counter have not been charged.
+        # Quote new contingencies only after the actual route is committed.
+        return 0, 0, [], None
     if not task and state.get("carried_tests"):
         key = state["goal"]["items"][0]["id"]
         task = dict(state.get("carried_checks", {}).get(key, {}), frozen_tests=state["carried_tests"].get(key))
@@ -55,16 +73,9 @@ def _repair_work(state, roles):
     next_review = next((role for role, _ in roles if role in REVIEW_ROLES), None)
     if not (repairs or tests) or not next_review or task.get("revision_hunks"):
         return 0, 0, [], None
-    # This is a private quote. Never request coverage, change phase or
-    # reset role memory in the running controller.
-    projected = dict(task, memory={}, role_results={})
-    if frozen and not projected.get("supplement"):
-        if not project_checks.can_extend(policy, projected):
-            return 0, 0, [], None
-        criteria = [r["id"] for r in state["goal"]["items"][0]["acceptance"] if r["kind"] == "behavior"]
-        project_checks.request_extension(policy, projected, "", criteria)
-        projected["supplement"]["unfixed_head"] = task.get("head") or "0" * 40
-    amended = dict(state, task=projected)
+    amended = repair_state(state, task, production=bool(repairs))
+    if amended is None:
+        return 0, 0, [], None
     cycle = ["developer", *downstream_roles(amended, "developer")]
     if next_review not in cycle:
         raise Closed("Cannot price the review path against this project risk.")

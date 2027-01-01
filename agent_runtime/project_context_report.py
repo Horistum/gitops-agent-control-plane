@@ -7,7 +7,7 @@ from .contracts import COMMON, ROLE_SCHEMAS
 from .diagnostics import safe_text
 from .io import Closed, digest
 from .paths import valid_path
-from .project_context import LOOKUP_LIMITS
+from .project_context import LOOKUP_LIMITS, LOOKUP_REASONS
 from .store import Store
 from .usage import model_observations, receipt_usage
 
@@ -137,6 +137,16 @@ def _row(request, output, status, reasoning):
         if not isinstance(reason, str) or reason not in LOOKUP_LIMITS:
             raise Closed("Invalid context limit observation")
         row["lookup_limit"] = reason
+    if "lookup_reason" in retrieval:
+        reason = retrieval["lookup_reason"]
+        count = row["followups_remaining"]
+        if not isinstance(reason, str) or reason not in LOOKUP_REASONS or type(count) is not int or count < 1:
+            raise Closed("Invalid lookup allowance observation")
+        row["lookup_reason"] = reason
+    if searches:
+        # Never output the literal search term or treat additional locations
+        # as scheduled file reads.
+        row["secondary_matches"] = sum(max(0, len(r.get("matches", [])) - 1) for r in searches.values())
     if "test_correction" in retrieval:
         row["test_corrections"] = len(response.get("corrections", [])) if response else None
     incremental = retrieval.get("change_review", {}).get("incremental")
@@ -283,6 +293,10 @@ def _summary(rows):
     incremental = [r["incremental_paths"] for r in rows if "incremental_paths" in r]
     if incremental:
         print("Incremental reviews", len(incremental), "| narrowed paths across requests", sum(incremental))
+    for reason, label in LOOKUP_REASONS.items():
+        count = sum(r.get("lookup_reason") == reason and r["verdict"] == "need_context" for r in rows)
+        if count:
+            print("Lookup requests", count, "|", label)
     for row in rows:
         _print_referral(row)
 
@@ -322,6 +336,8 @@ def print_context(root, *, role=None, json_output=False, summary=False):
               "|", row["status"], row["verdict"] or "-", "| bytes", row["source_bytes"],
               "| new", row["unique_source_bytes"], "| repeated", row["repeated_source_bytes"],
               "| follow-ups left", str(remaining if remaining is not None else "-") + flags)
+        if row.get("lookup_reason"):
+            print("   lookup allowed |", LOOKUP_REASONS[row["lookup_reason"]])
         _print_referral(row)
         if "lookup_result" in row:
             usage = row["usage"]
@@ -342,7 +358,8 @@ def print_context(root, *, role=None, json_output=False, summary=False):
         if row["split_ranges"] or row["rejected_ranges"]:
             print("   prior ranges split", row["split_ranges"], "| rejected", row["rejected_ranges"])
         if row["searches"]:
-            print("   searches with hits", row["searches_with_hits"], "of", row["searches"])
+            print("   searches with hits", row["searches_with_hits"], "of", row["searches"],
+                  "| additional locations", row["secondary_matches"])
         for key in ("full", "excerpts", "omitted", "missing", "binary", "dropped",
                     "requested_files", "already_supplied"):
             paths = row[key]

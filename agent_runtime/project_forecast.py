@@ -140,23 +140,34 @@ def _scenarios(state, roles, overhead, output, estimate, budget):
                                                 sum(r.base for r in pair[1])))
 
 
-def _review_forecast(state, budget, rows):
+def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
     """Quote alternative paths, never sum the review plan and full recovery."""
     from .project_review_plan import plan
     estimate = plan(state, budget, [(r.role, r.base) for r in rows],
-                    current=_next_request(state, None, 0) is not None)
+                    current=_next_request(state, replacement, 0) is not None)
     if not estimate:
         return ""
+    calls = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
+
+    def alternative(name, tokens, route):
+        text = f" | {name} ~{tokens} ({route.calls} calls)"
+        if route.headroom < 0:
+            text += f" short ~{-route.headroom} tokens"
+        if route.calls > calls:
+            text += f" short {route.calls - calls} calls"
+        if route.short_roles:
+            text += " role limits " + ", ".join(route.short_roles)
+        return text
+
     text = f"one pass ~{estimate.delivery}"
+    if estimate.repair:
+        text += alternative("with production repair", estimate.repair.tokens, estimate.repair)
+        if brief:
+            return text
     if estimate.coordinated:
-        text += f" | with joint review and correction ~{estimate.coordinated} ({estimate.calls} calls)"
-        if estimate.headroom < 0:
-            text += f" | short ~{-estimate.headroom} tokens"
-        calls = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
-        if estimate.calls > calls:
-            text += f" | short {estimate.calls - calls} calls"
-        if estimate.short_roles:
-            text += " | role limits " + ", ".join(estimate.short_roles)
+        text += alternative("with joint review and test correction", estimate.coordinated, estimate)
+    if estimate.mixed:
+        text += alternative("with joint review and production repair", estimate.mixed.tokens, estimate.mixed)
     return text
 
 
@@ -174,7 +185,7 @@ def progress_estimate(state, budget):
             return ""
         output = state["policy"]["limits"]["tokens"]["output_reserve"]
         scenarios = _scenarios(state, roles, budget["calibrated_overhead"], output, None, budget)
-        value = _review_forecast(state, budget, scenarios[0][1]) if scenarios else ""
+        value = _review_forecast(state, budget, scenarios[0][1], brief=True) if scenarios else ""
         return " | remaining " + value if value else ""
     except (Closed, ValueError, KeyError, TypeError):
         return " | forecast unavailable"
@@ -278,11 +289,11 @@ def _print_forecast(state, roles, budget=None, estimate=None):
     print(f"  {'Remaining':<18} {minimum:>12} {context:>14}")
     if budget:
         print("Estimated total including later role minimums", charged + minimum)
-    route = _review_forecast(state, budget, rows)
+    route = _review_forecast(state, budget, rows, estimate)
     if route:
         print("Remaining work |", route)
-        print("Uses observed role charges or a source window. Joint review includes a shared test "
-              "correction and fresh reviews. Alternative estimates only.")
+        print("Each estimate includes the remaining work once. Repairs include independent tests and "
+              "fresh reviews. Joint review adds an opinion before correction. These alternatives do not stack.")
     total = charged + context
     print("Planning total with context", total, "| including charges so far", charged)
     _show_contingency(state, budget, rows, charged + minimum, total)

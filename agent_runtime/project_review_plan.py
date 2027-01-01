@@ -10,9 +10,20 @@ from dataclasses import dataclass
 
 from . import project_repairs
 from .change_review import MAX_PATCH
-from .project_capacity import observed_cost
-from .project_context import PLAN_SEED_BYTES
+from .io import canonical
+from .project_capacity import observed_cost, repair_state
+from .project_context import PLAN_SEED_BYTES, reserve_request
 from .project_windows import supplied
+from .token_budget import admission_estimate
+
+
+@dataclass(frozen=True)
+class RepairQuote:
+    tokens: int
+    calls: int
+    headroom: int
+    short_roles: tuple[str, ...]
+    lookup_tokens: int
 
 
 @dataclass(frozen=True)
@@ -22,6 +33,9 @@ class ReviewPlan:
     calls: int
     headroom: int
     short_roles: tuple[str, ...]
+    repair: RepairQuote | None = None
+    mixed: RepairQuote | None = None
+    lookup_tokens: int = 0
 
 
 def _quote(role, floor, balances, window):
@@ -35,7 +49,7 @@ def _quote(role, floor, balances, window):
 
 
 def plan(state, budget, roles, *, current=False, source_bytes=0):
-    """Quote one pass and one blind acceptance + supplemental test + fresh review.
+    """Price a clean pass and separate production and proof correction paths.
 
     The ordinary path already includes final acceptance. The initial reviewer
     and tester can be repeated, at their observed price or at a working source
@@ -44,7 +58,7 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     task, policy = state.get("task") or {}, state["policy"]
     if (not roles or not budget or not project_repairs.coordinated(policy)
             or not project_repairs.autonomous(policy) or task.get("consultation")
-            or task.get("coverage_review") or task.get("revision_hunks")
+            or task.get("revision_hunks")
             or task.get("critical") or task.get("candidate_critical_paths")
             or task.get("risk") not in {"low", "medium"}):
         return None
@@ -57,26 +71,69 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     largest = max((sum(row.get("observed_bytes", 0) for row in rows.values())
                    for rows in observations), default=0)
     window = min(limits["context_bytes"], PLAN_SEED_BYTES, max(source_bytes, largest) or PLAN_SEED_BYTES)
+    frozen = task.get("frozen_tests") or {}
+    # The admission floor already includes frozen tests in the source window.
+    fixed = sum(len(e.get("content", "").encode()) for e in frozen.get("edits", []))
+    review_window = max(0, window - fixed) + MAX_PATCH
     estimates = {}
     normal = Counter()
     for i, (role, floor) in enumerate(roles):
-        size = window + (MAX_PATCH if role in {"tester", "reviewer", "architect_accept"} else 0)
+        size = review_window if role in {"tester", "reviewer", "architect_accept"} else window
         if role == "discovery":
             size = 0
         cost = floor if current and not i else _quote(role, floor, balances, size)
         normal[role] += cost
-        estimates[role] = cost
+        # A known dispatch is priced exactly once. A later fresh review
+        # cannot rely on the same discount as a narrow follow-up.
+        estimates[role] = observed_cost(role, cost, balances) if current and not i else cost
     delivery = normal.total()
-    # At review time testing is no longer in the ordinary route. Use an
-    # actual tester charge for the possible supplement, never a free call.
-    if "tester" not in estimates and (prior := observed_cost("tester", 0, balances)):
-        estimates["tester"] = prior
-    frozen = task.get("frozen_tests") or {}
+    single = ReviewPlan(delivery, 0, len(roles), budget["remaining"] - delivery, ())
     occupied = max(1, len(frozen.get("edits", []))) + bool(task.get("supplement"))
-    if (not {"tester", "reviewer", "architect_accept"} <= estimates.keys()
-            or not project_repairs.available(policy, task, "tester")
+    if (task.get("coverage_review") or not {"reviewer", "architect_accept"} <= estimates.keys()
             or len(policy["test_paths"]) <= occupied):
-        return ReviewPlan(delivery, 0, len(roles), budget["remaining"] - delivery, ())
+        return single
+
+    def quote(costs, calls):
+        short = tuple(sorted(role for role in limits.get("tokens", {}).get("limits", {})
+                             if costs[role] > balances[role]["remaining"]))
+        headroom = budget["remaining"] - costs.total()
+        # A repeat spends the current role's balance as well as the run's.
+        # Keep the displayed global shortfall independent of role caps.
+        active = roles[0][0]
+        spare = headroom
+        if active in limits["tokens"]["limits"]:
+            spare = min(spare, balances[active]["remaining"] - costs[active])
+        return RepairQuote(costs.total(), calls, headroom, short, max(0, spare))
+
+    def projected_cost(projected, role, size):
+        settings = limits["tokens"]
+        overhead = budget.get("calibrated_overhead", settings["overhead"])
+        floor = admission_estimate(len(canonical(reserve_request(projected, role))), overhead,
+                                   settings["output_reserve"])
+        return _quote(role, floor, balances, size)
+
+    repair = mixed = None
+    if frozen and "tester" not in estimates:
+        # A first test was written without seeing its own source. Its mean
+        # cost alone can be lower than just reopening the suite and contract.
+        proof = repair_state(state, task, production=False)
+        if proof is None:
+            return single
+        estimates["tester"] = projected_cost(proof, "tester", review_window)
+        if roles[0][0] == "reviewer" and project_repairs.available(policy, task, "developer"):
+            # The ordinary tail already includes acceptance. Only an advisory
+            # opinion on the old head adds a second architect acceptance call.
+            amended = repair_state(state, task, production=True)
+            direct = normal.copy()
+            direct["developer"] += projected_cost(amended, "developer", window + MAX_PATCH)
+            direct["tester"] += projected_cost(amended, "tester", review_window)
+            direct["reviewer"] += estimates["reviewer"]
+            repair = quote(direct, len(roles) + 3)
+            if policy["project_workflow"].get("architect_consultation") == "v1":
+                direct["architect_accept"] += estimates["architect_accept"]
+                mixed = quote(direct, len(roles) + 4)
+    if "tester" not in estimates or not project_repairs.available(policy, task, "tester"):
+        return ReviewPlan(delivery, 0, single.calls, single.headroom, (), repair, mixed)
     alternate = normal.copy()
     for role in ("architect_accept", "tester", "reviewer"):
         alternate[role] += estimates[role]
@@ -87,37 +144,74 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
         if role in estimates and roles[0][0] != role:
             alternate[role] += estimates[role]
             calls += 1
-    short = tuple(sorted(role for role in limits.get("tokens", {}).get("limits", {})
-                         if alternate[role] > balances[role]["remaining"]))
-    return ReviewPlan(delivery, alternate.total(), calls, budget["remaining"] - alternate.total(), short)
+    joint = quote(alternate, calls)
+    return ReviewPlan(delivery, joint.tokens, joint.calls, joint.headroom, joint.short_roles,
+                      repair, mixed, joint.lookup_tokens)
 
 
-def lookup_limit(state, budget, roles, payload, previous):
-    """Bound further lookups only after the current requested evidence arrived."""
+def _investigation(state, payload, previous):
+    """Explain why a role still needs the ordinary retrieval allowance."""
+    from .context import search_excerpts
+    from .project_context import _planning_targets
+
     task = state.get("task") or {}
-    activity = task.get("context_activity") or []
-    if (not previous or not activity or activity[-1].get("kind") != "need_context"
-            or activity[-1].get("rejected") or activity[-1].get("facts")
-            or task.get("supplement") or project_repairs.repaired(task)
-            or payload["phase"] not in {"architect", "test_design", "developer", "tester"}):
-        return None
-    requested, sources = task.get("requested_files", []), payload["sources"]
-    if (not requested or not all(supplied(q, sources) for q in requested)
-            or any(not row.get("content") or row.get("truncated") for row in sources.values())):
-        return None
-    searches = task.get("search_results", {})
-    if (len(searches) != activity[-1].get("searches", 0)
-            or any(not result["matches"] or any(not supplied(hit["excerpt"], sources)
-                    for hit in result["matches"]) for result in searches.values())):
-        return None
-    if payload["phase"] == "architect":
-        from .project_context import _planning_targets
+    phase = payload["phase"]
+    if phase not in {"architect", "test_design", "developer", "tester", "reviewer"}:
+        return "ordinary"
+    if task.get("supplement") or (phase != "reviewer" and project_repairs.repaired(task)):
+        return "repair"
+    if not previous and phase != "reviewer":
+        return "initial"
+
+    # Check what was actually scheduled. A missing optional seed cannot buy
+    # another round. An explicit request for a secondary hit still must fit.
+    sources = {q: row for q, row in payload["sources"].items() if row.get("content")
+               and not any(row.get(k) for k in ("truncated", "missing", "omitted", "binary"))}
+    required = list(task.get("context", []))
+    if phase == "reviewer":
+        review = payload["retrieval"].get("change_review", {})
+        tests = (task.get("frozen_tests") or {}).get("edits", [])
+        if (not tests or not review.get("changed") or review.get("truncated") is not False
+                or review.get("head") != task.get("head") or review.get("base") != task.get("base")):
+            return "review"
+        required.extend(review["changed"])
+        required.extend(edit["path"] for edit in tests)
+    if previous:
+        activity = task.get("context_activity") or []
+        last = activity[-1] if activity else {}
+        if last.get("kind") != "need_context" or last.get("rejected") or last.get("facts"):
+            return "recovery"
+        searches = task.get("search_results", {})
+        hits = search_excerpts(searches)
+        if len(hits) != len(searches) or len(searches) != last.get("searches", 0):
+            return "search"
+        if not task.get("requested_files"):
+            return "incomplete"
+        required.extend(hits)
+    elif task.get("context_rounds"):
+        return "recovery"
+    required.extend(task.get("requested_files", []))
+    if any(not supplied(q, sources) for q in required):
+        return "incomplete"
+    if phase == "architect":
         targets = _planning_targets(state["policy"])
         if not targets or not all(supplied(q, sources) for q in targets):
-            return None
-    size = sum(len(row["content"].encode()) for row in sources.values())
-    quote = plan(state, budget, roles, current=True, source_bytes=size)
-    if not quote or not quote.coordinated:
-        return None
-    spare = state["policy"]["limits"]["model_calls"] - state["model_calls"] - quote.calls
-    return max(0, min(spare, quote.headroom // roles[0][1])) if not quote.short_roles else 0
+            return "anchors"
+    return None
+
+
+def lookup_decision(state, budget, roles, payload, previous):
+    """Price a repeat separately from the evidence that must be delivered now."""
+    reason = _investigation(state, payload, previous)
+    if reason:
+        return None, reason
+    size = sum(len(row.get("content", "").encode()) for row in payload["sources"].values())
+    route = plan(state, budget, roles, current=True, source_bytes=size)
+    if not route or not (route.coordinated or route.repair):
+        return None, "ordinary"
+    spare = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+    # Preserve a production fix and a proof-only cycle as alternative outcomes
+    # of this review. Never add them together or decline the actual review.
+    routes = ([route] if route.coordinated else []) + ([route.repair] if route.repair else [])
+    bound = min(0 if r.short_roles else min(spare - r.calls, r.lookup_tokens // roles[0][1]) for r in routes)
+    return max(0, bound), "surplus"

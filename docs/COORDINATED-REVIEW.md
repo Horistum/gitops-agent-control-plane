@@ -23,6 +23,11 @@ the grant, approve a merge or publish code.
    available calls, per-role and total tokens, including the tester's frozen
    suite and required fresh reviews. Without room it goes directly to repair.
    It does not show the first verdict to the second reviewer.
+   A medium correctness finding alongside a medium testing or evidence
+   gap can also qualify on noncritical low or medium risk autonomous
+   work with chief consultation enabled. This requires capacity for the
+   opinion, a developer correction, independent testing and fresh reviews.
+   Otherwise the developer takes priority over an optional opinion.
 2. The early opinion cannot approve a candidate. The controller combines
    blocking findings and criterion gaps. A second opinion cannot erase
    a first finding. Actual production failures still require source work
