@@ -447,11 +447,32 @@ def _repair_locations(repo, task, previous):
     return dict(since=previous, first_line_added_removed=index) if index else None
 
 
+def _compact_criteria(payload):
+    # Keep the canonical goal intact for replay. Direct Codex can read the
+    # authored text there once, while retaining the derived stage for each ID.
+    # External peers have an existing contract for criteria[i].text.
+    from .prompts import PROJECT_PROFILE
+    if payload["retrieval"].get("codex_profile") == PROJECT_PROFILE and payload.get("criteria"):
+        authored = payload["goal"]["items"][0]["acceptance"]
+        rows = payload["criteria"]
+        if (len(rows) == len(authored) and sum(len(r["text"]) for r in rows) > 160
+                and all(r["id"] == a["id"] and r["text"] == a["text"] for r, a in zip(rows, authored))):
+            payload["criteria"] = [{k: v for k, v in r.items() if k != "text"} for r in rows]
+            payload["retrieval"]["criterion_text"] = "goal.items[0].acceptance by id"
+
+
 def quality_handoff(engine, payload):
     """Guide the next role to repaired lines, preserving separation of independent reviews."""
     from .change_review import REVIEW_ROLES
+    from .prompts import PROJECT_PROFILE
 
     task, role = engine.task, payload["phase"]
+    if task and role == "architect" and coordinated(engine.policy):
+        pending = engine.state.get("pending")
+        # A previous dispatch can predate the reference to the canonical goal.
+        if not pending or pending["kind"] != "model" or "criterion_text" in pending["request"]["payload"]["retrieval"]:
+            _compact_criteria(payload)
+        return
     if not task or role not in {"test_design", "developer", "tester", *REVIEW_ROLES}:
         return
     economy = engine.policy["project_workflow"].get("delivery_economy") == "v1"
@@ -468,17 +489,7 @@ def quality_handoff(engine, payload):
     if economy and role == "developer" and task.get("supplement"):
         from .project_checks import FAMILY_GUIDANCE
         payload["retrieval"]["repair_scope"] = FAMILY_GUIDANCE
-    # Keep the canonical goal intact for replay. Direct Codex can read the
-    # authored text there once, while retaining the derived stage for each ID.
-    # External peers have an existing contract for criteria[i].text.
-    from .prompts import PROJECT_PROFILE
-    if payload["retrieval"].get("codex_profile") == PROJECT_PROFILE and payload.get("criteria"):
-        authored = payload["goal"]["items"][0]["acceptance"]
-        rows = payload["criteria"]
-        if (len(rows) == len(authored) and sum(len(r["text"]) for r in rows) > 160
-                and all(r["id"] == a["id"] and r["text"] == a["text"] for r, a in zip(rows, authored))):
-            payload["criteria"] = [{k: v for k, v in r.items() if k != "text"} for r in rows]
-            payload["retrieval"]["criterion_text"] = "goal.items[0].acceptance by id"
+    _compact_criteria(payload)
     facts = quality_facts(task)
     if not facts["boundaries"] and not facts["frozen_modules"]:
         return

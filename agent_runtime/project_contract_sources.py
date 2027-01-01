@@ -7,11 +7,12 @@ search path. The delivery gate decides which optional rows it can afford.
 from __future__ import annotations
 
 import ast
+from itertools import islice
 from pathlib import PurePosixPath
 
 from .io import digest
 from .paths import _matches, valid_path
-from .project_dependency_windows import _api_reads, _module, _observations, _producer_writes
+from .project_dependency_windows import _api_reads, _module, _observations, _peer, _producer_writes
 from .project_windows import _gaps
 
 
@@ -111,11 +112,14 @@ def _consumer_imports(graph, sources, observations):
                     yield sibling
 
 
-def _peers(graph, paths, calls, fields, observations):
+def _peers(graph, paths, calls, fields, observations, *, complete=None):
     """A verified, fully observed class must both read and write this operation's data."""
     for path in paths:
         body = graph.load(path)
-        if not body or not _observed(graph, path, observations):
+        # A first planning lookup can contain the entire peer, even if the
+        # model asked for L1-L400. Check the actual blob, not just its name.
+        if not body or not ((complete and complete.get(path) == graph.rows[path]["content"])
+                            or _observed(graph, path, observations)):
             continue
         for cls in body:
             if not isinstance(cls, ast.ClassDef):
@@ -227,10 +231,14 @@ def contract_rows(engine, sources, optional, observations):
     peers = list(_peers(graph, [p for p in paths if p in offered], calls, fields, observations))
     if len(peers) != 1:
         return {}
+    return _windows(graph, _trace(graph, peers[0], paths), offered)
+
+
+def _windows(graph, targets, offered, *, max_lines=33):
     result = {}
     remaining = 5_000
-    for path, first, last in _trace(graph, peers[0], paths):
-        if path in offered or last - first > 32:
+    for path, first, last in targets:
+        if path in offered or last - first >= max_lines:
             continue
         row = graph.rows[path]
         lines = row["content"].splitlines(keepends=True)
@@ -246,3 +254,55 @@ def contract_rows(engine, sources, optional, observations):
             if len(result) == 12:
                 return result
     return result
+
+
+def planning_contract(engine, sources):
+    """Show producer declarations with the first API lookup, not a third request.
+
+    If an unrelated later lookup displaced that producer, reopen only its
+    observed reader and writer sites. Never promote optional reads to anchors.
+    """
+    from .context import context_revision
+    from .project_context import _planning_targets
+
+    task = engine.task
+    previous = task.get("memory", {}).get("architect", {})
+    if not previous.get("entries") or previous.get("revision") != context_revision(task, engine.state["policy_hash"]):
+        return {}
+    seen = previous["sources"]
+    targets = set(_planning_targets(engine.policy))
+    # Derive the operation only from a whole owner-named dependency that
+    # already appeared in the initial Git view, never a new example or hit.
+    initial = set(previous["entries"][0]["source_paths"]) - targets - set(task.get("context", ()))
+    if len(initial) != 1:
+        return {}
+    api, = initial
+    row = sources.get(api, {})
+    if (not row.get("content") or not row.get("sha256") or row.get("excerpt")
+            or seen.get(api, {}).get("sha256") != row["sha256"]
+            or seen[api].get("observed_sha256") != row.get("sha256")):
+        return {}
+    calls, fields = _api_reads({api: row}, engine.goal["objective"])
+    if not calls or len(fields) < 2:
+        return {}
+    graph = _Modules(engine)
+    graph.working = targets
+    paths = list(dict.fromkeys(_consumer_imports(graph, sources, seen)))[:8]
+    offered = {q.rsplit("#L", 1)[0] for q in sources}
+    complete = {q.rsplit("#L", 1)[0]: row["content"] for q, row in sources.items()
+                if row.get("content") and digest(row["content"].encode()) == row.get("sha256")}
+    eligible = complete.keys() | {q.rsplit("#L", 1)[0] for q in seen}
+    peers = list(_peers(graph, [p for p in paths if p in eligible], calls, fields, seen, complete=complete))
+    if len(peers) != 1:
+        return {}
+    peer, = peers
+    path = peer[0]
+    if path in complete and task["context_rounds"] == 1:
+        # Small declarations beat isolated call sites. Do not fill the
+        # remaining selector budget with individual lines of other handlers.
+        return _windows(graph, islice(_trace(graph, peer, paths), 4), offered)
+    if path in offered:
+        return {}
+    lines = graph.rows[path]["content"].splitlines(keepends=True)
+    windows = _peer(graph.load(path), lines, calls, fields)
+    return _windows(graph, ((path, a, b) for a, b in windows), offered, max_lines=100)

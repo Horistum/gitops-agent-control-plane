@@ -12,13 +12,15 @@ ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
+from agent_runtime.explain import PHASE_LABELS
 from agent_runtime.git import GitRepository, sha
 from agent_runtime.io import Closed, Unavailable, atomic_json, digest, locked
 from agent_runtime.production_checks import ProductionChecks, require_driver
 from agent_runtime.project import Project
 from agent_runtime.project_cli import _doctor, parser
-from agent_runtime.project_forecast import progress_estimate
+from agent_runtime.project_forecast import print_run_forecast, progress_estimate
 from agent_runtime.project_pause import apply_pause
+from agent_runtime.project_progress import StepProgress
 from agent_runtime.project_revision import can_revise
 from agent_runtime.service import RunService
 from agent_runtime.store import Store
@@ -91,12 +93,13 @@ def configure(project, args, index):
     for pattern in PATTERNS:
         options.extend(["--test-pattern", pattern])
     project.configure(parser().parse_args(options))
-    checkout_repo, head, policy, goal, _ = project.inputs(
+    checkout_repo, head, policy, goal, plan = project.inputs(
         OBJECTIVE + STRATEGIES[index], ACCEPT + BOUNDARIES, keep=[PRESERVE])
     require(head == args.base and policy["reasoning"]["kind"] == "codex" and policy["execution"]["kind"] == "podman"
             and policy["project_workflow"]["autonomous_repair"] == "v1"
             and set(policy["allowed_paths"]) == set(SOURCES), "Wrong benchmark profile.")
     policy["project_workflow"].update(coordinated_review="v1", production_checks=production_driver().identity)
+    print_run_forecast(policy, goal, plan)
     _doctor(checkout_repo, head, policy, goal)
     return policy, goal
 
@@ -128,11 +131,17 @@ def await_recovery(status, stop):
     deadline = recovery.get("next_attempt")
     if type(deadline) is not int or deadline - time.time() > 3600:
         return False
-    while (delay := deadline - time.time()) > 0:
-        if stop.exists():
-            return False
-        time.sleep(min(delay, 2))
+    with StepProgress("technical_recovery", logged=True):
+        while (delay := deadline - time.time()) > 0:
+            if stop.exists():
+                return False
+            time.sleep(min(delay, 2))
     return not stop.exists()
+
+
+def _phase(status):
+    phase = status["phase"]
+    return phase if isinstance(phase, str) and phase in PHASE_LABELS else "step"
 
 
 def drive(service, grant, execution, stop, *, failures=None):
@@ -151,7 +160,9 @@ def drive(service, grant, execution, stop, *, failures=None):
         if status["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
             if apply_pause(service.root):
                 return "hold"
-            require(service.tick(production_checks=driver)["outcome"] == "observed", "Another writer is active.")
+            # Report only the last known phase. Never poll a live run or its provider.
+            with StepProgress(_phase(status), logged=True):
+                require(service.tick(production_checks=driver)["outcome"] == "observed", "Another writer is active.")
             current = service.status()
             if status["phase"] == "verify":
                 task = Store(service.root).state.get("task") or {}
@@ -168,7 +179,7 @@ def drive(service, grant, execution, stop, *, failures=None):
                 if ledger is not None:
                     budget = ledger.report()
                     detail = f" | tokens left {budget['remaining']}" + progress_estimate(state, budget)
-            print(current["status"], current["phase"], "| calls", str(current["model_calls"]) + detail, flush=True)
+            print(current["status"], _phase(current), "| calls", str(current["model_calls"]) + detail, flush=True)
             continue
         usage = service.usage()
         if status["status"] not in {"NEEDS_DECISION", "COMPLETED"}:
@@ -178,13 +189,16 @@ def drive(service, grant, execution, stop, *, failures=None):
         require(settled(status, usage), "Unsettled calls or token overrun.")
         if status["status"] == "COMPLETED":
             merge = grant.completed(service, repo, approved)
-            require(external_checks(repo, merge, execution, script=driver.script), "External checks failed on the private merge.")
+            with StepProgress("postmerge_checks", logged=True):
+                require(external_checks(repo, merge, execution, script=driver.script),
+                        "External checks failed on the private merge.")
             return "verified"
         if approved:
             return "hold"
         candidate = grant.candidate(service)
         problems = []
-        passed = external_checks(repo, candidate["head"], execution, script=driver.script, problems=problems)
+        with StepProgress("candidate_checks", logged=True):
+            passed = external_checks(repo, candidate["head"], execution, script=driver.script, problems=problems)
         if not grant.allow_private_merge:
             print("External checks", "passed" if passed else "failed", "| private decision not delegated.")
             return "hold"
@@ -320,7 +334,8 @@ def run(args, session):
         checkout(args.source, product, args.base)
         project = Project(product)
         print("Trial", index + 1, "| product", product, flush=True)
-        policy, goal = configure(project, args, index)
+        with StepProgress("preflight", logged=True):
+            policy, goal = configure(project, args, index)
         if not args.start:
             print("Preflight passed. No generation or merge.")
             return 0
@@ -341,7 +356,8 @@ def run(args, session):
     if (args.debug_controller and results and results[-1]["outcome"] == "retry"
             and not stop.exists()):
         from scripts.history_trials.diagnosis import diagnose
-        diagnose(ROOT, session, results)
+        with StepProgress("controller_diagnosis", logged=True):
+            diagnose(ROOT, session, results)
     print("Stopped without the requested number of verified completions. No implicit restart.")
     return 2
 

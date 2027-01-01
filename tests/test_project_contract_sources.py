@@ -190,3 +190,112 @@ class OptionalSourceLimits(unittest.TestCase):
             self.assertEqual(_excerpts(engine, "app.py", source), {})
             self.assertEqual(list(_sites(text, {"operate"})), [])
             self.assertEqual(parse.call_count, 2)
+
+
+class PlanningContracts(unittest.TestCase):
+    def setUp(self):
+        suite = self.suite = ReadContracts()
+        self.addCleanup(suite.doCleanups)
+        suite.setUp()
+        self.engine, self.task, self.policy = suite.engine, suite.task, suite.policy
+        self.api = suite.case.api
+        self.storage = suite.case.storage
+        self.task.update(working_set=[], context_rounds=1, requested_files=[self.storage + "#L1-L400"])
+        self.planning = self.task["memory"]["architect"]
+
+    def packet(self, accept=lambda q, payload: True):
+        from agent_runtime.project_requested import recover_reads
+        from agent_runtime.prompts import PROJECT_PROFILE
+
+        before = deepcopy(self.task)
+        paths = [*self.suite.case.allowed, self.api, *self.task["requested_files"]]
+        repo = self.engine.repo
+        sources = repo.context(self.task["head"], paths, 100000)
+        payload = dict(phase="architect", sources=sources, retrieval=dict(codex_profile=PROJECT_PROFILE))
+        recover_reads(self.engine, payload, accept)
+        self.assertEqual(self.task, before)
+        self.assertEqual(payload["sources"], repo.context(self.task["head"], payload["sources"], 100000))
+        self.assertEqual({q: payload["sources"][q] for q in paths}, sources)
+        return {q: r for q, r in payload["sources"].items() if q not in sources}
+
+    def test_planner_receives_only_bounded_git_declarations_and_reopens_a_displaced_peer(self):
+        # The second role has its own observations. Only use the planner's reads.
+        self.assertNotIn(self.storage, self.planning["sources"])
+        (self.suite.case.product / self.storage).write_text("raise Exception('dirty tree')")
+        rows = self.packet()
+        for name in (b"def normalize", b"EXPIRED", b"FORMATS =", b"if engine.type not in known"):
+            self.assertIn(name, canonical(rows))
+        self.assertNotIn(b"SECRET", canonical(rows))
+        self.assertLessEqual(len(rows), 4)
+        self.assertLessEqual(sum(len(r["content"].encode()) for r in rows.values()), 5000)
+
+        self.suite.case.record("architect", self.engine.repo.context(
+            self.task["head"], self.task["requested_files"], 100000))
+        self.task.update(context_rounds=2, requested_files=[self.suite.schema])
+        replay = self.packet()
+        self.assertTrue(all(q.startswith(self.storage + "#L") for q in replay))
+        self.assertIn(b"def get_message", canonical(replay))
+        self.assertIn(b"def submit", canonical(replay))
+        self.assertNotIn(b"unrelated", canonical(replay))
+        with patch.dict(self.task, requested_files=[self.storage + "#L1-L3"]):
+            self.assertEqual(self.packet(), {})
+
+    def test_no_plan_supplements_without_current_observations_and_admission(self):
+        self.assertEqual(self.packet(lambda *_: False), {})
+        first = next(iter(self.packet()))
+        with patch.dict(self.policy["limits"], context_files=len(self.suite.case.allowed) + 2 + 1):
+            self.assertEqual(list(self.packet()), [first])
+        size = len(self.engine.repo.read(self.task["head"], self.api))
+        with patch.dict(self.policy["limits"], context_bytes=size):
+            self.assertEqual(self.packet(), {})
+        for target, change in (
+                (self.policy, dict(critical_paths=[self.storage])),
+                (self.policy, dict(protected_paths=[self.storage])),
+                (self.planning, dict(revision="wrong")),
+                (self.planning["sources"][self.api], dict(observed_sha256="bad")),
+                (self.task, dict(requested_files=[self.storage + "#L1-L10"])),
+                (self.task, dict(repairs=1)), (self.task, dict(critical=True))):
+            with self.subTest(change=change), patch.dict(target, change):
+                self.assertEqual(self.packet(), {})
+
+    def test_planner_replays_only_declarations_that_fit_the_original_role_cap(self):
+        from agent_runtime.context import context_revision
+        from agent_runtime.project_context import protect_delivery
+        from agent_runtime.prompts import PROJECT_PROFILE
+        from agent_runtime.reasoning import provider_request
+        from agent_runtime.token_budget import TokenBudget
+        import test_project_review_plan as plans
+
+        trial = plans.ReviewPlanning()
+        self.addCleanup(trial.doCleanups)
+        trial.setUp()
+        engine, task, policy = trial.runtime.engine, trial.task, trial.policy
+        engine.repo = self.engine.repo
+        engine.goal["objective"] = self.engine.goal["objective"]
+        task.update(head=self.task["head"], base=self.task["base"], requested_files=self.task["requested_files"])
+        policy.update(allowed_paths=self.suite.case.allowed, protected_paths=[])
+        prior = deepcopy(self.planning)
+        prior["revision"] = context_revision(task, trial.state["policy_hash"])
+        task["memory"]["architect"] = prior
+        rows = engine.repo.context(task["head"], [*policy["allowed_paths"], self.api, *task["requested_files"]], 100000)
+
+        def quote():
+            payload = dict(phase="architect", sources=deepcopy(rows), goal=engine.goal, task={}, memory=prior,
+                           retrieval=dict(codex_profile=PROJECT_PROFILE, context_followups_remaining=0))
+            protect_delivery(engine, payload, prior)
+            return payload
+
+        original = quote()
+        self.assertIn(b"def normalize", canonical(original["sources"]))
+        cost = trial.runtime.ledger.estimate(provider_request(dict(original, effect_id="0" * 64)))
+        settings = policy["limits"]["tokens"]
+        settings["limits"] = {"architect": cost - 1}
+        engine.store.token_budget = TokenBudget(trial.runtime.fixture.floor.home / "limited", **settings)
+        limited = quote()
+        self.assertLess(len(limited["sources"]), len(original["sources"]))
+        self.assertEqual({q: limited["sources"][q] for q in rows}, rows)
+        self.assertEqual(engine.store.token_budget.report()["reserved"], 0)
+        for saved in (original, limited):
+            with patch.dict(trial.state, pending=dict(kind="model", request=dict(payload=saved))), patch.object(
+                    engine.store.token_budget, "report", side_effect=AssertionError):
+                self.assertEqual(quote(), saved)

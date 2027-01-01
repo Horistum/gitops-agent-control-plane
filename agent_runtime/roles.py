@@ -23,7 +23,7 @@ def repair(engine, target, feedback):
     counter = project_repairs.charge(engine.policy, task, target, initial=initial)
     if project_repairs.autonomous(engine.policy):
         feedback = dict(feedback, repair_target=target, repair_counter=counter)
-        if counter != "baseline_repairs":
+        if not initial or target != "tester":
             task.pop("test_correction", None)
     task["feedback"].append(feedback)
     transition(engine, {"kind": "repair", "target": target})
@@ -217,19 +217,21 @@ def role_step(engine):
         task["test_design"] = output["scenarios"]
     elif phase in {"developer", "tester"}:
         if phase == "tester":
+            correcting = "corrections" in output
             try:
-                if "corrections" in output:
+                if correcting:
                     output = project_test_correction.apply(policy, task, output)
                 raw = output
                 if guarded:
                     output = project_checks.assemble(policy, task, criteria(engine.item()), output)
                 _check_tests(engine, output)
-                task.pop("test_correction", None)
-                if guarded and project_repairs.baseline_available(policy, task):
+                if guarded:
                     project_test_correction.remember(policy, task, raw)
             except (Closed, CoreError) as exc:
                 if not is_project(engine.state):
                     raise
+                if guarded and not correcting:
+                    project_test_correction.remember(policy, task, raw, preflight=True)
                 repair(engine, "tester", {"phase": "tester", "kind": "test_binding", "detail": str(exc)})
                 return
         task["proposal"] = output

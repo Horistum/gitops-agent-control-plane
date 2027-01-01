@@ -423,10 +423,20 @@ rejected test binding or a mismatch on the original code when repairs are
 enabled. Inspect the counters and reason in `agentctl status`. Use
 `agentctl diff` for private findings and sample identities.
 
+With coordinated review the controller also checks straightforward
+`unittest.TestCase` declarations for duplicate methods and missing or
+incorrect method bindings before applying the first module. Dynamic
+discovery still belongs to the test runner. This check executes no code.
+
 When a rejected baseline draft fits the context, the tester can correct
 unique nonoverlapping substrings or fix bindings without rewriting the
-module. The controller checks identities and observed outcomes, regenerates
-the probe harness and requires fresh original and candidate evidence.
+module. Coordinated runs can retain the authorized draft after an initial
+proposal error and again after a later baseline mismatch. Each return
+uses an existing repair slot. The draft must fit within 64,000 serialized
+bytes and the remaining input window. The controller binds it to the task,
+attempt, revision and rejection. After execution it checks mode changes
+against observed outcomes, regenerates the probe harness and requires
+fresh original and candidate evidence.
 An oversized draft uses the normal proposal path. No correction can use
 this mechanism to rewrite a frozen suite. New projects have separate allowances for
 production and test-only repairs. The defaults allow two of each and reserve
@@ -569,6 +579,15 @@ while preserving the patch, explicit reads and frozen test bodies. Each
 fresh dispatch checks an estimated minimum for the remaining roles,
 including known frozen test bytes. Additional work can exceed that estimate.
 
+With coordinated review the controller estimates the first review from
+whole production files already observed, counted once per path, and a
+test allowance of up to 24,000 bytes. Once a test proposal exists the
+forecast uses its actual content, counting earlier frozen modules once.
+The label `proposed tests included` means verification is still pending.
+This forecast gives optional reads a lower priority than completing
+review and correction. Only the actual request and mandatory reserves
+determine admission. No forecast raises a cap or replaces a test.
+
 New developer turns retain useful dependency excerpts alongside planned
 edit regions when space permits. A `synthesis turn` asks the developer to
 finish or identify a blocker after repeated overlapping reads have delivered
@@ -663,8 +682,16 @@ imported by a supplied Python file when the objective names its API.
 This read is optional and cannot expand the writable plan. On an architect
 follow-up after a full read, the controller can reopen the named operations,
 callers and helpers. An explicit request for a file and the last planning
-turn keep the normal view. A repeated lookup over the same observed Git
-lines can end retrieval even when its selectors use different line ranges.
+turn keep the normal view. In a coordinated run an explicit line range
+can share a focused view only if all requested lines remain present.
+The first dependency lookup can also include up to four verified producer
+declarations from the same Git revision within 5,000 source bytes.
+An indexed search with a complete zero-hit result counts as answered for
+planning only when the architect also requested files and received the
+required anchors, explicit reads and scheduled hits. An incomplete result
+keeps its normal retrieval path. The architect can still report a blocker.
+A repeated lookup over the same observed Git lines can end retrieval even
+when its selectors use different line ranges.
 
 The controller verifies all frozen test files before producing a smaller
 view. Repeated direct Codex reviews can omit the exact controller-generated

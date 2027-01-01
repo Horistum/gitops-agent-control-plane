@@ -1,4 +1,4 @@
-"""One private draft correction before the first independent suite is frozen."""
+"""Bounded private draft corrections before the first independent suite is frozen."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -12,13 +12,12 @@ from .project_navigation import NAMED_BYTES
 from .project_repeats import explicit
 
 
-INSTRUCTIONS = (
-    "Correct the rejected initial unittest draft in retrieval.test_correction using the tester's "
-    "test_mismatch and execution observations. Keep the public contract and all checks. "
+_COMMON = (
+    "Correct the rejected initial unittest draft in retrieval.test_correction. "
+    "Keep the public contract and all checks. "
     "Supply corrections only as unique, nonempty original substrings and their replacements. "
     "Match against the unchanged source including indentation. No overlapping changes. "
-    "Return complete bindings and probes in their original order with the same criteria and helpers. "
-    "Only correct an unexecuted test ID or a mistaken base expectation when justified by the evidence. "
+    "Return complete bindings and probes. "
     "Use corrections=[] for binding-only fixes. Never weaken a test to fit observed behavior. "
     "New behavior must fail by assertion on the base, regressions must pass there. Both must pass on "
     "the candidate. Assert public status before parsing. The controller regenerates the probe class "
@@ -27,17 +26,47 @@ INSTRUCTIONS = (
 )
 
 
-def _identity(task, draft):
-    return fingerprint({key: task[key] for key in ("id", "attempt", "head", "base", "spec_hash")} |
-                       {"draft": draft})
+def instructions(draft):
+    if draft.get("preflight"):
+        return _COMMON + (
+            " No execution yet. Resolve the test_binding rejection in feedback. "
+            "Check every method, binding and required helper together. Preserve unrelated tests.")
+    return _COMMON + (
+        " Use test_mismatch and execution observations. Keep bindings and probes in their original "
+        "order with the same criteria and helpers. Only correct an unexecuted test ID or a mistaken "
+        "base expectation when justified by the evidence.")
 
 
-def remember(policy, task, raw):
-    """Keep only the uncompiled tester submission, bounded independently of runner output."""
+def _identity(task, draft, index=None):
+    fields = {key: task[key] for key in ("id", "attempt", "head", "base", "spec_hash")}
+    if index is not None:
+        fields["feedback_index"] = index
+    return fingerprint(dict(fields, draft=draft))
+
+
+def remember(policy, task, raw, *, preflight=False):
+    """Keep one uncompiled, authorized primary submission, never a frozen suite or supplement."""
+    task.pop("test_correction", None)
+    if not project_repairs.autonomous(policy) or task.get("frozen_tests") is not None or task.get("supplement"):
+        return
+    coordinated = project_repairs.coordinated(policy)
+    if not project_repairs.baseline_available(policy, task) and not (
+            coordinated and project_repairs.available(policy, task, "tester")):
+        return
+    if (preflight and not coordinated) or len(raw.get("edits", [])) != 1:
+        return
     edit, = raw["edits"]
+    if (edit["path"] != policy["test_paths"][0] or edit["delete"] or edit["expected_sha256"]
+            or not edit["content"] or len(edit["content"].encode()) > policy["limits"]["edit_bytes"]):
+        return
     draft = dict(path=edit["path"], source=edit["content"], probes=raw["probes"], bindings=raw["bindings"])
-    if len(canonical(draft)) <= min(32_000, policy["limits"]["context_bytes"]):
-        task["test_correction"] = dict(identity=_identity(task, draft), draft=draft)
+    if preflight:
+        draft["preflight"] = True
+    if len(canonical(draft)) <= min(64_000 if coordinated else 32_000, policy["limits"]["context_bytes"]):
+        index = len(task["feedback"]) if coordinated else None
+        saved = task["test_correction"] = dict(identity=_identity(task, draft, index), draft=draft)
+        if coordinated:
+            saved["feedback_index"] = index
 
 
 def _current(policy, task):
@@ -46,19 +75,37 @@ def _current(policy, task):
             or task.get("frozen_tests") is not None or task.get("supplement")
             or task.get("phase") != "tester"):
         return None
-    draft = saved["draft"]
-    if (draft["path"] == policy["test_paths"][0] and saved["identity"] == _identity(task, draft)
-            and any(row.get("repair_counter") == "baseline_repairs" and "test_mismatch" in row
-                    for row in task["feedback"])):
-        return draft
+    draft, index = saved["draft"], saved.get("feedback_index")
+    if draft["path"] != policy["test_paths"][0] or saved["identity"] != _identity(task, draft, index):
+        return None
+    if index is None and not draft.get("preflight"):
+        # A legacy draft can refer only to the single initial negative control.
+        index = next((i for i, row in enumerate(task["feedback"])
+                      if row.get("repair_counter") == "baseline_repairs" and "test_mismatch" in row), None)
+    if type(index) is not int or not 0 <= index < len(task["feedback"]):
+        return None
+    # Do not let a previous observation authorize a change to the next draft.
+    # Context or protocol retries may append feedback after this rejection.
+    reason = task["feedback"][index]
+    if (reason.get("repair_target") != "tester"
+            or reason.get("repair_counter") not in {"baseline_repairs", "test_repairs"}
+            or any("repair_counter" in row and row.get("kind") != "test_binding"
+                   for row in task["feedback"][index + 1:])):
+        return None
+    if draft.get("preflight"):
+        if project_repairs.coordinated(policy) and reason.get("kind") == "test_binding":
+            return draft, reason
+    elif reason.get("kind") == "baseline_mismatch" and "test_mismatch" in reason:
+        return draft, reason
     return None
 
 
 def prepare(policy, task, payload):
     """Offer the rejected draft instead of redundant examples when the view fits."""
-    draft = _current(policy, task)
-    if not draft:
+    current = _current(policy, task)
+    if not current:
         return
+    draft, _ = current
     pinned = explicit(task) | set(task["working_set"])
     sources = {}
     for key, row in payload["sources"].items():
@@ -99,11 +146,24 @@ def _replace(source, corrections):
 
 def apply(policy, task, output):
     """Rebuild a normal tester proposal. Assembly, authority and actual verification still apply."""
-    draft = _current(policy, task)
-    if not draft or "edits" in output:
+    current = _current(policy, task)
+    if not current or "edits" in output:
         raise Closed("No matching unfrozen test draft is available.")
-    previous = next(row for row in reversed(task["feedback"])
-                    if row.get("repair_counter") == "baseline_repairs" and "test_mismatch" in row)
+    draft, previous = current
+    if not draft.get("preflight"):
+        _preserve_observed(draft, output, previous)
+    source = _replace(draft["source"], output["corrections"])
+    probes = output["probes"] != draft["probes"] if draft.get("preflight") else any(
+        set(a["base_failures"]) != set(b["base_failures"]) for a, b in zip(draft["probes"], output["probes"]))
+    if source == draft["source"] and output["bindings"] == draft["bindings"] and not probes:
+        raise Closed("A test correction must resolve a mismatch.")
+    result = dict(output, edits=[dict(path=draft["path"], content=source, expected_sha256="", delete=False)])
+    del result["corrections"]
+    return result
+
+
+def _preserve_observed(draft, output, previous):
+    """Only real observations can justify a mode change after a negative control."""
     observed = previous["observation"]["junit"]
     ran = set(observed["executed_identities"])
     errors = set(observed["error_identities"]) | set(observed.get("skipped_identities", []))
@@ -129,10 +189,3 @@ def apply(policy, task, output):
         for variant in set(old["base_failures"]) ^ set(new["base_failures"]):
             if not matches(f"{prefix}:test_{index}_{variant}", variant in new["base_failures"]):
                 raise Closed("Only correct probe expectations that differed from actual assertion outcomes.")
-    source = _replace(draft["source"], output["corrections"])
-    if (source == draft["source"] and bindings == draft["bindings"]
-            and all(set(a["base_failures"]) == set(b["base_failures"]) for a, b in zip(draft["probes"], probes))):
-        raise Closed("A test correction must resolve a mismatch.")
-    result = dict(output, edits=[dict(path=draft["path"], content=source, expected_sha256="", delete=False)])
-    del result["corrections"]
-    return result

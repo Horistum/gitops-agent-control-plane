@@ -81,6 +81,7 @@ def recover_reads(engine, payload, accept):
         return
     paths = list(dict.fromkeys(_requests(policy, task, payload)))[:8]
     if not paths:
+        _plan(engine, payload, room, accept)
         return
     terms = set(re.findall(r"\b\w{4,}\b", engine.goal["objective"]))
     calls = {name for row in sources.values()
@@ -116,3 +117,28 @@ def recover_reads(engine, payload, accept):
                 sources = candidate
                 room -= size
                 break
+
+
+def _plan(engine, payload, room, accept):
+    """Price optional planning evidence only after required and direct reads."""
+    from .project_contract_sources import planning_contract
+    from .project_repairs import coordinated
+    from .prompts import PROJECT_PROFILE
+
+    task, limits = engine.task, engine.policy["limits"]
+    if (payload["phase"] != "architect" or payload["retrieval"].get("codex_profile") != PROJECT_PROFILE
+            or not coordinated(engine.policy) or not task.get("context_rounds")
+            or task.get("repairs") or task.get("consultations")
+            or task.get("frozen_tests") or task.get("head") != task.get("base")
+            or len(payload["sources"]) >= limits["context_files"]):
+        return
+    for query, source in planning_contract(engine, payload["sources"]).items():
+        if len(payload["sources"]) >= limits["context_files"]:
+            break
+        size = len(source["content"].encode())
+        if size > room:
+            continue
+        proposed = dict(payload, sources={**payload["sources"], query: source})
+        if len(canonical(proposed)) <= limits["context_bytes"] + 200_000 and accept(query, proposed):
+            payload["sources"] = proposed["sources"]
+            room -= size

@@ -277,6 +277,11 @@ def _supplement(task, payload):
 def _eligible(task, phase, review, sources):
     if task.get("supplement"):
         return False  # A supplement has its own evidence checks.
+    if (phase == "tester" and task.get("test_correction") and task.get("frozen_tests") is None
+            and not task.get("repairs")):
+        # A second harness correction must not expand the same production
+        # patch back to whole files simply because it spent a test repair.
+        return True
     if not repaired(task):
         return phase in {"tester", "architect_accept"}
     if phase not in {"reviewer", "architect_accept"} or not _verified_repair(task, review, sources):

@@ -22,6 +22,34 @@ class _Cost:
     followup: int
 
 
+def _priced_proposal(state):
+    """Preview the review inputs while a proposed suite awaits its negative control.
+
+    Only the forecast sees this copy. An apply proposal contains new edits,
+    while independent_baseline already has the complete prefix. Neither is
+    verified evidence or permission to skip an execution.
+    """
+    from .project_repairs import coordinated
+    task = state.get("task") or {}
+    phase = task.get("phase")
+    if (state.get("pending") or not coordinated(state["policy"])
+            or phase not in {"apply_tester", "independent_baseline"}):
+        return state
+    draft = task.get("proposal" if phase == "apply_tester" else "proposed_tests") or {}
+    if not draft.get("checks") or not draft.get("edits") or draft.get("restore_primary"):
+        return state
+    old = task.get("frozen_tests") or {}
+    if old and not task.get("supplement"):
+        return state
+    edits = draft["edits"]
+    if phase == "apply_tester":
+        edits = [*old.get("edits", []), *edits]
+    tests = dict(edits=edits, checks=draft["checks"], bindings=draft["bindings"])
+    projected = dict(task, frozen_tests=tests)
+    projected.pop("supplement", None)
+    return dict(state, task=projected)
+
+
 def remaining_roles(state):
     """Include the current request once. Apply steps already have a proposal."""
     if state.get("completed"):
@@ -160,6 +188,8 @@ def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
         return text
 
     text = f"one pass ~{estimate.delivery}"
+    if estimate.delivery > budget["remaining"]:
+        text += f" short ~{estimate.delivery - budget['remaining']} tokens"
     if estimate.repair:
         text += alternative("with production repair", estimate.repair.tokens, estimate.repair)
         if brief:
@@ -183,10 +213,12 @@ def progress_estimate(state, budget):
         roles = remaining_roles(state)
         if not roles:
             return ""
+        preview = _priced_proposal(state)
+        prefix = " | proposed tests included" if preview is not state else ""
         output = state["policy"]["limits"]["tokens"]["output_reserve"]
-        scenarios = _scenarios(state, roles, budget["calibrated_overhead"], output, None, budget)
-        value = _review_forecast(state, budget, scenarios[0][1], brief=True) if scenarios else ""
-        return " | remaining " + value if value else ""
+        scenarios = _scenarios(preview, roles, budget["calibrated_overhead"], output, None, budget)
+        value = _review_forecast(preview, budget, scenarios[0][1], brief=True) if scenarios else ""
+        return prefix + " | remaining " + value if value else ""
     except (Closed, ValueError, KeyError, TypeError):
         return " | forecast unavailable"
 
@@ -201,6 +233,9 @@ def status_forecast(state, budget):
     roles = remaining_roles(state)
     if not roles:
         return []
+    preview = _priced_proposal(state)
+    proposed = preview is not state
+    state = preview
     limits = state["policy"]["limits"]
     quotes = _scenarios(state, roles, budget["calibrated_overhead"], limits["tokens"]["output_reserve"],
                         None, budget)
@@ -211,6 +246,8 @@ def status_forecast(state, budget):
     cost = sum(row.base for row in quotes[0][1])
     planning = max(sum(row.context for row in rows) for _, rows in quotes)
     line = f"remaining base {cost} | context estimate {planning} | one pass"
+    if proposed:
+        line += " | proposed tests included"
     blocked = _shortfall(state, quotes[0][1], budget)
     if blocked:
         line += " | " + blocked
@@ -251,6 +288,10 @@ def _show_contingency(state, budget, rows, base, context):
 
 
 def _print_forecast(state, roles, budget=None, estimate=None):
+    preview = _priced_proposal(state)
+    if preview is not state:
+        print("Review forecast includes proposed tests pending independent verification.")
+        state = preview
     limits = state["policy"]["limits"]
     settings = limits.get("tokens", TOKEN_ALLOWANCES)
     overhead = budget["calibrated_overhead"] if budget else settings["overhead"]
@@ -324,6 +365,17 @@ def print_run_forecast(policy, goal, plan, *, recovery=None):
     if recovery is not None:
         from .project_recovery import carried
         state.update(carried(goal, policy, recovery, "0" * 40))
+    elif policy.get("project_workflow", {}).get("coordinated_review") == "v1":
+        # Quote the coordinated route even before the first reservation.
+        # No ledger, model call, source read or credit is created here.
+        settings = policy["limits"].get("tokens")
+        if settings:
+            state["task"] = dict(risk=goal["items"][0]["risk"])
+            balances = {role: dict(remaining=cap) for role, cap in settings["limits"].items()}
+            budget = dict(charged=0, remaining=settings["total"], limit=settings["total"],
+                          by_role=balances, calibrated_overhead=settings["overhead"])
+            _print_forecast(state, item["roles"], budget)
+            return
     _print_forecast(state, item["roles"])
 
 

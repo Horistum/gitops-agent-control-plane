@@ -10,6 +10,7 @@ from .git import EXCERPT_LINES
 from .io import canonical, digest
 from .paths import _matches, valid_path
 from .project_repeats import explicit
+from .project_repairs import coordinated
 
 NAMED_BYTES = 8_000
 
@@ -122,19 +123,31 @@ def _named_lines(text, terms):
 
 
 def planning_repeats(engine, payload, previous):
-    """Trim only a planner's unrequested, already fully observed Python files.
+    """Trim only optional lines of already fully observed Python files.
 
     Keep imports, top level, complete enclosing functions and their local
     helper closure. Exact identifier matches guide navigation only. A
-    requested path, an ambiguous read or a final turn retains the full view.
+    whole-file request, ambiguous read or final turn retains the full view.
     """
     from .project_focus import _windows
     from .project_restore import Hunk
+    from .project_windows import supplied
 
     if (not previous or not _eligible(engine) or not payload["retrieval"].get("context_followups_remaining")
             or not engine.task.get("requested_files")):
         return
+    # A search hit or short selector often lands in the CLI dispatch arm.
+    # It must not pin the entire module if the focused view already supplies
+    # every requested line. Whole files and owner-selected context stay pinned.
+    requested = engine.task["requested_files"]
     pinned = explicit(engine.task)
+    if coordinated(engine.policy):
+        pinned = explicit({"context": engine.task.get("context", [])}) | set(requested)
+        # Older pending requests may have kept a whole file for a short
+        # selector. Rebuild that choice from Git, never from saved content.
+        pending = engine.state.get("pending")
+        if pending and pending["kind"] == "model":
+            pinned.update(pending["request"]["payload"]["sources"])
     terms = set(re.findall(r"--[\w-]+|\b\w{4,}\b", engine.goal["objective"]))
     terms.update(term[2:] for term in tuple(terms) if term.startswith("--"))
     sources = payload["sources"]
@@ -142,9 +155,10 @@ def planning_repeats(engine, payload, previous):
     for path in sorted(set(sources).intersection(engine.policy["allowed_paths"]) - pinned):
         row = sources[path]
         text = row.get("content", "")
+        seen = previous["sources"].get(path, {})
         if (not path.endswith(".py") or row.get("excerpt") or not 8000 <= len(text.encode()) <= 100_000
-                or previous["sources"].get(path, {}).get("observed_sha256") != digest(text.encode())
-                or row.get("sha256") != digest(text.encode())):
+                or seen.get("excerpt") or seen.get("truncated") or seen.get("sha256") != row.get("sha256")
+                or seen.get("observed_sha256") != row.get("sha256") or row.get("sha256") != digest(text.encode())):
             continue
         try:
             matches = sorted(set(_named_lines(text, terms)))
@@ -161,6 +175,7 @@ def planning_repeats(engine, payload, previous):
                  for start, end, total, body in windows}
         if (len(parts) + len(sources) - 1 > engine.policy["limits"]["context_files"]
                 or not parts.keys().isdisjoint(sources)
+                or any(not supplied(q, parts) for q in requested if q.startswith(path + "#L"))
                 or len(canonical(parts)) + 1500 >= len(canonical(row))):
             continue
         del sources[path]

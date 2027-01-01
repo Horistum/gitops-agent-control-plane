@@ -203,3 +203,48 @@ class PlannerLimits(unittest.TestCase):
         self.previous["sources"][partial] = dict(observed_sha256="lines", observed_bytes=215,
                                                 excerpt=dict(start=1, end=5))
         self.assertEqual(self.selected(), [self.named, STORE])
+
+
+class PlannerRanges(unittest.TestCase):
+    def test_requested_anchor_keeps_exact_code_without_unrelated_repeats(self):
+        from agent_runtime.project_navigation import planning_repeats
+        from agent_runtime.prompts import codex_request
+        from agent_runtime.reasoning import provider_request
+        from types import SimpleNamespace
+
+        lines = ["def unrelated():\n", *rows(280).splitlines(True), "    pass\n",
+                 "def history():\n", "    return read()\n", "def read():\n", "    return 17\n"]
+        text = "".join(lines)
+        sha = digest(text.encode())
+        task = dict(risk="medium", requested_files=[PROJECT + "#L283-L284", PROJECT + "#L286-L286"])
+        policy = dict(reasoning=dict(kind="codex"), limits=dict(context_files=24),
+                      project_workflow=dict(delivery_economy="v1", coordinated_review="v1"),
+                      allowed_paths=[PROJECT])
+        previous = dict(sources={PROJECT: dict(sha256=sha, observed_sha256=sha, observed_bytes=len(text))})
+        engine = SimpleNamespace(policy=policy, task=task, goal=dict(objective="Extend history"), state={})
+        original = dict(phase="architect", retrieval=dict(context_followups_remaining=1),
+                        sources={PROJECT: dict(content=text, sha256=sha)})
+        view = deepcopy(original)
+        planning_repeats(engine, view, previous)
+        self.assertLess(len(codex_request(provider_request(view))),
+                        len(codex_request(provider_request(original))) // 2)
+        for query in task["requested_files"]:
+            self.assertTrue(supplied(query, view["sources"]))
+        self.assertEqual(view["sources"][PROJECT + "#L283-L286"]["content"], "".join(lines[282:]))
+        self.assertNotIn(PROJECT, view["sources"])
+        for saved in (original, view):
+            with patch.dict(engine.state, pending=dict(kind="model", request=dict(payload=saved))):
+                replay = deepcopy(original)
+                planning_repeats(engine, replay, previous)
+                self.assertEqual(replay, saved)
+        # The full target survives a request outside the focus, a whole-file
+        # request, an owner input, and every final turn.
+        for obj, change in ((task, dict(requested_files=[PROJECT + "#L1-L2"])),
+                            (task, dict(requested_files=[PROJECT])),
+                            (task, dict(context=[PROJECT + "#L285-L285"])),
+                            (original["retrieval"], dict(context_followups_remaining=0)),
+                            (policy["project_workflow"], dict(coordinated_review=None))):
+            with self.subTest(change=change), patch.dict(obj, change):
+                view = deepcopy(original)
+                planning_repeats(engine, view, previous)
+                self.assertEqual(view, original)

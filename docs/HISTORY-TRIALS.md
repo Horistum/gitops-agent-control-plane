@@ -159,9 +159,18 @@ with an earlier run.
 
 ## Continue one budget stop
 
+Preflight shows the cost of the selected review route before generation.
+For slow steps the foreground launcher writes the phase and elapsed time
+to stderr after five seconds and every 15 seconds thereafter, including
+when logging through `tee`. The timer does not inspect the state or call
+the provider. It shows elapsed time, not evidence that a step succeeded.
+Use the session's `STOP` file to stop after the current step.
+
 After each model reservation the progress line shows remaining tokens.
 When available, it also compares a single pass with coordinated review
-and correction. These are alternative projections. Actual usage can differ.
+and correction. These are alternative projections. A test draft can
+increase the forecast before the suite is frozen. A projected shortfall
+does not stop an affordable required step. Actual usage can differ.
 A line containing `retry` describes eligibility for another **fresh** trial.
 It is unrelated to `agentctl retry`, which authorizes a replacement for an
 uncertain effect.

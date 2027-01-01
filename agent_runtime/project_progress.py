@@ -19,10 +19,13 @@ class StepProgress:
     A stop ends this CLI invocation, leaving normal run recovery rules intact.
     """
 
-    def __init__(self, phase):
+    def __init__(self, phase, *, logged=False):
         self.phase = phase if isinstance(phase, str) and phase.isidentifier() and len(phase) <= 64 else "step"
         if self.phase == "reconcile":
             self.phase = "reconcile/discovery"
+        # A foreground trial pipes stderr into its log. It has its own stop
+        # mechanism and must retain the caller's interrupt handling.
+        self._logged = logged
         self.stop_requested = False
         self._stream = sys.stderr
         self._done = threading.Event()
@@ -44,21 +47,26 @@ class StepProgress:
             if now < deadline and self.stop_requested == announced:
                 continue
             announced = self.stop_requested
-            message = ("Stopping after this step. Ctrl+C again forces an interrupt and may lose a result."
-                       if announced else "Ctrl+C stops after this step.")
+            message = f"Working | {self.phase} | {int(now - start)}s elapsed"
+            if not self._logged:
+                message += (" | Stopping after this step. Ctrl+C again forces an interrupt and may lose a result."
+                            if announced else " | Ctrl+C stops after this step.")
             try:
-                print(f"Working | {self.phase} | {int(now - start)}s elapsed | {message}",
-                      file=self._stream, flush=True)
+                print(message, file=self._stream, flush=True)
             except (OSError, ValueError):
                 return  # The terminal closed. The controller still owns the step.
             deadline = now + _INTERVAL
 
     def __enter__(self):
         try:
-            if self._stream is not None and self._stream.isatty():
+            if self._stream is not None and (self._logged or self._stream.isatty()):
                 self._thread = threading.Thread(target=self._report, daemon=True)
-                self._thread.start()
-            if (threading.current_thread() is threading.main_thread()
+                try:
+                    self._thread.start()
+                except RuntimeError:
+                    # Exhausting the thread allowance must not fail the step.
+                    self._thread = None
+            if (not self._logged and threading.current_thread() is threading.main_thread()
                     and signal.getsignal(signal.SIGINT) not in (None, signal.SIG_IGN)):
                 self._previous = signal.signal(signal.SIGINT, self._interrupt)
         except BaseException:

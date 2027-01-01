@@ -272,6 +272,10 @@ def _tester_instructions(check, *, correcting=False):
                      "separate new bound methods. Keep the revision probe focused on any source defect.")
     else:
         text += " Also supply ordinary positive test methods and their bindings separately."
+        if check.get("coordinated_review"):
+            text += (" Before submitting, match each test method to exactly one binding, including "
+                     "methods expected to pass. Use one binding per method even with subTest. "
+                     "Classify by actual expected outcome on base, including unsupported CLI options.")
     text += (" Each probe supplies criterion_id, kind, base_failures and a unique top-level helper name "
              "check_*. In def check_name(case, variant) call case.assert* directly on the public outcome "
              "for each input. The controller binds a distinct unittest method per variant. Leave these "
@@ -520,6 +524,71 @@ def _validate_helper(tree, name, variants, *, strict=False, paired=False):
         raise Closed("Exercise distinct inputs according to variant: " + ", ".join(variants))
 
 
+def _plain_cases(tree):
+    """Recognize direct TestCase imports. Leave dynamic discovery to unittest."""
+    names = {}
+    cases = []
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for item in node.names:
+                name = item.asname or item.name.split(".")[0]
+                if name in {"load_tests", "*"}:
+                    return ()
+                if isinstance(node, ast.Import):
+                    names[name] = item.name
+                elif not node.level:
+                    names[name] = f"{node.module}.{item.name}"
+                else:
+                    names.pop(name, None)
+        elif isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name == "load_tests" or node.decorator_list:
+                return ()
+            if isinstance(node, ast.ClassDef) and not node.keywords and len(node.bases) == 1:
+                base = node.bases[0]
+                if ((isinstance(base, ast.Name) and names.get(base.id) == "unittest.TestCase")
+                        or (isinstance(base, ast.Attribute) and base.attr == "TestCase"
+                            and isinstance(base.value, ast.Name) and names.get(base.value.id) == "unittest")):
+                    cases.append(node)
+            names.pop(node.name, None)
+        elif isinstance(node, ast.Assign) and all(isinstance(t, ast.Name) for t in node.targets):
+            for target in node.targets:
+                if target.id == "load_tests":
+                    return ()
+                names.pop(target.id, None)
+        elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+            return ()
+    return cases
+
+
+def _check_methods(tree, prefix, bindings):
+    """Check ordinary, directly declared unittest methods. Execution still decides discovery."""
+    bound = {row["test_id"] for row in bindings}
+    for identity in sorted(bound):
+        name, _, method = identity[len(prefix):].partition(":")
+        if not name or not method or name == GENERATED:
+            raise Closed(f"Bind only ordinary methods in {prefix}ClassName:test_method form.")
+    seen = set()
+    missing = []
+    for cls in _plain_cases(tree):
+        if any(not (isinstance(n, ast.FunctionDef) and not n.decorator_list
+                    or isinstance(n, ast.Pass) or isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
+               or getattr(n, "name", None) == "id" for n in cls.body):
+            continue
+        for node in cls.body:
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test"):
+                continue
+            identity = f"{prefix}{cls.name}:{node.name}"
+            if identity in seen:
+                raise Closed(f"Duplicate independent method declaration at line {node.lineno}.")
+            seen.add(identity)
+            if identity not in bound:
+                missing.append(node.lineno)
+        if not missing and any(name.startswith(f"{prefix}{cls.name}:") for name in bound - seen):
+            raise Closed(f"Binding names an undeclared method in the unittest class at line {cls.lineno}.")
+    if missing:
+        raise Closed(f"Bind each declared unittest method once. Missing bindings at lines {missing[:16]}.")
+
+
 def assemble(policy, task, criteria, output):
     """Compile a tester proposal without evaluating any proposed Python."""
     extra = task.get("supplement")
@@ -536,13 +605,16 @@ def assemble(policy, task, criteria, output):
         raise Closed("Independent tests exceed the edit budget.")
     try:
         tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError) as exc:
-        raise Closed("Invalid unittest source. Correct the syntax before proposing tests.") from exc
+    except (SyntaxError, ValueError, RecursionError, OverflowError) as exc:
+        where = f" at line {exc.lineno}" if isinstance(exc, SyntaxError) and exc.lineno else ""
+        raise Closed(f"Invalid unittest source{where}. Correct the syntax before proposing tests.") from exc
     if any(isinstance(n, ast.ClassDef) and n.name == GENERATED for n in tree.body):
         raise Closed("The controller owns the negative control test class.")
     prefix = PurePosixPath(path).stem + "."
     if any(not row["test_id"].startswith(prefix) for row in output["bindings"]):
         raise Closed(f"Bind only new unittest methods in {prefix}ClassName:test_method form.")
+    if not extra and policy.get("project_workflow", {}).get("coordinated_review") == "v1":
+        _check_methods(tree, prefix, output["bindings"])
     bindings = [*old.get("bindings", []), *output["bindings"]]
     if not extra:
         for row in criteria:

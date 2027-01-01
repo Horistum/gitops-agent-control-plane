@@ -202,7 +202,7 @@ def summarize_mismatch(groups):
     return {name: _sample(sorted(values), 1200) for name, values in groups.items()}
 
 
-def _feedback(row, phase):
+def _feedback(row, phase, *, correcting=False):
     out = {k: row[k] for k in ("phase", "kind", "head", "selected_item", "verdict") if k in row}
     if row.get("kind") == "previous_edit_rejected":
         out["path"] = row["path"]
@@ -211,7 +211,7 @@ def _feedback(row, phase):
             out[key] = row[key][:1200]
     if "observation" in row:
         mismatch = (row["test_mismatch"] if phase == "tester" and row.get("kind") == "baseline_mismatch"
-                    and row.get("repair_counter") == "baseline_repairs" else None)
+                    and (correcting or row.get("repair_counter") == "baseline_repairs") else None)
         out["observation"] = _observation(row["observation"], mismatch=mismatch)
     if phase == "tester" and "test_mismatch" in row:
         out["test_mismatch"] = row["test_mismatch"]
@@ -267,9 +267,12 @@ def role_view(task, phase):
     if feedback:
         value.update(feedback_hash=fingerprint(feedback), earlier_feedback_count=max(0, len(feedback) - 3))
     recent = feedback[-3:]
-    if phase == "tester" and task.get("test_correction"):
-        mismatch = next((r for r in reversed(feedback) if "test_mismatch" in r), None)
-        if mismatch and mismatch not in recent:
+    correcting = phase == "tester" and bool(task.get("test_correction"))
+    if correcting:
+        index = task["test_correction"].get("feedback_index")
+        mismatch = (task["feedback"][index] if type(index) is int and 0 <= index < len(task["feedback"])
+                    else next((r for r in reversed(feedback) if "test_mismatch" in r), None))
+        if mismatch and mismatch in feedback and mismatch not in recent:
             recent = [mismatch, *recent[-2:]]
     if phase == "developer" and len(feedback) > 3:
         # Further protocol or retrieval rounds must not evict the correction.
@@ -280,5 +283,5 @@ def role_view(task, phase):
     if phase == "developer" and (task.get("supplement") or {}).get("cases"):
         from .project_coordination import developer_feedback
         recent = [developer_feedback(row, task["supplement"]) for row in recent]
-    value["feedback"] = [_feedback(row, phase) for row in recent]
+    value["feedback"] = [_feedback(row, phase, correcting=correcting) for row in recent]
     return copy.deepcopy(value)

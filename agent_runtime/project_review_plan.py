@@ -13,6 +13,7 @@ from .change_review import MAX_PATCH
 from .io import canonical
 from .project_capacity import observed_cost, repair_state
 from .project_context import PLAN_SEED_BYTES, reserve_request
+from .project_test_sources import SEED_BYTES
 from .project_windows import supplied
 from .token_budget import admission_estimate
 
@@ -48,6 +49,36 @@ def _quote(role, floor, balances, window):
     return floor + (window + 2) // 3
 
 
+def _working_windows(task, policy, source_bytes):
+    """Price a first review with production files *and* independent tests.
+
+    The planning checkpoint may retain several overlapping reads. Count a
+    complete target only once, even if several roles saw it. Never assume
+    a dependency, excerpt or the size of the whole repository is writable.
+    """
+    cap = policy["limits"]["context_bytes"]
+    targets = set(task.get("working_set") or policy["allowed_paths"])
+    sizes = {}
+    largest = source_bytes
+    for checkpoint in task.get("memory", {}).values():
+        rows = checkpoint.get("sources", {})
+        largest = max(largest, sum(row.get("observed_bytes", 0) for row in rows.values()))
+        for path in targets.intersection(rows):
+            row = rows[path]
+            if (not row.get("excerpt") and not row.get("truncated") and row.get("sha256")
+                    and row["sha256"] == row.get("observed_sha256")):
+                sizes[path] = max(sizes.get(path, 0), row.get("observed_bytes", 0))
+    window = min(cap, PLAN_SEED_BYTES, largest or PLAN_SEED_BYTES)
+    production = sum(sizes.values())
+    frozen = task.get("frozen_tests") or {}
+    fixed = sum(len(e.get("content", "").encode()) for e in frozen.get("edits", []))
+    # Until a suite exists, use a test reference window scaled to the
+    # product. A frozen suite is already priced in each review's floor.
+    suite = fixed if frozen else min(SEED_BYTES, production)
+    review = min(cap, max(window, production + suite))
+    return window, max(0, window - fixed) + MAX_PATCH, max(0, review - fixed) + MAX_PATCH
+
+
 def plan(state, budget, roles, *, current=False, source_bytes=0):
     """Price a clean pass and separate production and proof correction paths.
 
@@ -64,23 +95,13 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
         return None
     limits = policy["limits"]
     balances = budget["by_role"]
-    # Do not project a full planning window onto a small project. Only
-    # count paths actually observed on this attempt, without summing the
-    # same module across roles. There is no discount on the admission floor.
-    observations = (m.get("sources", {}) for m in task.get("memory", {}).values())
-    largest = max((sum(row.get("observed_bytes", 0) for row in rows.values())
-                   for rows in observations), default=0)
-    window = min(limits["context_bytes"], PLAN_SEED_BYTES, max(source_bytes, largest) or PLAN_SEED_BYTES)
+    window, test_window, review_window = _working_windows(task, policy, source_bytes)
     frozen = task.get("frozen_tests") or {}
-    # The admission floor already includes frozen tests in the source window.
-    fixed = sum(len(e.get("content", "").encode()) for e in frozen.get("edits", []))
-    review_window = max(0, window - fixed) + MAX_PATCH
     estimates = {}
     normal = Counter()
     for i, (role, floor) in enumerate(roles):
-        size = review_window if role in {"tester", "reviewer", "architect_accept"} else window
-        if role == "discovery":
-            size = 0
+        size = {"discovery": 0, "tester": test_window, "reviewer": review_window,
+                "architect_accept": review_window}.get(role, window)
         cost = floor if current and not i else _quote(role, floor, balances, size)
         normal[role] += cost
         # A known dispatch is priced exactly once. A later fresh review
@@ -119,14 +140,14 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
         proof = repair_state(state, task, production=False)
         if proof is None:
             return single
-        estimates["tester"] = projected_cost(proof, "tester", review_window)
+        estimates["tester"] = projected_cost(proof, "tester", test_window)
         if roles[0][0] == "reviewer" and project_repairs.available(policy, task, "developer"):
             # The ordinary tail already includes acceptance. Only an advisory
             # opinion on the old head adds a second architect acceptance call.
             amended = repair_state(state, task, production=True)
             direct = normal.copy()
             direct["developer"] += projected_cost(amended, "developer", window + MAX_PATCH)
-            direct["tester"] += projected_cost(amended, "tester", review_window)
+            direct["tester"] += projected_cost(amended, "tester", test_window)
             direct["reviewer"] += estimates["reviewer"]
             repair = quote(direct, len(roles) + 3)
             if policy["project_workflow"].get("architect_consultation") == "v1":
@@ -183,8 +204,19 @@ def _investigation(state, payload, previous):
             return "recovery"
         searches = task.get("search_results", {})
         hits = search_excerpts(searches)
-        if len(hits) != len(searches) or len(searches) != last.get("searches", 0):
+        if len(searches) != last.get("searches", 0):
             return "search"
+        if len(hits) != len(searches):
+            # A complete zero-hit index response is an answer, not a lost
+            # lookup. Only price a planner's optional reread this way after
+            # a real file request. Preserve the negative search results and
+            # require all anchors, direct reads and positive hits below.
+            if (phase != "architect" or not last.get("files")
+                    or state["policy"].get("context_mode") != "indexed"
+                    or any(row["matches"] != [] or row.get("truncated") is not False
+                           or type(row.get("total_files")) is not int or row["total_files"] != 0
+                           for row in searches.values() if not row["matches"])):
+                return "search"
         if not task.get("requested_files"):
             return "incomplete"
         required.extend(hits)
