@@ -53,8 +53,9 @@ ROLE_INSTRUCTIONS = {
     ),
     "test_design": ("Design independent executable scenarios for every test criterion before implementation. "
                     "If retrieval.require_new_regression is true, include a neighboring behavior to preserve. "
-                    "On final_test_turn return ready with scenarios or blocked naming the exact missing "
-                    "evidence and affected criterion. Leave all context requests empty."),
+                    "If lookup is available, request missing evidence via need_context in JSON. "
+                    "On final_test_turn leave requests empty and return ready with scenarios or blocked "
+                    "naming the exact missing evidence and affected criterion."),
     "chief_plan": "Assess the plan, scope, test design and risks against the owner's goal. Reject gaps.",
     "developer": ("Implement the bounded plan using complete file edits and exact prior content hashes. "
                   "Keep unrelated code byte-for-byte unchanged. Never reconstruct omitted file contents. "
@@ -165,6 +166,9 @@ def provider_request(payload):
         role += (" For a repeated defect explain which assumption failed and how to verify the correction. "
                  "Prior passing checks do not resolve a new finding. Use the narrowest sufficient route.")
     from .project_efficiency import prompt_view
+    if brief and payload.get("retrieval", {}).get("final_correction"):
+        role += (" Your previous response was discarded for a tool attempt. This is the only correction. "
+                 "Use supplied data only. Return JSON directly without tool calls or further lookups.")
     return {"instructions": brief + SHARED_INSTRUCTIONS + "\n" + role + instructions(payload),
             "input": prompt_view(payload), "output_schema": response_schema(payload)}
 
@@ -341,6 +345,14 @@ class Reasoning:
                     "-c", 'web_search="disabled"', "-c", "hide_agent_reasoning=true"]
                 project_role = payload.get("retrieval", {}).get("codex_profile") == PROJECT_PROFILE
                 if project_role:
+                    # Keep extra tool surfaces disabled even when a CLI release
+                    # changes its defaults. The event check remains mandatory.
+                    from agent_worker.capabilities import DISABLED_FEATURES
+                    argv += ["-c", "mcp_servers={}", "-c", "features.code_mode.enabled=false"]
+                    for feature in DISABLED_FEATURES:
+                        setting = f"features.{feature}=false"
+                        if setting not in argv:
+                            argv += ["-c", setting]
                     # Only controller constants go in the privileged instructions.
                     # Neither project data nor an owner path can supply this file.
                     instructions = root / "role.txt"
@@ -355,7 +367,18 @@ class Reasoning:
                              timeout=self.config["timeout"], check=False)
                 if result.returncode:
                     raise self._codex_failure(result)
-                usage, provider, rejection = completed_turn(result, self._codex_failure, project=project_role)
+                def pinned():
+                    # Only inspect the CLI on a possible aborted lookup. Failure
+                    # to confirm the build must preserve the settled rejection.
+                    try:
+                        version = run(self.config["argv"] + ["--version"], cwd=root, env=environment,
+                                      timeout=5, limit=1024, check=False)
+                    except (Closed, Unavailable, OSError):
+                        return False
+                    return version.returncode == 0 and version.stdout.strip() == b"codex-cli 0.180.0"
+
+                usage, provider, rejection = completed_turn(result, self._codex_failure,
+                                                             project=project_role, pinned=pinned)
                 if rejection is not None:
                     return rejection
                 try:

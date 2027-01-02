@@ -45,6 +45,35 @@ class EarlyChecks(unittest.TestCase):
         return lab.drive(self.service, grant or self.grant, self.engine.policy["execution"], self.stop,
                          failures=self.failures)
 
+    def test_completed_design_rejection_keeps_every_gate_and_is_charged_once(self):
+        from test_codex_events import rejected_search
+        design = []
+
+        def respond(payload):
+            if payload["phase"] == "test_design":
+                design.append(payload)
+                if len(design) == 1:
+                    return rejected_search()
+            return self.answer(payload)
+
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=respond):
+            self.assertEqual(self.drive(), "verified", self.output.getvalue())
+        self.assertEqual(self.service.status()["status"], "COMPLETED")
+        original, correction = design
+        self.assertNotEqual(original["effect_id"], correction["effect_id"])
+        self.assertNotIn("PRIVATE_TOOL", str(correction))
+        usage = self.service.usage()
+        self.assertEqual(usage["protocol_errors"], 1)
+        self.assertEqual(usage["unknown_outcomes"], 0)
+        self.assertEqual(usage["recorded_calls"], len(self.trial.observed) + 1)
+        candidate, merged = self.calls[-2:]
+        self.assertEqual(self.peer.reviews, [("reviewer", candidate[0]), ("architect_accept", candidate[0])])
+        self.assertEqual(merged[0], self.service.status()["merge_sha"])
+        rows = []
+        lab.record(self.trial.case.root, rows, "verified", self.service, self.failures)
+        self.assertEqual(rows[0]["efficiency"]["reported_tokens"], usage["token_budget"]["charged"])
+        self.assertEqual(sum(r["status"] == "protocol_error" for r in rows[0]["turns"]), 1)
+
     def answer(self, payload):
         if payload["phase"] == "developer":
             self.dev.append(payload["task"]["feedback"])

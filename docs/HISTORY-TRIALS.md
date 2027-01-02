@@ -38,10 +38,18 @@ and permission for a verified private merge. This can consume provider
 quota. It never pushes to the source repository. Concurrent launches
 for the same user are refused.
 
+The isolated product must include all ancestors of the requested commit.
+A local fetch can report success despite a missing parent in a shallow
+source. The launcher checks the copied history before spending a model
+call. If that check fails, provide a complete local copy of the product.
+
 Keep the printed session and log paths. The live trial prints status,
 context totals and usage when results are available. In `results.json`,
 a turn's `lookup_reason` explains an available follow-up and `lookup_limit`
 identifies a restriction. `secondary_matches` counts extra search locations.
+A turn with `status: protocol_error` consumed a response that the controller
+discarded. Both counters contribute to measured usage when present.
+An unmeasured call still prevents a complete cost comparison.
 Neither an allowed follow-up nor a search match proves a file was read.
 
 The `efficiency` entry measures a single trial. The comparison target is

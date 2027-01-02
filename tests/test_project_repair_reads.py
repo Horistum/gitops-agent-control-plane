@@ -79,6 +79,31 @@ class RepairReads(TestCase):
         self.assertEqual(engine.task["requested_files"], [])
         self.assertEqual(self.trial.observed.count("developer"), 2)
 
+    def test_final_tool_correction_cannot_request_repair_evidence(self):
+        from agent_runtime.contracts import response_schema
+        from test_codex_events import rejected_search
+
+        # Price the discarded call in addition to the normal return route.
+        settings = self.trial.project.configuration()
+        settings["policy"]["limits"]["model_calls"] += 1
+        atomic_json(self.trial.project.settings, settings)
+
+        def reject_once(payload):
+            retrieval = payload["retrieval"]
+            if retrieval.get("can_request_evidence") and not retrieval.get("final_correction"):
+                self.requested = ["record_contract.py#L1-L1"]
+                return rejected_search()
+            return self.answer(payload)
+
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=reject_once):
+            engine = self.begin(request=False)
+        corrected = self.peer.requests[-1]
+        self.assertTrue(corrected["retrieval"]["final_correction"])
+        self.assertEqual(corrected["retrieval"]["context_followups_remaining"], 0)
+        self.assertNotIn("can_request_evidence", corrected["retrieval"])
+        self.assertEqual(response_schema(corrected)["properties"]["requested_files"]["maxItems"], 0)
+        self.assertNotIn("repair_read", engine.task)
+
     def test_final_ready_proposal_with_evidence_request_cannot_advance(self):
         self.peer.block_on.clear()
 
@@ -98,6 +123,19 @@ class RepairReads(TestCase):
         self.assertEqual(state["task"]["resume_phase"], "developer")
         self.assertNotIn("repair_read", state["task"])
         self.assertEqual(self.trial.observed.count("developer"), 2)
+
+    def test_rejected_repair_read_cannot_buy_another_return(self):
+        from test_codex_events import rejected_search
+
+        engine = self.begin()
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=[rejected_search()]) as execute:
+            stopped = engine.tick()
+            self.assertEqual(execute.call_args.args[0]["retrieval"]["lookup_limit"], "repair_read")
+            self.assertEqual(stopped["diagnostic"]["code"], "PROVIDER_PROTOCOL_ERROR")
+            resumed = Controller.resume(self.root)
+            self.assertTrue(resumed.task["repair_read"]["consumed"])
+            self.assertEqual(resumed.tick()["status"], "BLOCKED_POLICY")
+            execute.assert_called_once()
 
     def test_return_preserves_frozen_proof_and_owner_gate(self):
         engine = self.begin()

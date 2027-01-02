@@ -80,6 +80,20 @@ class FreshDeveloper(unittest.TestCase):
                 return engine
         self.fail("Developer could not consult the chief")
 
+    def test_rejected_chief_guided_return_cannot_repeat_on_resume(self):
+        from test_codex_events import rejected_search
+
+        engine = self.consultation()
+        self.assertEqual(engine.tick()["phase"], "developer")
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=[rejected_search()]) as execute:
+            stopped = engine.tick()
+            self.assertEqual(execute.call_args.args[0]["retrieval"]["lookup_limit"], "chief")
+            self.assertEqual(stopped["diagnostic"]["code"], "PROVIDER_PROTOCOL_ERROR")
+            resumed = Controller.resume(self.root)
+            self.assertEqual(resumed.task["repairs"], 1)
+            self.assertEqual(resumed.tick()["status"], "BLOCKED_POLICY")
+            execute.assert_called_once()
+
     def test_ninth_call_evidence_stop_reaches_verified_candidate_without_restart(self):
         engine = self.consultation()
         initial = deepcopy(engine.state["approval_findings"])

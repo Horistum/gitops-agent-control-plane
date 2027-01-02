@@ -86,6 +86,8 @@ CASES = (
 ATTEMPT = {**CASES[1][0], "retrieval": {**CASES[1][0]["retrieval"],
                                       "codex_profile": PROJECT_PROFILE, "context_followups_remaining": 1}}
 TOOL = "fixture_not_available"
+DESIGN = {"phase": "test_design", "goal": "local-test-input",
+          "retrieval": {"codex_profile": PROJECT_PROFILE, "context_followups_remaining": 1}}
 
 
 def _prompt_bytes(body):
@@ -98,11 +100,17 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         index = self.server.requests
         self.server.requests += 1
         attempt = index - len(CASES)
-        if attempt in (0, 1):
-            payload, schema, proposal = ATTEMPT, CASES[1][1], CASES[1][2]
-            outputs = [item["type"] for item in body.get("input", [])
+        if 0 <= attempt < 2 * len(self.server.attempts):
+            payload, proposal, tool, expected = self.server.attempts[attempt // 2]
+            schema = response_schema(payload)
+            outputs = [item for item in body.get("input", [])
                        if item["type"] in ("function_call", "function_call_output")]
-            if body.get("tools") or outputs != (["function_call", "function_call_output"] if attempt else []):
+            types = ["function_call", "function_call_output"] if attempt % 2 else []
+            if (body.get("tools") or [item["type"] for item in outputs] != types
+                    or (outputs and expected is not None and (
+                        outputs[0].get("name") != tool or outputs[0].get("arguments") != "{}"
+                        or any(item.get("call_id") != "call_fixture" for item in outputs)
+                        or outputs[1].get("output") != expected))):
                 self.send_error(400)
                 return
         elif attempt < 0:
@@ -145,8 +153,8 @@ class ResponsesFixture(BaseHTTPRequestHandler):
                  "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 2}, "total_tokens": 18}
         message = {"type": "message", "id": "msg-test", "role": "assistant",
                    "content": [{"type": "output_text", "text": json.dumps(proposal)}]}
-        if attempt == 0:
-            message = {"type": "function_call", "name": TOOL, "call_id": "call_fixture",
+        if attempt >= 0 and attempt % 2 == 0:
+            message = {"type": "function_call", "name": tool, "call_id": "call_fixture",
                        "arguments": "{}", "status": "completed", "id": "fc_1"}
         for event in ({"type": "response.created", "response": {"id": "resp-test"}},
                       {"type": "response.output_item.done", "item": message},
@@ -155,10 +163,19 @@ class ResponsesFixture(BaseHTTPRequestHandler):
 
 
 def check_exec(adapter, server, version):
+    server.attempts = [(ATTEMPT, CASES[1][2], TOOL, None)]
+    if version == "0.180.0":
+        # A function_call is an unsupported payload for the native search
+        # handler. The CLI reports a lone start even though it aborted the call.
+        server.attempts = [(ATTEMPT, CASES[1][2], TOOL, "unsupported call: " + TOOL),
+                           (DESIGN, {**READY, "scenarios": []}, "tool_search", "aborted")]
+
     def local_run(argv, **kwargs):
         # Exercise the actual process, flags, stdin, schema, JSONL and output file.
         # Replace the provider before launching. Never fall back to hosted inference.
         args = list(argv)
+        if args == adapter.config["argv"] + ["--version"]:
+            return run(args, **kwargs)
         args[args.index('model_provider="openai"')] = 'model_provider="fixture"'
         settings = ['model_providers.fixture.name="Fixture"',
                     f'model_providers.fixture.base_url="http://127.0.0.1:{server.server_port}/v1"',
@@ -166,7 +183,16 @@ def check_exec(adapter, server, version):
                     "model_providers.fixture.stream_max_retries=0", "analytics.enabled=false",
                     "check_for_update_on_startup=false"]
         args[-1:-1] = [part for setting in settings for part in ("-c", setting)]
-        return run(args, **kwargs)
+        result = run(args, **kwargs)
+        if server.requests == len(CASES) + 4:
+            events = [json.loads(line) for line in result.stdout.splitlines()]
+            calls = [e for e in events if e.get("item", {}).get("type") == "tool_call"]
+            if (len(calls) != 1 or calls[0]["type"] != "item.started"
+                    or calls[0]["item"].get("tool") != "tool_search"
+                    or set(calls[0]["item"]) != {"id", "type", "tool"}
+                    or calls[0] != events[-2] or events[-1]["type"] != "turn.completed"):
+                raise SystemExit("Unexpected aborted search event sequence")
+        return result
 
     with patch("agent_runtime.reasoning.run", local_run):
         for payload, _, proposal in CASES[:-1]:
@@ -186,21 +212,22 @@ def check_exec(adapter, server, version):
             raise SystemExit("HTTP 429 did not stop the model call")
         if server.requests != len(CASES):
             raise SystemExit("Unexpected requests before the tool-attempt fixture")
-        value = adapter.execute(ATTEMPT)
-        if value.get("usage") != {"input_tokens": 26, "output_tokens": 10, "cached_input_tokens": 6}:
-            raise SystemExit("Cumulative usage from two responses must be recorded once")
-        if version == "0.180.0":
-            if (value.get("codex_item") != "tool_attempt" or not value.get("protocol_error")
-                    or "result" in value or TOOL in json.dumps(value)):
-                raise SystemExit("A reported tool attempt did not safely discard the proposal")
-        elif value.get("result") != CASES[1][2]:
-            # 0.153.4 does not expose this attempt in exec JSONL.
-            raise SystemExit("Legacy tool-attempt visibility changed")
+        for payload, proposal, tool, _ in server.attempts:
+            value = adapter.execute(payload)
+            if value.get("usage") != {"input_tokens": 26, "output_tokens": 10, "cached_input_tokens": 6}:
+                raise SystemExit("Cumulative usage from two responses must be recorded once")
+            if version == "0.180.0":
+                if (value.get("codex_item") != "tool_attempt" or not value.get("protocol_error")
+                        or "result" in value or tool in json.dumps(value)):
+                    raise SystemExit("A reported tool attempt did not safely discard the proposal")
+            elif value.get("result") != proposal:
+                # 0.153.4 does not expose this attempt in exec JSONL.
+                raise SystemExit("Legacy tool-attempt visibility changed")
     print(f"Loopback prompt bytes | default {server.original_size} | project {server.project_size}")
     if server.project_size >= server.original_size:
         raise SystemExit("Project role instructions did not reduce the direct CLI prompt")
-    if server.requests != len(CASES) + 2:
-        raise SystemExit("Expected exactly two local responses during the tool-attempt fixture")
+    if server.requests != len(CASES) + 2 * len(server.attempts):
+        raise SystemExit("Expected exactly two local responses per tool-attempt fixture")
 
 
 def main():

@@ -656,13 +656,22 @@ proposals remain input data. Each role still starts a fresh, read-only
 session with a strict output schema. Command adapters and worker sessions
 retain their own transport contracts.
 
-For direct project sessions the entire response is discarded if Codex
-reports a tool attempt. A single completed attempt for an unavailable tool
-with both input and output accounting may be corrected once per role and
-attempt. The discarded response remains charged. Execution events, repeated
-attempts or uncertain dispatch stop the run. Older CLIs may omit a rejected
-tool request from their event stream. Prefer the pinned 0.180.0 CLI for
-this diagnostic.
+For direct project sessions any reported tool attempt discards the entire
+proposal. A minimal completed attempt with both token counters allows one
+fresh call per role and attempt. Codex CLI 0.180.0 has a second observable
+case. It can reject a function-shaped tool search before dispatch and emit
+only a start event. Recovery requires the exact CLI version, a completed
+assistant message followed immediately by the minimal search start and
+terminal usage, and both matching rejection diagnostics. Raw tool names,
+arguments and diagnostics stay out of the receipt. An unexpected shape,
+a concrete effect, a repeated attempt or an uncertain outcome stops the run.
+Older CLIs can omit rejected tools from their event stream.
+
+The discarded response remains charged. Each replacement has a new effect
+identity and must fit the remaining call and token budgets, including
+capacity for later roles. A replacement for a final turn has zero retrieval
+follow-ups, even across a restart. One-shot evidence grants stay closed.
+No correction counts as test evidence, a review or an approval by itself.
 
 On the first turn, test design may receive one dependency named in the
 goal. The developer may receive two observed dependencies and neighboring

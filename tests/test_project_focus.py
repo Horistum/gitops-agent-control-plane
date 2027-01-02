@@ -223,6 +223,8 @@ class ProjectCodexProfile(unittest.TestCase):
                              envelope["output_schema"])
             self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
             for flag in ("--ignore-user-config", "--ignore-rules", "--ephemeral", "features.shell_tool=false",
+                         "features.hooks=false", "features.plugins=false", "features.apps=false",
+                         "features.code_mode_host=false", "mcp_servers={}", "features.browser_use=false",
                          "features.multi_agent=false", 'approval_policy="never"', 'web_search="disabled"'):
                 self.assertIn(flag, argv)
             raise StopIteration

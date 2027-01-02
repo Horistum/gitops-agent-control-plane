@@ -168,6 +168,13 @@ class Controller:
         rounds_left = limits["context_rounds"] - task.get("context_rounds", 0)
         if rounds_left <= 0:
             raise context_limit(task, limits, "Context/protocol round budget exhausted")
+        # A discarded final response can only be replaced on this exact next
+        # turn. Reprice the request below, but never reopen a closed lookup.
+        last = (task.get("feedback") or [{}])[-1]
+        correction = (last.get("kind") == "protocol" and last.get("phase") == phase
+                      and last.get("final_correction_turn") == task.get("turn", 0))
+        if correction:
+            rounds_left = 1
         required = task.get("context", [])
         project = is_project(self.state)
         quality = project and self.policy["project_workflow"].get("quality_control") == "v2"
@@ -251,6 +258,8 @@ class Controller:
             from .change_review import add_review_context
             from .prompts import project_profile
             payload["retrieval"].update(project_profile(self.policy))
+            if correction:
+                payload["retrieval"]["final_correction"] = True
             from .project_consult import can_consult
             if can_consult(self.policy, task, phase):
                 payload["retrieval"]["can_consult"] = True
@@ -299,13 +308,21 @@ class Controller:
         if result.get("protocol_error"):
             from .codex_events import enforce_item_policy
             from .prompts import PROJECT_PROFILE
-            enforce_item_policy(result, task, phase,
-                                project=project and payload["retrieval"].get("codex_profile") == PROJECT_PROFILE)
-            charge_round(task, "protocol")
-            task.setdefault("feedback", []).append({"phase": phase, "kind": "protocol", "detail": result["protocol_error"]})
+            correctable = enforce_item_policy(result, task, phase,
+                project=project and payload["retrieval"].get("codex_profile") == PROJECT_PROFILE)
+            final = final_plan or final_turn or payload["retrieval"].get("final_test_turn")
+            feedback = {"phase": phase, "kind": "protocol", "detail": result["protocol_error"]}
+            # A correction spends a new call, never a new evidence grant.
+            # There is no context round to spend on a final turn. The feedback
+            # marker persists across restart and prevents a second correction.
+            if correctable and final and payload["retrieval"].get("lookup_limit") not in {"repair_read", "chief"}:
+                feedback["final_correction_turn"] = task["turn"]
+            else:
+                charge_round(task, "protocol")
+            task.setdefault("feedback", []).append(feedback)
             exc = Closed(result["protocol_error"], code="PROVIDER_PROTOCOL_ERROR",
                          details={"validation": result.get("protocol_detail"), "provider": result.get("provider", {})})
-            if final_plan or final_turn or payload["retrieval"].get("final_test_turn"):
+            if final and "final_correction_turn" not in feedback:
                 raise exc
             self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="model", phase=phase)
             return None

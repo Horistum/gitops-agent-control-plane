@@ -394,7 +394,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
 
     from .project_repair_reads import attach, can_offer
     direct_read = phase == "developer" and attach(engine, payload)
-    if (phase == "developer" and not direct_read and can_offer(engine.policy, engine.task)
+    if (phase == "developer" and not direct_read and not retrieval.get("final_correction")
+            and can_offer(engine.policy, engine.task)
             and (not replay or pending["request"]["payload"]["retrieval"].get("can_request_evidence"))):
         retrieval["can_request_evidence"] = True
     if autonomous:

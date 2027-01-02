@@ -77,6 +77,11 @@ def checkout(source, product, base):
     repo.command("init", "--quiet", "--initial-branch=lab", "--template=")
     repo.command("-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
                  "fetch", "--no-tags", "--no-recurse-submodules", str(source.resolve(strict=True)), base)
+    # A local fetch can succeed without copying the shallow boundary. Walk
+    # the pinned ancestry now, before a private merge or any paid calls.
+    require(repo.text("rev-parse", "--is-shallow-repository") == "false"
+            and repo.command("rev-list", "--count", base, check=False).returncode == 0,
+            "The trial needs complete history. Use a local source with all ancestors of the product commit.")
     repo.command("checkout", "--quiet", "-B", "lab", base)
     require(repo.resolve("HEAD") == base and not repo.text("remote"), "Expected the isolated benchmark revision.")
 
@@ -230,7 +235,8 @@ def efficiency(report, turns):
     """Measure one session without crediting a cheap stop as a completed delivery."""
     fields = ("input_tokens", "output_tokens")
     complete = (report["calls"] > 0 and not report["unknown"] and len(turns) == report["calls"]
-                and all(row["status"] in {"recorded", "saved"} and all(k in row["usage"] for k in fields)
+                and all(row["status"] in {"recorded", "saved", "protocol_error"}
+                        and all(k in row["usage"] for k in fields)
                         for row in turns))
     measured = sum(row["usage"][k] for row in turns for k in fields) if complete else None
     reads = [r for r in turns if r["verdict"] == "need_context"]
@@ -247,7 +253,7 @@ def efficiency(report, turns):
 def record(session, results, outcome, service, failures, *, grant=None):
     from agent_runtime.project_context_report import context_report
     status, usage = service.status(), service.usage()
-    fields = ("role", "round", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
+    fields = ("role", "round", "status", "verdict", "source_bytes", "repeated_source_bytes", "lookup_limit",
               "lookup_reason", "followups_remaining", "requested_files", "requested_searches",
               "searches_with_hits", "secondary_matches", "omitted", "dropped")
     store = Store(service.root)

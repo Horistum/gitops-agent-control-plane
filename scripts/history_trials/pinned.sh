@@ -67,11 +67,12 @@ from pathlib import Path
 root = Path.cwd()
 sys.path[:0] = [str(root), str(root / "tests")]
 unittest.main(module=None)
-' test_history_trial_visibility test_project_visibility test_project_proof_capacity \
+' test_codex_events test_history_trial_visibility test_project_visibility test_project_proof_capacity \
   test_project_review_windows test_project_guard_coordination.ReviewBindings \
-  test_production_witnesses.WitnessContracts test_history_trial_progress.TrialEfficiency \
+  test_production_witnesses.WitnessContracts test_history_trial_progress.TrialEfficiency test_history_trial_progress.TrialCheckout \
   test_history_trial_ledger test_project_history_ledger test_project_repair_dependencies \
   test_project_repair_margin test_project_repair_reads test_project_test_preflight \
+  test_project_fresh_consult.FreshDeveloper.test_rejected_chief_guided_return_cannot_repeat_on_resume \
   test_project_evidence.IsolatedChecks.test_guard_lost_during_commit_creation_prevents_the_ref_update \
   test_candidate_receipts test_production_checks test_production_witnesses.WitnessDelivery \
   test_project_checks.ProjectChecks.test_two_repairs_same_criterion_reproduce_and_retain_both_proofs </dev/null
