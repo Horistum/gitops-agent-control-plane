@@ -369,9 +369,11 @@ looks up a disputed Python operation and its conditional reader in the
 candidate's own imports. These optional Git excerpts share a 12,000-byte
 allowance. This applies to failed owner checks and to later source repairs.
 
-If the final developer response identifies missing evidence with exact
-`path.py#L10-L40` locations, the controller can return the same charged
-correction directly to the developer once per attempt. It checks the
+When the controller offers `can_request_evidence`, a blocked developer on the
+final turn can list exact `path.py#L10-L40` locations in `requested_files`.
+Citations in prose cannot trigger a read. A ready proposal must leave this
+list empty. If only evidence is missing, the controller can return the same
+charged correction directly to the developer once per attempt. It checks the
 blocked receipt, candidate, scope, frozen evidence and actual Git lines.
 Only up to three distinct read-only sibling modules and 24,000 bytes
 qualify. At least one range must add evidence. The return is an ordinary
@@ -855,6 +857,16 @@ and provider availability may still limit progress.
 
 ### Check the evidence and decide
 
+Publication, approval and the final write reopen the original verification
+and review receipts. The controller checks the consumed output hashes,
+run, policy, attempt and revision, including earlier failing reproductions
+for frozen corrections. A summary or another review cannot replace a receipt.
+If approval fails because a receipt is missing, restore the original evidence
+and review again. If a write pauses, restore the original file before
+`agentctl continue` and check `agentctl status`. Use `agentctl resume` when
+running in the foreground. An interrupted merge is reconciled first. An
+already completed write is never repeated to recreate missing evidence.
+
 The tester and reviewers receive the changes to existing files. Large diffs
 are explicitly marked as samples of removed lines. Inspect the complete patch
 with `agentctl diff`. A planning scope with multiple files including existing
@@ -1081,7 +1093,11 @@ agentctl history --usage --json
 
 Repeat `--status` for a union of exact values. Duplicate filters never
 duplicate a run. History filters before limiting, newest update first,
-then ascending run ID. Without `--usage`, the private JSON array includes only `run_id`, `updated_at`,
+then ascending run ID. Both views compare timestamp instants in UTC and
+treat timestamps without an offset as UTC. Output retains the original
+timestamp spelling. Unrecognized date strings sort after valid timestamps
+in descending lexical order. Usage rejects such a row if selected.
+Without `--usage`, the private JSON array includes only `run_id`, `updated_at`,
 `status` and the full `objective`. Text previews use the first 160 characters.
 Add `--run-id ID` to `status`, `usage`, `context`,
 `diff` or `export` to select an earlier run. The state directory defaults to
@@ -1102,7 +1118,9 @@ Uncertain calls or incomplete observations mark totals as partial. An
 unsent call alone does not. A legacy unsent intent without a request
 counts even with a token budget. History validates the ledger and leaves
 the role unattributed when the intent precedes reservation. A supplied
-request in consumed metadata must match its durable identity. Standalone
+request in consumed metadata must match its durable identity. An unresolved
+request must agree with the token reservation's role. Only open intents
+can have a durable receipt awaiting settlement. Standalone
 `usage` retains its existing role requirements.
 Invalid selected evidence causes exit 2 with
 empty stdout and a generic message, without disclosing private records.

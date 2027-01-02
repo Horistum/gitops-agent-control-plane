@@ -9,7 +9,7 @@ from .contracts import criteria
 from .paths import edit_scope, is_critical, may_write
 from .io import Closed, ExternalPending
 from .verification import ObservationRejected
-from . import project_checks, project_evidence, project_repairs
+from . import candidate_receipts, project_checks, project_evidence, project_repairs
 from .roles import repair
 from .workflow import require_evidence, transition
 from .authorization import approval_findings, work_gate
@@ -124,7 +124,8 @@ def _reproduce(engine, tests, unfixed):
         # Keep this observation provisional while checking the enlarged suite
         # on the original project. Neither observation authorizes approval.
         task["supplement"]["proof"] = dict(unfixed_head=unfixed, test_hash=tests["hash"],
-                                           failed=sorted(failed), receipt=fingerprint(receipt))
+                                           failed=sorted(failed), receipt=fingerprint(receipt),
+                                           attempt=task["attempt"], effect_id=engine.store.last_effect_id)
         return
     task["head"] = task["production_head"]
     task.pop("proposed_tests")
@@ -212,6 +213,7 @@ def verification_step(engine):
                 project_evidence.retain(task, tests)
             task.pop("supplement")
         task["frozen_tests"] = tests
+        candidate_receipts.remember(engine, phase)
         task["independent_baseline"] = receipt
         engine.advance()
         return
@@ -224,6 +226,7 @@ def verification_step(engine):
             engine.hold("Original product baseline failed; no model implementation can repair undeclared work", verification_receipt=receipt)
             return
         require_retained(engine, task["base"], receipt)
+        candidate_receipts.remember(engine, phase)
         task["baseline"] = receipt
         transition(engine, {"kind": "verification", "passed": True})
         if task.get("saved_candidate"):
@@ -235,6 +238,7 @@ def verification_step(engine):
         from .production_checks import assess
         require_retained(engine, task["head"], receipt)
         if assess(engine, receipt):
+            candidate_receipts.remember(engine, phase)
             engine.advance()
         return
     if not receipt["passed"] or not preserved(task, receipt):
@@ -250,6 +254,7 @@ def verification_step(engine):
             raise Closed("Frozen independent tests changed")
         results, evidence = observations(engine, receipt, "candidate")
         task["acceptance"] = evidence
+        candidate_receipts.remember(engine, phase)
         task["candidate_evidence"] = receipt
         task["obligations"] = evaluate_obligations(criteria(engine.item()), results, stage="candidate")
         if not task["obligations"]["passed"]:
@@ -260,7 +265,8 @@ def verification_step(engine):
     engine.advance()
 
 
-def candidate_gate(engine):
+def require_candidate(engine):
+    """Read-only gate shared by publication, owner approval and new merges."""
     task = engine.task
     receipt = task.get("candidate_evidence", {})
     require_revision_identity({"head": task["head"], "base": task["base"]}, receipt)
@@ -289,6 +295,20 @@ def candidate_gate(engine):
                 raise Closed("Reviewed test bindings differ from the observed candidate.")
             project_evidence.require(engine)
     require_evidence(engine)
+    candidate_receipts.require(engine)
+
+
+def require_merge_evidence(engine):
+    """Use the same current evidence for owner consent and a new merge write."""
+    require_candidate(engine)
+    if needs_integration(engine):
+        require_integration(engine)
+    require_evidence(engine, "integration")
+
+
+def candidate_gate(engine):
+    require_candidate(engine)
+    task = engine.task
     current = engine.repo.remote_base() if engine.github else engine.repo.resolve(engine.policy["base_branch"])
     if current != task["base"] or task.get("base_refresh"):
         refresh_base(engine, current)
@@ -366,6 +386,7 @@ def lifecycle_step(engine):
                 integration = engine.repo.fetch_merge(pull["merge_commit_sha"])
                 require_merge_identity(task["base"], task["head"], engine.repo.parents(integration))
                 task["integration_evidence"] = observe(engine, "integration", integration, external=True)
+                candidate_receipts.remember(engine, "integration")
                 if task["integration_evidence"]["passed"]:
                     require_retained(engine, integration, task["integration_evidence"])
                 if not task["integration_evidence"]["passed"] or not preserved(task, task["integration_evidence"]):
@@ -405,24 +426,30 @@ def lifecycle_step(engine):
             engine.hold(reason, kind="NEEDS_DECISION", approvable=True)
             return
         intent = {"base": task["base"], "head": task["head"], "approval": task.get("approval")}
+        def before_write():
+            # A pending merge may have finished, or stopped before its first
+            # write. Reopen proof only for writes, never to read back a result.
+            require_merge_evidence(engine)
+
         if engine.github:
             intent["pr"] = task["pr"]["number"]
             prepared = None
 
             def prepare():
                 nonlocal prepared
-                prepared = engine.github.prepare_merge(intent["pr"], intent["base"], intent["head"], fresh=True)
+                prepared = engine.github.prepare_merge(intent["pr"], intent["base"], intent["head"],
+                                                       fresh=True, before_write=before_write)
 
             def perform(_):
                 # Only a new intent was prepared. An unresolved intent must
                 # observe the PR again before any write. Replays use neither.
                 return {"sha": prepared() if prepared else engine.github.merge(
-                    intent["pr"], intent["base"], intent["head"])}
+                    intent["pr"], intent["base"], intent["head"], before_write=before_write)}
 
             result = engine.store.effect("merge", intent, perform, prepare=prepare)
         else:
             result = engine.store.effect("merge", intent, lambda identity: {
-                "sha": engine.repo.merge_local(task["base"], task["head"], identity)})
+                "sha": engine.repo.merge_local(task["base"], task["head"], identity, before_write=before_write)})
         task["merge_sha"] = result["sha"]
         merged = engine.repo.fetch_merge(result["sha"]) if engine.github else result["sha"]
         require_merge_identity(task["base"], task["head"], engine.repo.parents(merged))

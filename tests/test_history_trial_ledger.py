@@ -2,25 +2,17 @@
 import test_history_trial_visibility as peer
 
 
-# The peer sees only synthetic one-intent snapshots in the budgeted case.
-# Check the original ledger before projecting unsent counts. No inferred phase.
+# The peer uses the real ledger projection, including mixed settled and unsent calls.
 CLI = peer.CLI.replace("report = usage_report(store)", "report = inspect(store)") + '''
-from .token_budget import TokenBudget
+from control_plane_core import fingerprint
 
 
 def inspect(store):
     state = store.state
     for key, entry in state["receipts"].items():
-        if "request" in entry and entry["request"] != store.read_receipt(key)["request"]:
+        if "request" in entry and fingerprint(entry["request"]) != key:
             raise Closed("metadata")
-    if "limits" in state["policy"]:
-        intent = state.get("pending") or state["abandoned_effects"][0]
-        if "request" not in intent:
-            TokenBudget.for_run(store.root, state).check_run(state)
-            assert intent["dispatch_state"] == "not_started" and state["model_calls"] == 1
-            return dict(reserved_calls=1, recorded_calls=0, unknown_outcomes=0, not_dispatched=1,
-                        token_observations=dict(input_tokens=0, output_tokens=0))
-    return usage_report(store)
+    return usage_report(store, history=True)
 '''
 
 
@@ -29,9 +21,14 @@ class LedgerChecks(peer.CliPeer):
         name = "test_budgeted_unsent"
         self.assertIn(name, self.driver.witnesses)
         self.check(name, CLI, 0)
-        self.check(name, CLI.replace('if "request" not in intent:', 'if False:'), 1)
-        for bypass in ("pass", "TokenBudget.for_run(store.root, state).report()"):
-            self.check(name, CLI.replace('TokenBudget.for_run(store.root, state).check_run(state)', bypass), 1)
+        self.check(name, CLI.replace('history=True', 'history=False'), 1)
+        self.check(name, CLI.replace('state = store.state', 'state = store.state; state["policy"].pop("limits")'), 1)
+        mixed = CLI.replace('return usage_report(store, history=True)', '''
+    report = usage_report(store, history=True)
+    if report["not_dispatched"]:
+        report["recorded_calls"] = 0
+    return report''')
+        self.check(name, mixed, 1)
 
     def test_consumed_metadata_checks_both_kinds_and_checks_identity_after_shape(self):
         name = "test_consumed_requests"
@@ -43,3 +40,8 @@ class LedgerChecks(peer.CliPeer):
             condition = f'entry["kind"] == "{kind}" and isinstance(entry["request"], dict)'
             broken = CLI.replace('raise Closed("metadata")', f'if not ({condition}): raise Closed("metadata")')
             self.check(name, broken, 1)
+            # JSON false equals integer zero under Python dictionary equality.
+            loose = CLI.replace('fingerprint(entry["request"]) != key',
+                                f'(entry["request"] != store.read_receipt(key)["request"] '
+                                f'if entry["kind"] == "{kind}" else fingerprint(entry["request"]) != key)')
+            self.check(name, loose, 1)

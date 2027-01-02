@@ -171,10 +171,25 @@ def _scenarios(state, roles, overhead, output, estimate, budget):
 def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
     """Quote alternative paths, never sum the review plan and full recovery."""
     from .project_review_plan import plan
+    if not budget or not rows:
+        return ""
     costs = [(r.role, r.base) for r in rows]
     current = _next_request(state, replacement, 0) is not None
     estimate = plan(state, budget, costs, current=current)
-    if not estimate:
+    # High-risk work cannot use the joint two-review shortcut. A separate
+    # proof transfer may still be available through *all* mandatory reviews.
+    proof = None
+    delivery = estimate.delivery if estimate else None
+    if (state.get("task") or {}).get("frozen_tests") and costs[0][0] in {"tester", *REVIEW_ROLES}:
+        if not current:
+            role, floor = costs[0]
+            costs[0] = role, observed_cost(role, floor, budget["by_role"])
+        room = capacity(state, budget, costs)
+        if room and room.proof_plan:
+            proof = room.proof_plan
+            if delivery is None:
+                delivery = sum(price for _, price in costs) + room.delivery_margin
+    if delivery is None:
         return ""
     calls = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
 
@@ -189,28 +204,23 @@ def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
             text += " role limits " + ", ".join(route.short_roles)
         return text
 
-    text = f"one pass ~{estimate.delivery}"
-    if estimate.delivery > budget["remaining"]:
-        text += f" short ~{estimate.delivery - budget['remaining']} tokens"
-    if (state.get("task") or {}).get("test_repairs"):
-        # The next dispatch has no known quote when displaying a live forecast.
-        # Apply its measured rate too. Never discount the ledger's actual quote.
-        if not current:
-            role, floor = costs[0]
-            costs[0] = role, observed_cost(role, floor, budget["by_role"])
-        room = capacity(state, budget, costs)
-        if room and room.proof_plan:
-            route = room.proof_plan
-            text += alternative("with chief test transfer and fresh reviews", route.tokens, route)
-            if brief:
-                return text
+    text = f"one pass ~{delivery}"
+    if delivery > budget["remaining"]:
+        text += f" short ~{delivery - budget['remaining']} tokens"
+    if proof:
+        text += alternative("with chief test transfer and fresh reviews", proof.tokens, proof)
+        if brief or not estimate:
+            return text
     if estimate.evidence_retry:
         text += alternative("with production repair and evidence retry", estimate.evidence_retry.tokens,
                             estimate.evidence_retry)
         if brief:
             return text
+    if estimate.chief_retry:
         text += alternative("with production repair and chief-guided return", estimate.chief_retry.tokens,
                             estimate.chief_retry)
+        if brief:
+            return text
     if estimate.repair:
         text += alternative("with production repair", estimate.repair.tokens, estimate.repair)
         if brief:

@@ -1,5 +1,5 @@
 """Public history projection of validated, read-only usage observations."""
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import re
 
@@ -18,6 +18,25 @@ STATUSES = frozenset({"RUNNING", "WAITING_EXTERNAL", "NEEDS_DECISION", "BLOCKED_
 STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}"
                    r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?")
 COUNTS = ("reserved_calls", "recorded_calls", "unknown_outcomes", "not_dispatched")
+
+
+def _instant(stamp):
+    if not isinstance(stamp, str) or not STAMP.fullmatch(stamp):
+        return None
+    try:
+        instant = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    # Comparing aware datetimes avoids overflow at the year 1/9999 boundaries.
+    return instant if instant.tzinfo else instant.replace(tzinfo=timezone.utc)
+
+
+def history_time_key(stamp):
+    """Compare instants in UTC without changing stored or printed timestamps."""
+    # Keep opaque legacy values in their original lexical order after dates.
+    # Strict usage metadata checks still apply if a row is selected.
+    instant = _instant(stamp)
+    return (False, stamp) if instant is None else (True, instant)
 
 
 def reported(report):
@@ -59,9 +78,8 @@ class _HistoryEvidence:
 def history_row(store):
     state = store.state
     stamp = state["updated_at"]
-    if state["status"] not in STATUSES or not isinstance(stamp, str) or not STAMP.fullmatch(stamp):
+    if state["status"] not in STATUSES or _instant(stamp) is None:
         raise Closed("Invalid history metadata.")
-    datetime.fromisoformat(stamp.replace("Z", "+00:00"))
     # Store.read_receipt binds the durable request to the same identity.
     # Compare canonical fingerprints, since Python considers False equal to 0.
     for identity, entry in state.get("receipts", {}).items():

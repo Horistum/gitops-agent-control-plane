@@ -131,7 +131,10 @@ def response_schema(payload):
         # A final review must still be able to require a repair or replan.
         fields["verdict"] = enum("ready", "blocked") if final else enum("ready", "fix", "replan", "blocked")
         for key in ("requested_files", "requested_searches", "requested_facts"):
-            fields[key] = dict(fields[key], maxItems=0)
+            # A blocked correction can refer specific missing evidence for one
+            # controller decision. This never reopens ordinary retrieval.
+            allow = phase == "developer" and key == "requested_files" and retrieval.get("can_request_evidence")
+            fields[key] = dict(fields[key], maxItems=3 if allow else 0)
     return obj(fields)
 
 

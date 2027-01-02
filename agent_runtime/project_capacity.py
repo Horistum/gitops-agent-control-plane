@@ -67,36 +67,40 @@ def advice_size(state, task, role):
 
 
 def _proof_work(state, roles):
-    """Look ahead to one authorized transfer at the end of a test repair sequence.
+    """Price a final ordinary test repair and, independently, a possible transfer.
 
     Existing tests stay frozen. Count an active supplement against the path
     allowance and in the delivery tail, not as another hypothetical correction.
-    A new head, a distinct finding and chief permission are still required.
+    A transfer still requires a new head, a distinct finding and chief permission.
     """
     policy, task = state["policy"], state.get("task") or {}
     frozen = task.get("frozen_tests")
     if (not project_repairs.autonomous(policy) or not project_repairs.coordinated(policy)
-            or not task.get("test_repairs") or not frozen or task.get("coverage_review")
+            or not project_repairs.separate(policy) or not frozen or task.get("coverage_review")
+            or task.get("revision_hunks") or task.get("merge_sha")
             or roles[0][0] not in {"tester", *REVIEW_ROLES} or roles[-1][0] not in REVIEW_ROLES):
         return None
-    left = project_repairs.remaining(policy, task, "tester")
     occupied = len(frozen.get("edits", ())) + bool(task.get("supplement"))
-    if left > 1 or occupied + left >= len(policy["test_paths"]):
+    free = len(policy["test_paths"]) - occupied
+    if free <= 0:
         return None
-    projected = dict(task, test_repairs=task["test_repairs"] + left, supplement=None)
+    left = min(free, project_repairs.remaining(policy, task, "tester"))
+    if left > 1:
+        return None
+    projected = dict(task, test_repairs=task.get("test_repairs", 0) + left, supplement=None)
     projected.pop("risk_gate_return", None)  # A repair invalidates any previous risk shortcut.
-    if not project_repairs.may_exchange(policy, projected):
-        return None
     amended = repair_state(state, projected, production=False)
     if amended is None:
         return None
     returns = ["tester", *downstream_roles(amended, "tester")]
     # Use the last consultation-eligible review. Never price a repeated
     # chief decision on the exact same candidate as if it were possible.
-    eligible = returns if left else [role for role, _ in roles]
-    advice = next((offer for role in reversed(eligible) if role in REVIEW_ROLES
-                   and (offer := advice_size(state, projected, role))), None)
-    if not advice:
+    advice = None
+    if free > left and project_repairs.may_exchange(policy, projected):
+        eligible = returns if left else [role for role, _ in roles]
+        advice = next((offer for role in reversed(eligible) if role in REVIEW_ROLES
+                       and (offer := advice_size(state, projected, role))), None)
+    if not left and not advice:
         return None
     work = [(role, len(canonical(reserve_request(amended, role)))) for role in returns]
     return left, work, advice
@@ -340,6 +344,8 @@ def _protect_proof(window, proof, roles, planned, calls, remaining, caps, quote)
         # If the transfer cannot fit, still protect the last ordinary test
         # correction through acceptance. The production window alone stops
         # at the first review and may never account for a second acceptance.
+        if exchange and not referral:
+            continue
         cycles = left + int(exchange)
         if not cycles:
             break

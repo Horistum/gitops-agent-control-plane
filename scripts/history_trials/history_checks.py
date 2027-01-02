@@ -21,7 +21,7 @@ FIELDS = ("reserved_calls", "recorded_calls", "unknown_outcomes", "not_dispatche
 DIAGNOSTICS = {
     "test_selected_receipts_and_binding": "Select before reading receipts. Check IDs and totals.",
     "test_verify_payload": "Consumed verify requires object payload.",
-    "test_consumed_requests": "Check supplied consumed model/verify requests against receipts.",
+    "test_consumed_requests": "Match consumed model/verify requests by fingerprint, including false vs 0.",
     "test_partial": "Show - and partial for unknown/no counters on row and Total.",
     "test_not_started": "Requestless not_started is unsent.",
     "test_budgeted_unsent": "Check usage_report and TokenBudget.observed. Requestless not_started is unsent. Validate ledger.",
@@ -251,7 +251,7 @@ class HistoryChecks(unittest.TestCase):
         for entry in run["receipts"].values():
             # Keep the original file, identity, kind, output hash and counts.
             request = entry["request"]
-            for bad in (None, [MARKER], dict(request, turn=1)):
+            for bad in (None, [MARKER], dict(request, turn=1), dict(request, turn=False)):
                 entry["request"] = bad
                 self.save(run)
                 self.reject()
@@ -283,6 +283,14 @@ class HistoryChecks(unittest.TestCase):
         """A not_started snapshot may precede, hold or have released its reservation."""
         settings = dict(total=50000, limits={}, output_reserve=2000, overhead=100)
         ledgers, runs = {}, []
+
+        def reserve(key, status, usage):
+            # The reservation binds the provider input, not the effect envelope.
+            provider_input = dict(effect_id=key, phase="tester")
+            return dict(role="tester", request_hash=fingerprint(provider_input),
+                        size=len(canonical(provider_input)), status=status,
+                        output_reserve=settings["output_reserve"], usage=usage)
+
         for field in ("pending", "abandoned_effects"):
             for status in (None, "pending", "not_dispatched"):
                 run = self.add("abcdef"[len(runs)], 6 - len(runs), "RUNNING")
@@ -294,12 +302,7 @@ class HistoryChecks(unittest.TestCase):
                 run[field] = intent if field == "pending" else [intent]
                 document = dict(schema=1, policy=dict(settings, scope=run["run_id"]), entries={})
                 if status:
-                    # The reservation binds the provider input, not the effect envelope.
-                    provider_input = dict(effect_id=key, phase="tester")
-                    document["entries"][key] = dict(
-                        role="tester", request_hash=fingerprint(provider_input),
-                        size=len(canonical(provider_input)), status=status,
-                        output_reserve=settings["output_reserve"], usage={})
+                    document["entries"][key] = reserve(key, status, {})
                 document["checksum"] = fingerprint(document)
                 path = self.runs / run["run_id"] / "token-budget.json"
                 ledgers[path] = canonical(document) + b"\n"
@@ -313,6 +316,23 @@ class HistoryChecks(unittest.TestCase):
                 self.save(run)
             self.check([(run, counts) for run, _ in runs], metrics(6, 0, 0, 6, None))
             self.assertEqual({p: p.read_bytes() for p in ledgers}, ledgers)
+
+        # A requestless unsent reservation must not suppress a settled call.
+        mixed, _ = runs[1]
+        usage = dict(input_tokens=2, output_tokens=3)
+        request = dict(kind="model", run_id=mixed["run_id"], payload=dict(phase="tester"), turn=1)
+        key = self.consume(mixed, request, dict(usage=usage))
+        path = self.runs / mixed["run_id"] / "token-budget.json"
+        document = json.loads(ledgers[path])
+        del document["checksum"]
+        document["entries"][key] = reserve(key, "recorded", usage)
+        document["checksum"] = fingerprint(document)
+        ledgers[path] = canonical(document) + b"\n"
+        path.write_bytes(ledgers[path])
+        self.save(mixed, model_calls=2)
+        self.check([(run, metrics(2, 1, 0, 1, 5) if run is mixed else counts) for run, _ in runs],
+                   metrics(7, 1, 0, 6, 5))
+        self.assertEqual({p: p.read_bytes() for p in ledgers}, ledgers)
         # A legacy projection must still open and validate the original ledger.
         for path in (next(iter(ledgers)), next(reversed(ledgers))):
             bad = json.loads(ledgers[path])

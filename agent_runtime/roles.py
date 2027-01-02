@@ -185,6 +185,8 @@ def role_step(engine):
     if not planning and not work_gate(engine):
         return
     if phase in REVIEW_ROLES:
+        from .candidate_receipts import remember
+        remember(engine, phase)
         if guarded:
             if not project_checks.reviewed(task, output):
                 raise Closed("Independent review must assess every generated probe exactly once.")

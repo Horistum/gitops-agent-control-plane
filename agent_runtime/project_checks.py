@@ -584,9 +584,13 @@ def _check_methods(tree, prefix, bindings):
                     or isinstance(n, ast.Pass) or isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))
                or getattr(n, "name", None) == "id" for n in cls.body):
             continue
-        for node in cls.body:
-            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test"):
-                continue
+        # Match TestLoader.loadTestsFromTestCase for a plain TestCase. A
+        # runTest method is discovered only when no test-prefixed method exists.
+        methods = [node for node in cls.body if isinstance(node, ast.FunctionDef)]
+        tests = [node for node in methods if node.name.startswith("test")]
+        if not tests:
+            tests = [node for node in methods if node.name == "runTest"]
+        for node in tests:
             identity = f"{prefix}{cls.name}:{node.name}"
             if identity in seen:
                 raise Closed(f"Duplicate independent method declaration at line {node.lineno}.")

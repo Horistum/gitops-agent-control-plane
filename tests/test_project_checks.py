@@ -300,6 +300,15 @@ class ProjectChecks(unittest.TestCase):
             with self.assertRaises(Closed):
                 checks.check_observations(corrupt, state["goal"]["items"][0]["acceptance"],
                                           task["candidate_evidence"], policy=policy)
+        # The second proof cannot replace the first reproduction receipt.
+        path = self.project.root() / "receipts" / (proofs[0]["effect_id"] + ".json")
+        backup = path.with_suffix(".offline")
+        path.rename(backup)
+        try:
+            self.invoke("approve", answer="approve", expected=2)
+            self.assertEqual(self.state(), state)
+        finally:
+            backup.rename(path)
         self.invoke("approve", answer="approve")
         self.invoke("resume")
         self.assertEqual(self.state()["status"], "COMPLETED")

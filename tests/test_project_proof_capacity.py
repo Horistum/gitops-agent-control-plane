@@ -8,8 +8,8 @@ from unittest.mock import patch
 from agent_runtime.contracts import response_schema
 from agent_runtime.project_capacity import capacity
 from agent_runtime.project_checks import request_extension
-from agent_runtime.project_context import downstream_roles
-from agent_runtime.project_forecast import print_remaining_forecast, progress_estimate, status_forecast
+from agent_runtime.project_context import downstream_roles, reserve_request
+from agent_runtime.project_forecast import print_remaining_forecast, progress_estimate, remaining_roles, status_forecast
 import test_project_autonomous as delivery
 
 
@@ -108,6 +108,31 @@ class ProofCapacity(TestCase):
         with patch.dict(self.policy, test_paths=self.policy["test_paths"][:3]):
             self.assertIsNone(self.room().proof_plan)
 
+    def test_last_test_path_still_protects_the_tester_and_both_new_opinions(self):
+        self.task.update(phase="architect_accept", repairs=1)
+        self.roles = self.roles[-1:]
+        self.policy["limits"]["repairs"] = 3
+        self.state["model_calls"] = self.policy["limits"]["model_calls"] - 4
+        self.budget.update(remaining=400000, charged=50000, limit=450000)
+        self.edits.append(dict(path=self.policy["test_paths"][3], content="# supplement\n"))
+        self.assertEqual(len(self.policy["test_paths"]) - len(self.edits), 1)
+        before = deepcopy(self.state)
+        room = self.room()
+        self.assertIsNone(room.proof_plan)  # No spare module for an exchange.
+        self.assertEqual((room.protected_calls, room.optional_calls), (3, 0))
+        with patch.object(self.trial.ledger, "report", return_value=self.budget):
+            payload = self.trial.view("architect_accept")
+        self.assertEqual(payload["retrieval"]["context_followups_remaining"], 0)
+        self.assertEqual(self.state, before)
+        with patch.dict(self.policy["project_workflow"], architect_consultation=None):
+            self.assertEqual(self.room().protected_calls, 3)
+        with patch.dict(self.task):
+            self.task.pop("test_repairs")
+            self.assertEqual(self.room().protected_calls, 3)
+            self.assertIsNone(self.room().proof_plan)
+        with patch.dict(self.policy, test_paths=self.policy["test_paths"][:-1]):
+            self.assertEqual(self.room().protected_calls, 0)
+
     def test_eligibility_limits_and_call_only_ledger(self):
         for changes in (dict(proof_reserve_used=True), dict(repairs=2), dict(merge_sha="x"),
                         dict(revision_hunks=["pinned"]), dict(test_repairs=0),
@@ -133,10 +158,22 @@ class ProofCapacity(TestCase):
         self.state.update(model_calls=18)
         plan = self.room().proof_plan
         self.assertEqual((plan.calls, plan.short_calls), (5, 3))
-        with patch.dict(self.task, risk="high"):
+        with patch.dict(self.task, risk="high"), patch.dict(self.policy, risk_ceiling="high"), \
+                patch.dict(self.state["goal"], risk_ceiling="high"), patch.dict(self.state, model_calls=16):
             roles = downstream_roles(self.state, "tester")
             self.assertGreater(len(roles), 2)
-            self.assertEqual(self.room().proof_plan.calls, 3 + len(roles))
+            prices = [(role, self.trial.ledger.estimate(reserve_request(self.state, role)))
+                      for role in remaining_roles(self.state)]
+            plan = capacity(self.state, self.budget, prices).proof_plan
+            self.assertEqual((plan.calls, plan.short_calls), (7, 3))
+            with redirect_stdout(StringIO()) as high:
+                print_remaining_forecast(self.state, self.budget, None)
+            for text in (progress_estimate(self.state, self.budget), str(status_forecast(self.state, self.budget)),
+                         high.getvalue()):
+                self.assertIn("with chief test transfer and fresh reviews", text)
+                self.assertIn(f"({plan.calls} calls)", text)
+                self.assertIn("short 3 calls", text)
+                self.assertNotIn("joint review", text)
         before = deepcopy(self.state)
         with redirect_stdout(StringIO()) as out:
             print_remaining_forecast(self.state, self.budget, None)

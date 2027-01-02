@@ -324,6 +324,10 @@ class Controller:
             if payload["retrieval"].get("final_test_turn"):
                 raise context_limit(task, limits, "The final test turn cannot request more context")
         validate_instance(output, response_schema(payload))
+        if (phase == "developer" and final_turn and payload["retrieval"].get("can_request_evidence")
+                and output["requested_files"] and output["verdict"] != "blocked"):
+            raise Closed("Only a blocked correction can request evidence on its final turn.",
+                         code="PROVIDER_PROTOCOL_ERROR")
         if phase == "discovery":
             task["last_result"] = {key: output[key] for key in ("verdict", "summary", "selected_item")}
         memory[phase] = context_checkpoint(previous, revision=revision, phase=phase,
@@ -411,11 +415,10 @@ class Controller:
                 return self.summary()
             if self.policy.get("project_workflow", {}).get("production_checks"):
                 from .production_checks import require_driver
+                from .project_driver import needs_driver
                 # A non-delegated trial may finish via the ordinary CLI after
                 # explicit approval. No development or verification can be skipped.
-                finishing = ((self.task or {}).get("phase") in {"merge", "postmerge", "done"}
-                             or (not self.task and len(self.state["completed"]) == len(self.goal["items"])))
-                if not finishing or self.production_checks is not None:
+                if needs_driver(self.state) or self.production_checks is not None:
                     require_driver(self.policy, self.production_checks)
             self.store.require_token_budget()
             if "tokens" in self.policy["limits"]:
@@ -463,7 +466,14 @@ class Controller:
                 self.hold(str(exc), exc=exc, phase=phase,
                           verification_receipt=exc.details if phase in PHASES and not self.state["pending"] else None)
             except (Closed, CoreError, SchemaValidationError, ValueError) as exc:
-                self.hold(str(exc), kind="BLOCKED_POLICY", exc=exc, phase=phase)
+                if (phase in {"publish", "ci", "merge"} and isinstance(exc, Closed)
+                        and exc.code == "RECEIPT_MISSING" and not self.state.get("owner_intent")):
+                    # Restore the original file and continue at the same gate.
+                    # Never redispatch model work or discard a pending merge.
+                    self.state.update(paused=True, reason=safe_text(exc))
+                    self.state["diagnostic"] = record(self.root, self.state, exc=exc, operation="tick", phase=phase)
+                else:
+                    self.hold(str(exc), kind="BLOCKED_POLICY", exc=exc, phase=phase)
             except Exception as exc:
                 # Unknown bugs must be diagnosable and stop further effects.
                 # BaseException crash/termination signals retain their semantics.

@@ -84,6 +84,9 @@ class ProductionMargin(TestCase):
             self.assertIsNone(self.route().chief_retry)
         with patch.dict(self.policy["project_workflow"], architect_consultation=None):
             self.assertIsNone(self.route().evidence_retry)
+        with patch.dict(self.task, consultations=[dict(role="developer", head=self.task["head"])]):
+            self.assertIsNone(self.route().evidence_retry)
+            self.assertIsNone(self.route().chief_retry)
 
     def test_active_repair_quotes_only_one_developer_return_even_on_last_test_slot(self):
         self.state["model_calls"] = 11
@@ -113,3 +116,34 @@ class ProductionMargin(TestCase):
             self.assertIsNone(route.evidence_retry)
             self.assertIsNone(route.chief_retry)
             self.assertNotIn("evidence retry", progress_estimate(self.state, self.budget))
+
+    def test_consumed_read_on_a_prior_head_leaves_only_the_chief_return(self):
+        self.task.update(frozen_tests=self.suite.frozen, repairs=2, feedback=[
+            dict(phase="architect_accept", kind="coverage", repair_counter="repairs",
+                 repair_target="developer", head=self.task["head"])])
+        request_extension(self.policy, self.task, "Verify corrected field", ["AC-1"])
+        self.task["supplement"]["unfixed_head"] = self.task["head"]
+        self.task["repair_read"] = dict(head="1" * 40, consumed=True)
+        self.state["model_calls"] = self.policy["limits"]["model_calls"] - 5
+        route = self.route()
+        self.assertIsNone(route.evidence_retry)
+        self.assertEqual(route.chief_retry.calls, 6)
+        for text in (progress_estimate(self.state, self.budget), str(status_forecast(self.state, self.budget))):
+            self.assertNotIn("evidence retry", text)
+            self.assertIn("chief-guided return", text)
+            self.assertIn("short 1 call", text)
+
+    def test_last_early_correction_can_read_without_another_chief_call(self):
+        self.task.update(repairs=2, frozen_tests=None, supplement=None, requested_files=[],
+                         production_checks=[dict(head=self.task["head"], failed=["test_count"])],
+                         feedback=[dict(kind="production_checks", phase="verify", repair_counter="repairs",
+                                        repair_target="developer", head=self.task["head"])])
+        route = self.route()
+        self.assertIsNone(route.chief_retry)
+        self.assertEqual(route.evidence_retry.calls, 5)
+        self.assertEqual(route.evidence_retry.tokens, route.delivery + self.roles[0][1])
+        for text in (progress_estimate(self.state, self.budget), str(status_forecast(self.state, self.budget))):
+            self.assertIn("evidence retry", text)
+            self.assertNotIn("chief-guided return", text)
+        with patch.dict(self.task, production_checks=[]):
+            self.assertIsNone(self.route().evidence_retry)

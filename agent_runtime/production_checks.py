@@ -77,9 +77,11 @@ class ProductionChecks:
             try:
                 passed = self.execute(repo, head, execution, script=self.script, problems=problems,
                                       only=sorted(batch) if batch != self.diagnostics.keys() else None)
-            except ObservationRejected:
+            except ObservationRejected as exc:
                 # The verifier positively terminated. Preserve bound re-verification.
-                raise ObservationRejected("Production verifier stopped.", code="CHECKS_UNAVAILABLE") from None
+                cause = exc.code if exc.code in ("PROCESS_TIMEOUT", "PROCESS_OUTPUT_LIMIT") else "CHECKS_UNAVAILABLE"
+                raise ObservationRejected("Production verifier stopped.", code="CHECKS_UNAVAILABLE",
+                                          details={"cause": cause}) from None
             except (Unavailable, OSError):
                 # A transport of unknown outcome must retain the pending effect.
                 raise Closed("Production verifier interrupted.", code="CHECKS_UNAVAILABLE") from None

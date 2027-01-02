@@ -88,6 +88,8 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     and tester can be repeated, at their observed price or at a working source
     window until charged. Explicit role floors and receipts always win.
     """
+    from .project_repair_reads import direct_credit, eligible_scope
+
     task, policy = state.get("task") or {}, state["policy"]
     if (not roles or not budget or not project_repairs.coordinated(policy)
             or not project_repairs.autonomous(policy) or task.get("consultation")
@@ -118,8 +120,9 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     planned = (task.get("edit_regions") and project_repairs.separate(policy)
                and policy["project_workflow"].get("delivery_economy") == "v1"
                and reasoning.get("kind") == "codex" and reasoning.get("worker") is None)
-    active_repair = (planned and roles[0][0] == "developer" and task.get("supplement")
-                     and task.get("repairs") and task["supplement"].get("unfixed_head") == task.get("head"))
+    # A failed production check can authorize a correction before a tester
+    # has written the first suite. It need not have a frozen supplement.
+    active_repair = planned and roles[0][0] == "developer" and eligible_scope(policy, task)
     if not active_repair and len(policy["test_paths"]) <= occupied:
         return single
 
@@ -199,6 +202,9 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
 
     # A direct evidence retry and a chief-guided return are alternatives.
     # Each adds just one developer response to the same charged correction.
+    alternate["developer"] += developer
+    if planned and direct_credit(task):
+        single = replace(single, evidence_retry=quote(alternate, calls + 1))
     advice = advice_size(state, task, "developer") if planned else None
     if not advice:
         return single
@@ -206,10 +212,8 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     settings = limits["tokens"]
     overhead = budget.get("calibrated_overhead", settings["overhead"])
     cost = admission_estimate(size, overhead, settings["output_reserve"])
-    alternate["developer"] += developer
-    retry = quote(alternate, calls + 1)
     alternate[role] += observed_cost(role, cost, balances)
-    return replace(single, evidence_retry=retry, chief_retry=quote(alternate, calls + 2))
+    return replace(single, chief_retry=quote(alternate, calls + 2))
 
 
 def _review_windows(state, payload, originals, sources):
@@ -333,7 +337,7 @@ def lookup_decision(state, budget, roles, payload, previous, *, original_sources
     routes = ([route] if route.coordinated else []) + ([route.repair] if route.repair else [])
     # Preserve the most complete affordable return, falling back to a
     # cheaper path when the chief or the extra developer turn cannot fit.
-    if route.evidence_retry:
+    if route.evidence_retry or route.chief_retry:
         for extra in (route.chief_retry, route.evidence_retry, route.mixed):
             if extra and extra.calls <= spare and extra.headroom >= 0 and not extra.short_roles:
                 routes.append(extra)

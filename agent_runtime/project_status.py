@@ -90,6 +90,10 @@ def _next(state, decision, actions, root, *, supervised=False, replan=None):
         return "agentctl continue  |  agentctl status"
     if supervised and state["status"] in {"RUNNING", "WAITING_EXTERNAL"} and not state["paused"]:
         return "agentctl pause  |  agentctl status  |  agentctl context --summary"
+    if (state["policy"].get("project_workflow", {}).get("production_checks")
+            and (state.get("pending") or {}).get("kind") in {"verify", "guard-check"}):
+        command = "agentctl resume --one" if state["status"] == "RUNNING" else "agentctl retry"
+        return command + " (local verification with the original controller checkout and driver)"
     revision = 'agentctl revise "correction"' if can_revise(state, root) else None
     restore = "agentctl restore" if can_revise(state, root, restoring=True) else None
     if decision["approvable"]:

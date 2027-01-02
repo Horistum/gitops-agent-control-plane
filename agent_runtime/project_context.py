@@ -335,6 +335,11 @@ def reserve_request(state, role, *, consultation=False):
             retrieval["architect_consultation"] = dict(issue=issue, routes={"ready": issue["role"]})
         elif can_consult(state["policy"], task, role):
             retrieval["can_consult"] = True
+        if role == "developer" and not consultation:
+            from .project_repair_reads import can_offer
+            if can_offer(state["policy"], task):
+                retrieval["can_request_evidence"] = True
+                retrieval["context_followups_remaining"] = 0
         if state["policy"]["project_workflow"].get("delivery_economy") == "v1" and not consultation:
             retrieval["delivery_economy"] = "v1"
         if retrieval:
@@ -387,8 +392,11 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         elif phase == "architect":
             retrieval["final_architect_turn"] = retrieval[key] == 0
 
-    from .project_repair_reads import attach
+    from .project_repair_reads import attach, can_offer
     direct_read = phase == "developer" and attach(engine, payload)
+    if (phase == "developer" and not direct_read and can_offer(engine.policy, engine.task)
+            and (not replay or pending["request"]["payload"]["retrieval"].get("can_request_evidence"))):
+        retrieval["can_request_evidence"] = True
     if autonomous:
         limit_followups(retrieval[key])
     frame = engine.task or state.get("discovery") or {}

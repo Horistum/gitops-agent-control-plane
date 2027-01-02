@@ -247,7 +247,11 @@ def _advance(root, args, engine=None):
     with locked(root / "project-driver"):
         if apply_pause(root):
             raise Closed("Pause still pending. Check agentctl status.")
-        return _drive(engine or Controller.resume(root), args.one, args.review_code)
+        if engine is None:
+            from .project_driver import foreground_driver
+            engine = Controller.resume(root)
+            engine.production_checks = foreground_driver(engine.state)
+        return _drive(engine, args.one, args.review_code)
 
 
 def _start(project, args):

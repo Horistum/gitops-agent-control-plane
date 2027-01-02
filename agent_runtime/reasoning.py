@@ -145,10 +145,12 @@ def provider_request(payload):
         if phase in {"architect", "developer"} and payload["retrieval"].get("delivery_economy") == "v1":
             role += (" Name missing files and line ranges in the summary. Missing context alone is a "
                      "retrieval obstacle. Base finding severities on actual defects and risks.")
-        if (phase == "developer" and payload.get("task", {}).get("repairs")
-                and payload["retrieval"].get("context_followups_remaining") == 0):
-            role += (" If only missing declarations block the correction, identify up to three exact "
-                     "sibling file.py#L1-L40 ranges in the blocked summary, one per file.")
+    if (phase == "developer" and payload.get("retrieval", {}).get("can_request_evidence")
+            and payload["retrieval"].get("context_followups_remaining") == 0):
+        role += (" If missing declarations alone block this correction, return blocked and list up to "
+                 "three exact sibling file.py#L1-L40 excerpts in requested_files, one per file, for a "
+                 "separate evidence decision. For conflicts, missing authority or any other verdict "
+                 "leave requested_files empty. Citations in summary never request another read.")
     if payload.get("retrieval", {}).get("symbol_locations"):
         role += (" symbol_locations lists possible declarations [name,first,last] at this revision. "
                  "Use as navigation only. Batch essential missing declarations in one lookup.")

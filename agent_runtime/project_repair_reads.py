@@ -6,39 +6,35 @@ set of read-only Git siblings and binds the return to the refusal receipt.
 """
 from __future__ import annotations
 
-import re
-
 from control_plane_core import fingerprint
 
 from .context import observed_lines
 from .git import EXCERPT, EXCERPT_LINES
 from .io import Closed
 from .paths import _matches
-from .project_navigation import _eligible
+from .project_navigation import eligible_navigation
 from .project_repair_sources import sibling_paths
 from .project_repairs import autonomous, coordinated
 from .project_windows import blank_extension, read_windows
 
-# A final turn forbids another need_context. An exact location in its
-# explanation can instead identify the evidence for one corrective decision.
-_LOCATION = re.compile(r"""(?:^|[\s(`'"])([\w./-]{1,480}\.py#L[1-9]\d{0,6}-L[1-9]\d{0,6})(?=$|[\s,)`'"]|\.(?:\s|$))""")
 MAX_BYTES = 24_000
 
 
-def _selectors(engine, summary):
-    names = _LOCATION.findall(summary)
-    if not 1 <= len(names) <= 3 or len(names) != summary.count("#L"):
+def _selectors(engine, names):
+    """Only explicit final-turn requests count. A source citation is never a request."""
+    if not isinstance(names, list) or not 1 <= len(names) <= 3:
         return []
     policy, task = engine.policy, engine.task
     allowed = set(sibling_paths(engine, task["working_set"]))
     excluded = policy["allowed_paths"] + policy.get("critical_paths", [])
     used = set(task["working_set"]) | {q.rsplit("#L", 1)[0] for q in task.get("context", [])}
     for name in names:
-        part = EXCERPT.fullmatch(name)
+        part = isinstance(name, str) and EXCERPT.fullmatch(name)
         if not part:
             return []
         path, first, last = part.groups()
-        if (path not in allowed or path in used or _matches(path, excluded, policy["path_syntax"])
+        if (not path.endswith(".py") or path not in allowed or path in used
+                or _matches(path, excluded, policy["path_syntax"])
                 or not 0 <= int(last) - int(first) < EXCERPT_LINES):
             return []
         used.add(path)
@@ -52,12 +48,27 @@ def _binding(task):
 
 
 def _eligible_repair(engine):
+    return eligible_scope(engine.policy, engine.task)
+
+
+def direct_credit(task):
+    """One direct return per attempt, and never after chief advice on this head."""
+    return (not task.get("repair_read")
+            and not any(c["role"] == "developer" and c.get("head") == task.get("head")
+                        for c in task.get("consultations", [])))
+
+
+def can_offer(policy, task):
+    return direct_credit(task) and eligible_scope(policy, task)
+
+
+def eligible_scope(policy, task):
     from .project_consult import _resume_repair, enabled
-    task, policy = engine.task, engine.policy
-    if (not enabled(policy) or not coordinated(policy) or not autonomous(policy) or not _eligible(engine)
+    if (not enabled(policy) or not coordinated(policy) or not autonomous(policy)
+            or not eligible_navigation(policy, task)
             or not task.get("working_set") or not task.get("edit_regions") or task.get("merge_sha")
             or task.get("proposal") or task.get("context_retrieval") or task.get("consultation")
-            or task.get("coverage_review") or not 0 < task["repairs"] <= policy["limits"]["repairs"]):
+            or task.get("coverage_review") or not 0 < task.get("repairs", 0) <= policy["limits"]["repairs"]):
         return False
     if _resume_repair(policy, task, "developer"):
         return True
@@ -87,19 +98,19 @@ def _blocked(engine, identity):
             or any(f["kind"] not in {"correctness", "evidence"} or f["severity"] not in {"low", "medium"}
                    for f in result["findings"])
             or not payload["retrieval"].get("editable_regions")
+            or not payload["retrieval"].get("can_request_evidence")
             or payload["retrieval"].get("context_followups_remaining") != 0
             or payload["retrieval"].get("lookup_limit") == "chief"):
         return []
-    return _selectors(engine, result["summary"])
+    return _selectors(engine, result.get("requested_files"))
 
 
 def offer(engine, output):
     """Schedule an ordinary priced developer turn in place of asking a chief to locate files."""
     from .project_edits import edit_context_for
     task, state = engine.task, engine.state
-    if (task["phase"] != "developer" or state.get("pending") or task.get("repair_read")
-            or "#L" not in output["summary"] or not _eligible_repair(engine)
-            or any(c["role"] == "developer" and c["head"] == task["head"] for c in task.get("consultations", []))):
+    if (task["phase"] != "developer" or state.get("pending") or not output.get("requested_files")
+            or not can_offer(engine.policy, task)):
         return False
     identity = engine.store.last_effect_id
     reads = _blocked(engine, identity)
@@ -141,7 +152,8 @@ def attach(engine, payload):
     row = task.get("repair_read")
     if not row or row.get("consumed") or payload["phase"] != "developer":
         return False
-    if (row["turn"] != task["turn"] or not _eligible_repair(engine) or row["binding"] != _binding(task)
+    if (row["turn"] != task["turn"] or not _eligible_repair(engine)
+            or row["binding"] != _binding(task)
             or row["head"] != task["head"] or not task.get("requested_files")
             or _blocked(engine, row["effect_id"]) != task["requested_files"]
             or fingerprint({q: payload["sources"].get(q) for q in task["requested_files"]}) != row["evidence"]):

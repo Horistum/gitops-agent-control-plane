@@ -16,7 +16,10 @@ NAMED_BYTES = 8_000
 
 
 def _eligible(engine):
-    task, policy = engine.task, engine.policy
+    return eligible_navigation(engine.policy, engine.task)
+
+
+def eligible_navigation(policy, task):
     return (policy.get("project_workflow", {}).get("delivery_economy") == "v1"
             and policy["reasoning"]["kind"] == "codex" and policy["reasoning"].get("worker") is None
             and task.get("risk") in {"low", "medium"} and not task.get("critical")

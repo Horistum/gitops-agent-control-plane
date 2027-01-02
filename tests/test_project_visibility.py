@@ -139,6 +139,21 @@ class Visibility(unittest.TestCase):
         self.assertEqual(whole["visibility_line"], 5)
         self.assertNotIn("visibility_line", tail)
 
+    def test_overwritten_presence_does_not_displace_a_real_guard(self):
+        prefix = "".join(f"def guard{i}(x):\n    if not isinstance(x['n'], int): raise ValueError\n"
+                         for i in range(8))
+        def sites(assignment):
+            text = (f"def inspect(row, path, flag):\n    seen: bool = path.exists()\n    {assignment}\n"
+                    "    if row['mode'] == 'paused' and seen:\n        raise ValueError('early')\n"
+                    "    if row['mode'] == 'paused':\n        raise ValueError('late')\n")
+            return [row["line"] for row in sample((prefix + text).encode())]
+        control = sites("seen = flag")
+        self.assertNotEqual(control, sites("seen: bool"))
+        for assignment in ("seen: bool = flag", "seen = alias = flag", "seen, x = flag, 0",
+                           "a, [*seen] = 0, [flag]", "seen |= flag", "del seen"):
+            with self.subTest(assignment=assignment):
+                self.assertEqual(sites(assignment), control)
+
     def test_ordinary_and_pinned_checks_keep_priority_and_bounds(self):
         old = b"".join(f"def check{i}(x):\n    if not isinstance(x['n'], int): raise ValueError\n".encode()
                        for i in range(12))

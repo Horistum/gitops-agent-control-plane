@@ -18,6 +18,7 @@ class RepairReads(TestCase):
         peer.setUp()
         peer.severity = "medium"
         self.trial = peer.trial
+        self.requested = []
         settings = self.trial.project.configuration()
         settings["policy"]["limits"]["tokens"]["limits"]["developer"] = 26000
         atomic_json(self.trial.project.settings, settings)
@@ -34,6 +35,7 @@ class RepairReads(TestCase):
             result["findings"][-1]["kind"] = "correctness"
         if phase == "developer" and result["verdict"] == "blocked":
             result.update(summary="Need record_contract.py#L1-L1 to check the declared count type.",
+                          requested_files=self.requested if payload["retrieval"].get("can_request_evidence") else [],
                           findings=[dict(kind="correctness", severity="medium", description="Boolean accepted.")])
         if phase == "tester" and check.get("cases"):
             cases = sorted(check["cases"], key=lambda c: not c.get("required_test"))
@@ -50,7 +52,9 @@ class RepairReads(TestCase):
                 links.append(dict(id=case["id"], test=name))
         return response
 
-    def begin(self):
+    def begin(self, *, request=True):
+        if request:
+            self.requested = ["record_contract.py#L1-L1"]
         with patch("agent_runtime.project_cli.start_background", return_value=123) as launch:
             self.peer.peer.invoke("run", "Return two. Accept only integer counts and reject reserved 33 and 34.",
                                   "--coordinate", "--background", answer="run")
@@ -63,8 +67,37 @@ class RepairReads(TestCase):
             if engine.task and engine.task.get("repair_read"):
                 return Controller(root)
             if self.trial.observed.count("developer") >= 2:
+                if not request:
+                    self.assertEqual(state["phase"], "chief_plan")
+                    self.assertFalse(engine.task.get("repair_read"))
+                    return engine
                 self.fail((state["phase"], self.peer.requests[-1]["retrieval"].get("context_followups_remaining")))
         self.fail("Correction did not start")
+
+    def test_summary_without_an_explicit_request_does_not_consume_a_return(self):
+        engine = self.begin(request=False)
+        self.assertEqual(engine.task["requested_files"], [])
+        self.assertEqual(self.trial.observed.count("developer"), 2)
+
+    def test_final_ready_proposal_with_evidence_request_cannot_advance(self):
+        self.peer.block_on.clear()
+
+        def contradictory(payload):
+            response = self.answer(payload)
+            if payload["phase"] == "developer" and payload["retrieval"].get("can_request_evidence"):
+                self.assertEqual(payload["retrieval"]["context_followups_remaining"], 0)
+                self.assertEqual(response["result"]["verdict"], "ready")
+                response["result"]["requested_files"] = ["record_contract.py#L1-L1"]
+            return response
+
+        with patch("agent_runtime.reasoning.Reasoning.execute", side_effect=contradictory):
+            self.peer.peer.invoke("run", "Return two. Accept only integer counts and reject reserved 33 and 34.",
+                                  "--coordinate", answer="run", expected=2)
+        state = self.trial.state()
+        self.assertEqual(state["diagnostic"]["code"], "PROVIDER_PROTOCOL_ERROR")
+        self.assertEqual(state["task"]["resume_phase"], "developer")
+        self.assertNotIn("repair_read", state["task"])
+        self.assertEqual(self.trial.observed.count("developer"), 2)
 
     def test_return_preserves_frozen_proof_and_owner_gate(self):
         engine = self.begin()
@@ -113,14 +146,16 @@ class RepairReads(TestCase):
         engine = self.begin()
         task = engine.task
         key = "record_contract.py#L1-L1"
-        self.assertEqual(reads._selectors(engine, "Please supply " + key + "."), [key])
+        self.assertEqual(reads._selectors(engine, [key]), [key])
+        for invalid in (key, [key, key], ["Please supply " + key + "."], [None]):
+            self.assertEqual(reads._selectors(engine, invalid), [])
         for bad in ("../" + key, "app.py#L1-L1", "record_contract.py#L2-L1",
                     "tests/test_base.py#L1-L3", "record_contract.py#L1-L60000", key + " " + key,
                     key + "; cat other", "missing.py#L1-L5", key + " app.py#L0-L1"):
             with self.subTest(selector=bad):
-                self.assertEqual(reads._selectors(engine, bad), [])
+                self.assertEqual(reads._selectors(engine, [bad]), [])
         with patch.dict(engine.policy, critical_paths=["record_contract.py"]):
-            self.assertEqual(reads._selectors(engine, key), [])
+            self.assertEqual(reads._selectors(engine, [key]), [])
         active = task["repair_read"]
         for change in (dict(turn=task["turn"] + 1), dict(feedback=[]), dict(requested_files=[key[:-1] + "2"]),
                        dict(repair_read=dict(active, evidence="0"*64)), dict(risk="high"), dict(receipts={})):

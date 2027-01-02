@@ -81,9 +81,16 @@ def targets(engine, navigation=None):
 
 
 def _request(task, guard):
-    return dict(head=task["head"], base=task["base"], spec_hash=task["spec_hash"],
-                tests=fingerprint(task["frozen_tests"]), candidate=fingerprint(task["candidate_evidence"]),
-                guard={k: v for k, v in guard.items() if k != "content"})
+    request = dict(head=task["head"], base=task["base"], spec_hash=task["spec_hash"],
+                   tests=fingerprint(task["frozen_tests"]), candidate=fingerprint(task["candidate_evidence"]),
+                   guard={k: v for k, v in guard.items() if k != "content"})
+    # Chain only the failed measurement. A task-wide retry counter would
+    # invalidate earlier successful guards when require() rebuilds their keys.
+    for record in task.get("verification_recovery_history", []):
+        prior = record["observation"]
+        if prior.get("guard_receipt") and prior.get("request") == request:
+            request["reverification"] = prior["guard_receipt"]
+    return request
 
 
 def classify(task, result, *, module=None):
@@ -174,15 +181,20 @@ def step(engine):
             require_driver(engine.policy, driver)
             try:
                 examples = driver.counterexamples(engine.repo, trial, task["head"], engine.verification.config)
-            except ObservationRejected:
+            except ObservationRejected as exc:
                 # Settle a terminated check once. Unknown transport failures
                 # still leave the original pending intent for reconciliation.
-                return {"witness_error": True}
+                return {"witness_error": exc.details.get("cause", "CHECKS_UNAVAILABLE")}
             if examples:
                 result = dict(result, counterexamples=examples)
         return result
 
     result = engine.store.effect("guard-check", request, perform)
+    if "witness_error" in result:
+        raise ObservationRejected("Production witness unavailable. Check the local verifier.",
+                                  code=result["witness_error"],
+                                  details=dict(request=request, guard_receipt=engine.store.last_effect_id,
+                                               passed=False, **result))
     rows.append(_row(task, guard, result, engine.store.last_effect_id, engine.policy))
     if len(rows) == len(guards) and not _retry_survivors(engine):
         engine.advance()
@@ -441,6 +453,19 @@ def _receipt(engine, identity):
             or request.get("item") != engine.task["id"]):
         raise Closed("Guard trial authority or receipt changed.")
     return request, value["output"]
+
+
+def require_failed_witness(engine, observation):
+    """Only reopen the exact stopped guard, never a successful or pending one."""
+    task = engine.task
+    guards = _guards(engine)
+    index = len(task["guard_checks"])
+    request, output = _receipt(engine, observation["guard_receipt"])
+    if (index >= len(guards) or request.get("attempt") != task["attempt"]
+            or request["payload"] != _request(task, guards[index])
+            or request["payload"] != observation["request"]
+            or output != {"witness_error": observation["witness_error"]}):
+        raise Closed("Production witness recovery differs from the stopped guard.")
 
 
 def require(engine):

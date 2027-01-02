@@ -64,15 +64,35 @@ def _fact(node, receiver, aliases):
         return (field, type(right.value), right.value)
 
 
+def _targets(node):
+    """Names rebound by assignment, including nested and starred destructuring."""
+    if isinstance(node, ast.Name):
+        yield node.id
+    elif isinstance(node, ast.Starred):
+        yield from _targets(node.value)
+    elif isinstance(node, (ast.List, ast.Tuple)):
+        for target in node.elts:
+            yield from _targets(target)
+
+
+def _assign(aliases, target, value=None):
+    for name in _targets(target):
+        aliases.pop(name, None)
+    if (isinstance(target, ast.Name) and len(aliases) < _MAX_ALIASES
+            and isinstance(value, (ast.Call, ast.Subscript, ast.Attribute, ast.Compare))):
+        aliases[target.id] = value
+
+
 def _events(body, receiver, aliases, context=()):
     """Track straight-line aliases and the positive branches enclosing a raise."""
     for node in body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-            aliases.pop(name, None)
-            if len(aliases) < _MAX_ALIASES and isinstance(
-                    node.value, (ast.Call, ast.Subscript, ast.Attribute, ast.Compare)):
-                aliases[name] = node.value
+        if isinstance(node, (ast.Assign, ast.Delete)):
+            for target in node.targets:
+                _assign(aliases, target, getattr(node, "value", None))
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _assign(aliases, node.target, node.value)
+        elif isinstance(node, ast.AugAssign):
+            _assign(aliases, node.target)
         elif isinstance(node, ast.If):
             tests = (_fact(t, receiver, aliases) for t in _terms(node.test, ast.And))
             conditions = (context + tuple(f for f in tests if f is not None))[-_MAX_TERMS:]
@@ -80,7 +100,12 @@ def _events(body, receiver, aliases, context=()):
                 yield node, conditions, aliases
             yield from _events(node.body, receiver, aliases.copy(), conditions)
             yield from _events(node.orelse, receiver, aliases.copy(), context)
-        elif isinstance(node, (ast.For, ast.With)):
+        elif isinstance(node, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith)):
+            if isinstance(node, (ast.For, ast.AsyncFor)):
+                _assign(aliases, node.target)
+            else:
+                for item in node.items:
+                    _assign(aliases, item.optional_vars)
             yield from _events(node.body, receiver, aliases.copy(), context)
         elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
             fn = node.value.func

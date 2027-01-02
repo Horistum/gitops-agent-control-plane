@@ -24,6 +24,18 @@ class Preflight(unittest.TestCase):
         self.edit = dict(path="tests/test_one.py", delete=False, expected_sha256="", content="draft")
         self.raw = dict(edits=[self.edit], bindings=[], probes=[])
 
+    def test_run_test_is_a_fallback_only_for_plain_cases_without_test_methods(self):
+        src = "import unittest\nclass Case(unittest.TestCase):\n    def runTest(self): pass\n"
+        fallback = dict(test_id="test_one.Case:runTest")
+        normal = dict(test_id="test_one.Case:test_normal")
+        project_checks._check_methods(ast.parse(src), "test_one.", [fallback])
+        both = ast.parse(src + "    def test_normal(self): pass\n")
+        project_checks._check_methods(both, "test_one.", [normal])
+        with self.assertRaises(Closed):
+            project_checks._check_methods(both, "test_one.", [normal, fallback])
+        with self.assertRaises(Closed):
+            project_checks._check_methods(ast.parse(src), "test_one.", [])
+
     def test_detect_mistyped_or_shadowed_methods_before_applying_a_draft(self):
         source = "import unittest\nclass Case(unittest.TestCase):\n    def test_one(self): pass\n"
         bound = dict(test_id="test_one.Case:test_one")

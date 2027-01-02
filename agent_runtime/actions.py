@@ -156,6 +156,9 @@ def action(root, name, binding=None, *, decision_hash=None, reason="", hunks=())
                     or binding != task.get(required) or not binding
                     or not document["approvable"] or binding != current):
                 raise Closed("Approval must name the exact current " + ("work-plan" if work else "candidate") + " binding and purpose")
+            if not work:
+                from .lifecycle import require_merge_evidence
+                require_merge_evidence(engine)
             task["work_approval" if work else "approval"] = binding
             task["phase"] = task["resume_phase"]
             state["status"] = "RUNNING"

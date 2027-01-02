@@ -66,6 +66,8 @@ def _checked(root):
         raise Closed("Background mode requires the current, verified, unfinished local project run.") from None
     if state["policy"]["project_workflow"].get("review_code", False) is not False:
         raise Closed("This run requires --review-code. Resume it in the foreground.")
+    if state["policy"]["project_workflow"].get("production_checks"):
+        raise Closed("Production checks require the original driver. Use agentctl resume --one in the foreground.")
     return _identity(state)
 
 

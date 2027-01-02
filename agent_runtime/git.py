@@ -260,7 +260,7 @@ class GitRepository:
     def parents(self, commit):
         return self.text("show", "-s", "--format=%P", sha(commit)).split()
 
-    def merge_local(self, base, head, effect):
+    def merge_local(self, base, head, effect, *, before_write=None):
         current = self.resolve(self.branch)
         if current != base:
             require_merge_identity(base, head, self.parents(current))
@@ -269,6 +269,8 @@ class GitRepository:
             return current
         self.text("merge-base", "--is-ancestor", sha(base), sha(head))
         merge = self._commit_tree(self.text("rev-parse", head + "^{tree}"), [base, head], effect)
+        if before_write is not None:
+            before_write()
         self.text("update-ref", "refs/heads/" + self.branch, merge, base)
         require_merge_identity(base, head, self.parents(merge))
         return merge

@@ -74,6 +74,19 @@ uses the measured reviewer mean as a proxy if it exceeds the base. Actual
 dispatch still uses the real envelope, fixed role caps and delivery floor.
 These estimates consume no calls or tokens.
 
+When only one independent correction still fits the test path and repair
+allowances, a coordinated run protects the tester and all fresh reviews
+before offering a discretionary repeat. This protection also applies when
+no spare test module remains for a chief transfer. For high-risk changes
+the transfer estimate includes every mandatory opinion, including final
+chief acceptance.
+
+An evidence retry and a chief-guided return are independent alternatives
+for an active correction. The direct read is available at most once per
+attempt, even after the candidate changes. An early failed production
+check can still qualify for that read when no chief return is permitted.
+Each estimate includes the remaining delivery once.
+
 For capped projects, a read-only `agentctl budget` can also compare up to
 three recent completed runs in the same checkout. It checks private project
 and run identities, authority and receipts. Eligible runs share the same

@@ -90,6 +90,26 @@ class IsolatedChecks(unittest.TestCase):
                 return engine
         self.fail("Guard trial did not begin")
 
+    def test_guard_lost_during_commit_creation_prevents_the_ref_update(self):
+        self.start()
+        self.invoke("resume", expected=2)
+        self.invoke("approve", answer="approve")
+        engine = Controller(self.root)
+        commit = engine.repo._commit_tree
+        guard = engine.task["guard_checks"][0]
+        path = self.root / "receipts" / (guard["receipt"] + ".json")
+
+        def lose_guard(*args, **kwargs):
+            result = commit(*args, **kwargs)
+            path.rename(path.with_suffix(".offline"))
+            return result
+
+        with patch.object(engine.repo, "_commit_tree", side_effect=lose_guard):
+            engine.tick()
+        self.assertTrue(engine.state["paused"])
+        self.assertEqual(engine.state["pending"]["kind"], "merge")
+        self.assertEqual(engine.repo.resolve(engine.repo.branch), engine.task["base"])
+
     def test_interrupted_measurement_recovers_without_reexecution_and_repairs_only_the_gap(self):
         engine = self.start()
         self.assertEqual(engine.task["guard_checks"], [])

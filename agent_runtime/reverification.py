@@ -5,8 +5,12 @@ from .io import Closed
 
 
 def current_authority(state):
-    return authority(state.get("task") or {}, policy=state["policy_hash"],
-                     goal=fingerprint(state["goal"]), runtime=state["runtime_hash"])
+    task = state.get("task") or {}
+    current = authority(task, policy=state["policy_hash"], goal=fingerprint(state["goal"]),
+                        runtime=state["runtime_hash"])
+    if "guard_checks" in task:
+        current["guard_checkpoint"] = fingerprint([task["guard_checks"], task.get("verification_recovery_history", [])])
+    return current
 
 
 def recovery_binding(state):
@@ -28,6 +32,10 @@ def reverify(engine, expected):
         result = resume(engine.task, current_authority(engine.state), expected)
     except CoreError as exc:
         raise Closed(str(exc)) from exc
+    observation = result["record"]["observation"]
+    if "guard_receipt" in observation:
+        from .project_evidence import require_failed_witness
+        require_failed_witness(engine, observation)
     engine.task.setdefault("verification_recovery_history", []).append(result["record"])
     engine.task.pop("verification_recovery")
     engine.task.update(phase=result["phase"], reverifications=result["reverifications"], retryable=False)

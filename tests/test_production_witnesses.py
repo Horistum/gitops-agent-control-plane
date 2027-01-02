@@ -8,11 +8,26 @@ from agent_runtime import project_evidence as evidence
 from agent_runtime.controller import Controller
 from agent_runtime.io import Closed
 from agent_runtime.production_checks import ProductionChecks
+from agent_runtime.reverification import recovery_binding
+from agent_runtime.service import RunService
+from agent_runtime.store import Store
 from agent_runtime.verification import ObservationRejected
 import test_project_evidence as fixtures
 
 
 class WitnessContracts(unittest.TestCase):
+    def test_reverification_changes_only_the_suspended_measurement_identity(self):
+        task = dict(head="h", base="b", spec_hash="s", frozen_tests={}, candidate_evidence={})
+        first, second = dict(line=1), dict(line=2)
+        successful = evidence._request(task, first)
+        stopped = evidence._request(task, second)
+        task["verification_recovery_history"] = [
+            dict(observation=dict(guard_receipt="failed", request=stopped))]
+        self.assertEqual(evidence._request(task, first), successful)
+        self.assertEqual(evidence._request(task, second), dict(stopped, reverification="failed"))
+        with patch.dict(task, head="different"):
+            self.assertNotIn("reverification", evidence._request(task, second))
+
     def setUp(self):
         self.calls = []
         self.failure = {"mutation"}
@@ -125,6 +140,64 @@ class WitnessDelivery(unittest.TestCase):
             self.assertEqual(engine.state["status"], "RUNNING", engine.state.get("diagnostic"))
             engine.tick()
         self.fail(phase)
+
+    def test_stopped_witness_reverifies_only_this_mutation_and_preserves_charge(self):
+        engine = self.until("independent_verify")
+        if "guard_checks" not in engine.task:
+            engine.tick()
+        before = engine.state["model_calls"]
+        suite = engine.task["candidate_evidence"]
+        service = RunService(self.root)
+        failures = []
+        def stop(*args, **kwargs):
+            raise ObservationRejected("PRIVATE DETAILS", code="PROCESS_TIMEOUT")
+        engine.production_checks = replace(self.driver, execute=stop)
+        for _ in range(2):
+            engine.tick()
+            state = Store(self.root).state
+            self.assertIsNone(state["pending"])
+            self.assertNotIn("PRIVATE DETAILS", str(state))
+            self.assertEqual(state["diagnostic"]["code"], "PROCESS_TIMEOUT")
+            self.assertEqual(state["model_calls"], before)
+            self.assertEqual(state["task"]["guard_checks"], [])
+            observation = state["task"]["verification_recovery"]["observation"]
+            failures.append(observation["guard_receipt"])
+            binding = recovery_binding(state)
+            self.assertIsNotNone(binding)
+            with patch.dict(state["task"], guard_checks=[{}]):
+                self.assertIsNone(recovery_binding(state))
+            receipt = self.root / "receipts" / (failures[-1] + ".json")
+            offline = receipt.with_suffix(".offline")
+            receipt.rename(offline)
+            try:
+                with self.assertRaises((Closed, FileNotFoundError)):
+                    service.act("reverify", service.decision()["decision_hash"], binding=binding)
+                self.assertEqual(Store(self.root).state, state)
+            finally:
+                offline.rename(receipt)
+            service.act("reverify", service.decision()["decision_hash"], binding=binding)
+            engine = Controller(self.root, production_checks=engine.production_checks)
+        engine.production_checks = self.driver
+        self.assertEqual(engine.tick()["phase"], "reviewer")
+        guard, = engine.task["guard_checks"]
+        self.assertEqual(len(set([*failures, guard["receipt"]])), 3)
+        self.assertEqual(guard["counterexamples"], ["Reject reserved numbers."])
+        self.assertEqual(engine.task["candidate_evidence"], suite)
+        self.assertEqual(engine.state["model_calls"], before)
+        self.assertEqual(engine.task["reverifications"], 2)
+
+    def test_unknown_witness_interruption_remains_pending(self):
+        engine = self.until("independent_verify")
+        if "guard_checks" not in engine.task:
+            engine.tick()
+        before = engine.state["model_calls"]
+        engine.production_checks = replace(self.driver, execute=Mock(side_effect=OSError("PRIVATE DETAILS")))
+        engine.tick()
+        state = Store(self.root).state
+        self.assertEqual(state["pending"]["kind"], "guard-check")
+        self.assertNotIn("PRIVATE DETAILS", str(state))
+        self.assertNotIn("reverify", RunService(self.root).decision()["actions"])
+        self.assertEqual(state["model_calls"], before)
 
     def test_optimistic_reviews_cannot_waive_the_measurement_and_replay_is_free(self):
         engine = self.until("independent_verify")

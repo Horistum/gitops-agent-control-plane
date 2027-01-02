@@ -388,6 +388,9 @@ def decide(root: Path, command: str, *, full=False, wait=False) -> int:
     else:
         choice, binding = _choice(store, decision, command)
     name = choice["id"]
+    if name in {"reverify", "reconcile"}:
+        from .project_driver import foreground_driver
+        foreground_driver(store.state)
     if name == "pause":
         try:
             service.act("pause", decision["decision_hash"])
@@ -440,6 +443,7 @@ def decide(root: Path, command: str, *, full=False, wait=False) -> int:
     print("Recorded", token, "|", _text(result["status"]), "| phase", _text(result["phase"]))
     if result["status"] not in TERMINAL:
         ready = not result["paused"] and result["status"] in {"RUNNING", "WAITING_EXTERNAL"}
-        resume = "agentctl resume --one" if name == "retry-effect" else "agentctl resume"
+        single = name in {"retry-effect", "reverify", "reconcile"}
+        resume = "agentctl resume --one" if single else "agentctl resume"
         print("Next:", resume if ready and not supervisor_active(service.root) else "agentctl status")
     return 0

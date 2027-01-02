@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from agent_runtime.io import atomic_json
+from agent_runtime.io import Closed, atomic_json
 from agent_runtime.project import Project
 from agent_runtime.project_cli import main
 from agent_runtime.store import Store
@@ -131,13 +131,80 @@ class HistoryLedger(unittest.TestCase):
 
     def test_explicit_request_still_needs_a_matching_role(self):
         self.state["model_calls"] = 1
-        for phase in ("tester", None, "developer"):
-            request = self.request()
+        for turn, phase in enumerate(("tester", None, "developer")):
+            request = self.request(turn=turn)
             request["payload"] = {} if phase is None else {"phase": phase}
             key = fingerprint(request)
-            self.state["pending"] = dict(kind="model", id=key, request=request, dispatch_state="not_started")
             self.ledger.reserve(key, "tester", request)
-            self.inspect(code=0 if phase == "tester" else 2)
+            for dispatch in ("not_started", "started", "dispatched"):
+                intent = dict(kind="model", id=key, request=request, dispatch_state=dispatch)
+                for field in ("pending", "abandoned_effects"):
+                    with self.subTest(phase=phase, dispatch=dispatch, field=field):
+                        self.state[field] = intent if field == "pending" else [intent]
+                        self.inspect(code=0 if phase == "tester" else 2)
+                        del self.state[field]
+
+    def test_consumed_receipt_requires_settlement_but_open_receipt_can_precede_it(self):
+        request = self.request()
+        key = fingerprint(request)
+        self.ledger.reserve(key, "tester", request)
+        self.state.update(model_calls=1, pending=dict(kind="model", id=key, request=request,
+                                                      dispatch_state="dispatched"))
+        output = {"usage": dict(input_tokens=2, output_tokens=3)}
+        atomic_json(self.root / "receipts" / (key + ".json"),
+                    dict(request=request, output=output, output_hash=fingerprint(output)))
+        self.ledger.check_run(self.state)
+        _, before = self.inspect()
+        self.assertEqual(before["totals"]["reported_tokens"], 5)
+        self.assertTrue(self.ledger.pending(key))
+        del self.state["pending"]
+        self.state["receipts"][key] = dict(kind="model", output_hash=fingerprint(output))
+        with self.assertRaises(Closed):
+            self.ledger.check_run(self.state)
+        self.inspect(code=2)
+        self.ledger.record(key, output["usage"])
+        self.assertEqual(self.inspect()[1], before)
+        # A concurrent writer may already have reserved a later operation.
+        later = self.request(turn=1)
+        self.ledger.reserve(fingerprint(later), "tester", later)
+        self.assertEqual(self.inspect()[1], before)
+
+    def test_offset_ordering_before_limit_and_receipt_reads(self):
+        self.state["updated_at"] = "2026-03-01T12:00:00+02:00"
+        atomic_json(self.root / "state.json", self.state)
+        self.ledger.path.unlink()  # The unselected older snapshot cannot be read as usage.
+        for char, stamp in (("b", "2026-03-01T11:00:00Z"),
+                            ("c", "2026-03-01 11:00:00.000000"),
+                            ("d", "2026-03-01T06:00:00-05:00")):
+            row = dict(self.state, run_id=char * 32, updated_at=stamp, goal=dict(objective="public"))
+            folder = self.root.parent / row["run_id"]
+            folder.mkdir(mode=0o700)
+            TokenBudget.for_run(folder, row, create=True)
+            atomic_json(folder / "state.json", row)
+        for options in ([], ["--usage"]):
+            for limit in (1, 3):
+                with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    code = main(["history", *options, "--product", str(self.product), "--json", "--limit", str(limit)])
+                self.assertEqual(code, 0, err.getvalue())
+                data = json.loads(out.getvalue())
+                rows = data["runs"] if options else data
+                self.assertEqual([row["run_id"] for row in rows], [char * 32 for char in "bcd"[:limit]])
+                self.assertEqual(rows[0]["updated_at"], "2026-03-01T11:00:00Z")
+
+    def test_calendar_boundaries_and_legacy_strings_have_deterministic_order(self):
+        stamps = ("9999-12-31T23:59:59-05:00", "9999-12-31T23:59:59Z",
+                  "0001-01-01T00:00:00Z", "0001-01-01T00:00:00+05:00", "old-z", "old-a")
+        for char, stamp in zip("fedcba", stamps):
+            folder = self.root.parent / (char * 32)
+            folder.mkdir(mode=0o700, exist_ok=True)
+            row = dict(self.state, run_id=folder.name, updated_at=stamp)
+            row["policy"] = {k: v for k, v in row["policy"].items() if k != "limits"}
+            atomic_json(folder / "state.json", row)
+        project = Project(self.product)
+        self.assertEqual(tuple(r["updated_at"] for r in project.history()), stamps)
+        self.assertEqual(tuple(r["updated_at"] for r in project.history(usage=True, limit=4)), stamps[:4])
+        with self.assertRaises(Closed):
+            project.history(usage=True, limit=5)
 
     def test_optional_consumed_request_matches_original_canonical_identity(self):
         for kind in ("model", "verify"):

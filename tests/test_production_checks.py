@@ -131,6 +131,31 @@ class EarlyChecks(unittest.TestCase):
         self.assertEqual(after["task"]["feedback"][-1]["repair_counter"], "repairs")
         self.assertIn(pending["id"], after["receipts"])
 
+    def test_foreground_recovery_uses_the_bound_driver_and_consumes_one_receipt(self):
+        before = self.before_verify()
+        engine = Controller(self.engine.root, production_checks=self.driver)
+        def interrupt(_):
+            raise KeyboardInterrupt
+        engine.store.after_receipt = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            engine.tick()
+        stopped = self.trial.state()
+        pending = stopped["pending"]
+        self.assertEqual(pending["kind"], "verify")
+        for replacement in (replace(self.driver, script="wrong"), replace(self.driver, adapter_digest="a"*64)):
+            with patch.object(lab, "production_driver", return_value=replacement):
+                self.assertIn("original controller", self.trial.invoke("retry", answer="reconcile", expected=2))
+                self.assertIn("original controller", self.trial.invoke("resume", "--one", expected=2))
+                self.assertEqual(self.trial.state(), stopped)
+        self.assertIn("agentctl resume --one", self.trial.invoke("retry", answer="reconcile"))
+        self.trial.invoke("resume", "--one", expected=2)
+        after = self.trial.state()
+        self.assertIsNone(after["pending"])
+        self.assertIn(pending["id"], after["receipts"])
+        self.assertEqual(after["phase"], "developer")
+        self.assertEqual(after["model_calls"], before["model_calls"])
+        self.assertEqual(len(self.calls), 1)
+
     def test_infrastructure_failure_spends_no_repair_or_followup_and_exposes_no_output(self):
         before = self.before_verify()
         lab.external_checks.side_effect = Closed("PRIVATE_LEAK")
@@ -248,6 +273,18 @@ class EarlyChecks(unittest.TestCase):
         self.assertEqual(state["task"]["repairs"], 0)
         self.assertEqual(state["model_calls"], before["model_calls"])
         self.assertNotIn("private output", str(state))
+        self.assertIn("agentctl retry", self.trial.invoke("status"))
+        self.assertEqual(self.trial.state(), state)
+        lab.external_checks.side_effect = self.check
+        self.assertIn("agentctl resume --one", self.trial.invoke("retry", answer="reconcile"))
+        self.assertEqual(self.trial.state()["pending"], state["pending"])
+        self.trial.invoke("resume", "--one", expected=2)
+        after = self.trial.state()
+        self.assertIn(state["pending"]["id"], after["receipts"])
+        self.assertIsNone(after["pending"])
+        self.assertEqual(after["model_calls"], before["model_calls"])
+        self.assertEqual(after["phase"], "developer")
+        self.assertEqual(len(self.calls), 1)
 
     def test_same_production_tree_cannot_spend_a_second_repair(self):
         before = self.before_verify()

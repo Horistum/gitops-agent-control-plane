@@ -87,6 +87,40 @@ access or approval. A manually approved run can finish its normal merge
 and postmerge stages with the same controller. Only the local trial driver
 can attest to a verified trial.
 
+### Recover a local verification
+
+Use the **original controller checkout**, the session's product directory and
+its private state directory. With `session` and `controller` set to the absolute
+paths printed at launch, inspect the current run first.
+
+```bash
+export XDG_STATE_HOME="$session/state"
+cd "$session/product-1"
+"$controller/scripts/agentctl" status
+```
+
+Select the product number printed for the affected trial. Check its run ID
+and stop the foreground driver before taking over. For a held local verification,
+run `agentctl retry` with that same executable. Confirm `reconcile` for a pending
+local operation, or `reverify` for a terminated check after fixing its external
+cause. For a running checkpoint, follow the displayed one-step command directly.
+
+```bash
+"$controller/scripts/agentctl" resume --one
+"$controller/scripts/agentctl" status
+```
+
+The controller reattaches the pinned checks only if the bundled driver matches.
+A saved receipt is consumed once. Without a receipt the same local verification
+can run again. A terminated witness gets a separate attempt for that specific
+mutation. Prior green guards and frozen tests remain bound to the candidate.
+An uncertain model call still requires its own separate recovery decision.
+
+This procedure continues the controller in the foreground. It does not import
+private merge delegation, increase the budget, replace a trial report or
+attest to a completed benchmark. Further development steps can use the model.
+Do not use the budget continuation option to recover a pending verification.
+
 ### Late receipts and incomplete totals
 
 The driver stages a valid receipt in its temporary directory. In a separate

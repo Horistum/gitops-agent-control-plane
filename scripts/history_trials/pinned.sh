@@ -71,7 +71,10 @@ unittest.main(module=None)
   test_project_review_windows test_project_guard_coordination.ReviewBindings \
   test_production_witnesses.WitnessContracts test_history_trial_progress.TrialEfficiency \
   test_history_trial_ledger test_project_history_ledger test_project_repair_dependencies \
-  test_project_repair_margin test_project_repair_reads </dev/null
+  test_project_repair_margin test_project_repair_reads test_project_test_preflight \
+  test_project_evidence.IsolatedChecks.test_guard_lost_during_commit_creation_prevents_the_ref_update \
+  test_candidate_receipts test_production_checks test_production_witnesses.WitnessDelivery \
+  test_project_checks.ProjectChecks.test_two_repairs_same_criterion_reproduce_and_retain_both_proofs </dev/null
 image=$("$py" -BS -c 'from agent_runtime.project import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')
 podman image exists "$image" || podman pull "$image" </dev/null
 args=(--source "$product" --base "$base" --attempts 1 --calls 20 --tokens 450000)

@@ -241,14 +241,17 @@ class TokenBudget:
     def observed(self, state, calls, uncertain, *, history=False):
         """Project the receipt snapshot without including concurrent later calls."""
         entries = self._read()
+        consumed = state.get("receipts", {})
         visible = {}
         for call in calls:
             key = call["effect_id"]
             entry = entries.get(key)
             if (not entry or entry["role"] != call["phase"] or entry["status"] == "not_dispatched"
+                    or (key in consumed and entry["status"] != "recorded")
                     or (entry["status"] == "recorded" and entry["usage"] != call["usage"])):
                 raise Closed("Token ledger differs from the observed receipt", code="TOKEN_LEDGER_MISMATCH")
-            # A receipt is durable before settlement. Never write from observation.
+            # Store settles before consuming. Only an open intent's durable
+            # receipt can legitimately precede its settlement.
             visible[key] = dict(entry, status="recorded", usage=call["usage"])
         for call in uncertain:
             key = call["effect_id"]
@@ -257,10 +260,17 @@ class TokenBudget:
             visible[key] = dict(entries[key], status="pending", usage={})
         unattributed = 0
         for intent in [*state.get("abandoned_effects", []), state.get("pending")]:
-            if not intent or intent["kind"] != "model" or intent["id"] in visible:
+            if not intent or intent["kind"] != "model":
                 continue
             key = intent["id"]
             entry = entries.get(key)
+            # Uncertain public rows deliberately omit role attribution. Bind
+            # every supplied request to its reservation in the original snapshot.
+            if (history and entry and "request" in intent
+                    and entry["role"] != intent["request"]["payload"].get("phase")):
+                raise Closed("Token reservation role differs", code="TOKEN_LEDGER_MISMATCH")
+            if key in visible:
+                continue
             if history and entry and entry["status"] == "recorded":
                 raise Closed("Unsent reservation has a recorded charge", code="TOKEN_LEDGER_MISMATCH")
             if history and intent.get("dispatch_state") == "not_started" and "request" not in intent:
@@ -272,8 +282,6 @@ class TokenBudget:
                 role = entry["role"]
             else:
                 role = intent["request"]["payload"]["phase"]
-                if history and entry and entry["role"] != role:
-                    raise Closed("Token reservation role differs", code="TOKEN_LEDGER_MISMATCH")
             visible[key] = {"role": role, "status": "not_dispatched", "usage": {}}
         report = self._report(visible)
         report["reserved"] += unattributed

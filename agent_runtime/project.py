@@ -299,6 +299,8 @@ class Project:
 
     def history(self, *, status=None, limit=None, usage=False):
         """Check all identities, then read receipts only for the selected rows."""
+        from .project_usage import history_row, history_time_key
+
         if limit is not None and (type(limit) is not int or limit <= 0):
             raise Closed("History limit must be a positive integer.")
         statuses = None if status is None else {status} if isinstance(status, str) else set(status)
@@ -309,13 +311,12 @@ class Project:
 
         def rank(row):
             # _run validated a fixed-width lowercase hex ID. Smaller IDs win ties.
-            return row["updated_at"], -int(row["run_id"], 16)
+            return history_time_key(row["updated_at"]), -int(row["run_id"], 16)
 
         with os.scandir(_private(runs)) as entries:
             rows = self._history_rows(entries, statuses, usage)
             selected = sorted(rows, key=rank, reverse=True) if limit is None else nlargest(limit, rows, key=rank)
         if usage:
-            from .project_usage import history_row
             return [history_row(row["snapshot"]) for row in selected]
         return selected
 
