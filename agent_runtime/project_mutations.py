@@ -240,7 +240,7 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
     if type(maximum) is not int or maximum <= 0 or base == head:
         return []
     choices, sites, tails = [], [], []
-    sources = {}
+    sources, visibility, preferred = {}, {}, []
     tracking = autonomous and tracked is not None
     paths = {p for p in paths if valid_path(p) and p.endswith(".py")
              and not any(part.startswith(".") or part in {"test", "tests"} for part in p.split("/"))
@@ -266,17 +266,31 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
                 pass  # An optional hint never changes the mutation sample.
         if rows:
             sources[path] = raw
+            masked = {}
+            if tracking and isolate_fields:
+                from .project_visibility import visibility_lines
+                try:
+                    masked = visibility_lines(raw, new, rows)
+                except (RecursionError, OverflowError, MemoryError):
+                    pass  # The ordinary sample and any pinned checks still run.
             for key, rank, guard in rows:
                 target = digest(repr((path, key)).encode()) if tracking else None
                 choices.append((rank, path, guard.lineno, key[0], guard, target))
+                preferred_target = target
                 if (tracking and isolate_fields and isinstance(guard.test, ast.BoolOp)
                         and isinstance(guard.test.op, ast.Or)):
                     # A general rejection can already be detected by a bad
                     # envelope while its nested field or link is never tested.
                     last = _rank(guard.test.values[-1])
                     if last is not None and not all(last):
-                        target = digest(repr((path, key, "last-or")).encode())
-                        tails.append((last, path, guard.lineno, key[0], guard, target))
+                        tail = digest(repr((path, key, "last-or")).encode())
+                        tails.append((last, path, guard.lineno, key[0], guard, tail))
+                        if guard.test.values[-1] in masked:
+                            visibility[tail] = masked[guard.test.values[-1]]
+                            preferred_target = tail
+                if guard in masked:
+                    visibility[target] = masked[guard]
+                    preferred.append(preferred_target)
         if autonomous:
             try:
                 previous = {key for key, *_ in _sites(old)}
@@ -298,6 +312,11 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
     limit = min(maximum, cap)
     available = {row[-1] for row in choices + sites + tails}
     priority = dict.fromkeys(key for key in tracked or () if key in available) if tracking else {}
+    # Keep every requested recheck ahead of up to two possible timing gaps.
+    # Use existing trial slots, without enlarging the sample or changing edits.
+    for target in preferred[:2]:
+        if len(priority) < limit:
+            priority.setdefault(target, None)
     # Invalid syntax in an optional transformation must not produce an
     # unbounded number of retries on an adversarial file.
     site_attempts = 0
@@ -342,6 +361,8 @@ def select(repo, base, head, paths, *, maximum=MAX_AUTONOMOUS, autonomous=False,
                                mutated_sha256=digest(changed)))
             if tracking:
                 result[-1]["target"] = target
+            if target in visibility:
+                result[-1]["visibility_line"] = visibility[target]
             if selected_tail:
                 result[-1]["last_or_line"] = guard.test.values[-1].lineno
             if call_line:

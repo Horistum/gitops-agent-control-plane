@@ -55,7 +55,9 @@ ACCEPT = ('With --usage apply the existing exact status union, ordering and limi
 BOUNDARIES = (
     " Preserve NEEDS_DECISION, other actual run statuses and historical timestamps. Reject invalid status "
     "and date separately. Legacy pending and abandoned intents may omit request. Only not_started counts "
-    "as unsent and cannot have a receipt. Missing dispatch or started is unknown without a receipt. "
+    "as unsent and cannot have a receipt, even one first visible at usage_report entry. "
+    "Count a matching late receipt for started or dispatched once. Without one, missing dispatch or started "
+    "is unknown. Exercise partial with null tokens on both text row and Total. "
     "Only model intents carry dispatch_state. Validate every supplied request including verify: object "
     "payload, run, kind and fingerprint. Use balanced reservations and valid controls. Preserve historical "
     "Codex details. Print counts in order, then tokens and partial or *.")
@@ -82,7 +84,8 @@ def checkout(source, product, base):
 def production_driver():
     directory = Path(__file__).parent
     return ProductionChecks((directory / "history_checks.py").read_text(encoding="utf-8"),
-                            DIAGNOSTICS, external_checks, digest((directory / "gates.py").read_bytes()))
+                            DIAGNOSTICS, external_checks, digest((directory / "gates.py").read_bytes()),
+                            witnesses=("test_late_receipt", "test_partial"))
 
 
 def configure(project, args, index):
@@ -222,6 +225,24 @@ def drive(service, grant, execution, stop, *, failures=None):
     return "hold"
 
 
+def efficiency(report, turns):
+    """Measure one session without crediting a cheap stop as a completed delivery."""
+    fields = ("input_tokens", "output_tokens")
+    complete = (report["calls"] > 0 and not report["unknown"] and len(turns) == report["calls"]
+                and all(row["status"] in {"recorded", "saved"} and all(k in row["usage"] for k in fields)
+                        for row in turns))
+    measured = sum(row["usage"][k] for row in turns for k in fields) if complete else None
+    reads = [r for r in turns if r["verdict"] == "need_context"]
+    lookups = sum(row["usage"][k] for row in reads for k in fields) if complete else None
+    verified = report["outcome"] == "verified" and report["status"] == "COMPLETED" and bool(report["merge"])
+    target = "unverified"
+    if verified:
+        target = "unmeasured"
+        if complete:
+            target = "met" if report["calls"] <= 14 and measured <= 350000 else "exceeded"
+    return dict(target=target, reported_tokens=measured, lookups=len(reads), lookup_tokens=lookups)
+
+
 def record(session, results, outcome, service, failures, *, grant=None):
     from agent_runtime.project_context_report import context_report
     status, usage = service.status(), service.usage()
@@ -239,12 +260,17 @@ def record(session, results, outcome, service, failures, *, grant=None):
                         tokens=usage["token_budget"]["charged"], merge=status["merge_sha"]))
     if task.get("production_checks"):
         results[-1]["early_checks"] = task["production_checks"]
+    score = results[-1]["efficiency"] = efficiency(results[-1], calls)
     if grant is not None:
         continuation.seal(results[-1], grant, status, usage)
     atomic_json(session / "results.json", results)
     report = results[-1]
     print("Trial", len(results), "|", outcome, "|", report["status"], "| tokens", report["tokens"],
           "| private merge", report["merge"] or "-", flush=True)
+    reported, lookups = score["reported_tokens"], score["lookup_tokens"]
+    print("Efficiency target (14 calls, 350000 reported tokens)", score["target"],
+          "| calls", report["calls"], "| reported", reported if reported is not None else "-",
+          "| lookups", score["lookups"], "| lookup tokens", lookups if lookups is not None else "-", flush=True)
     if report["stop"]:
         print("Stop", report["stop"], "| run", report["run"], flush=True)
     if report.get("checkpoint"):

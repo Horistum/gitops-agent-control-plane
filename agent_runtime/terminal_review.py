@@ -114,9 +114,13 @@ def _review(store, decision, *, full=True):
             site = ["call line", _text(row["call_line"])] if "call_line" in row else []
             if "last_or_line" in row:
                 site = ["last OR operand line", _text(row["last_or_line"])]
+            if "visibility_line" in row:
+                site.extend(["possible earlier check", _text(row["visibility_line"])])
             origin = ["prior location"] if row.get("prior_location") else []
             print("  ", _text(row["id"]), *origin, _text(row["path"]), "line", _text(row["line"]), *site, _text(row["status"]))
             if full:
+                for example in row.get("counterexamples", []):
+                    print("    Confirmed test gap", _text(example))
                 for name in row["example_failures"]:
                     print("    Assertion", _text(name))
         for role, result in task.get("role_results", {}).items():

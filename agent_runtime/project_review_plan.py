@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from . import project_repairs
 from .change_review import MAX_PATCH
-from .io import canonical
+from .io import canonical, digest
 from .project_capacity import observed_cost, repair_state
 from .project_context import PLAN_SEED_BYTES, reserve_request
 from .project_test_sources import SEED_BYTES
@@ -170,7 +170,50 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
                       repair, mixed, joint.lookup_tokens)
 
 
-def _investigation(state, payload, previous):
+def _review_windows(state, payload, originals, sources):
+    """Distinguish intentional review excerpts from incomplete scheduled reads.
+
+    Only the controller has the pre-focus Git inputs. Never credit a partial
+    response to an explicit request, a prior read or an omitted frozen test.
+    """
+    from .project_focus import _verified_repair, review_windows_hash
+    from .project_probe_runner import preamble
+
+    task = state["task"]
+    retrieval = payload["retrieval"]
+    review = retrieval["change_review"]
+    if (not originals or not _verified_repair(task, review, originals)
+            or not project_repairs.separate(state["policy"])
+            or not project_repairs.coordinated(state["policy"])):
+        return set()
+    production = set(review.get("focused_files", ())).intersection(review.get("modified_originals", ()))
+    if production and review.get("focused_ranges_hash") != review_windows_hash(production, sources):
+        return set()
+    frozen = retrieval.get("frozen_excerpts", {}).get("omitted_lines", {})
+    delivered = set()
+    for path in production | set(frozen):
+        source = originals.get(path, {})
+        text = source.get("content", "")
+        parts = [(r["excerpt"]["start"], r["excerpt"]["end"], r) for q, r in sources.items()
+                 if r.get("excerpt") and q.rsplit("#L", 1)[0] == path]
+        parts.sort(key=lambda item: item[0])
+        if (not text or not parts or source.get("excerpt") or digest(text.encode()) != source.get("sha256")
+                or any(source.get(k) for k in ("truncated", "omitted", "missing", "binary"))):
+            continue
+        lines = text.splitlines(keepends=True)
+        if any(row.get("sha256") != source["sha256"] or row["excerpt"].get("total_lines") != len(lines)
+               or not 1 <= start <= end <= len(lines) or "".join(lines[start-1:end]) != row["content"]
+               for start, end, row in parts):
+            continue
+        if path in frozen:
+            adapter = preamble(state["policy"])
+            if text.count(adapter) != 1 or "".join(r["content"] for _, _, r in parts) != text.replace(adapter, ""):
+                continue
+        delivered.add(path)
+    return delivered
+
+
+def _investigation(state, payload, previous, original_sources=None):
     """Explain why a role still needs the ordinary retrieval allowance."""
     from .context import search_excerpts
     from .project_context import _planning_targets
@@ -195,8 +238,9 @@ def _investigation(state, payload, previous):
         if (not tests or not review.get("changed") or review.get("truncated") is not False
                 or review.get("head") != task.get("head") or review.get("base") != task.get("base")):
             return "review"
-        required.extend(review["changed"])
-        required.extend(edit["path"] for edit in tests)
+        windows = _review_windows(state, payload, original_sources, sources)
+        required.extend(path for path in review["changed"] if path not in windows)
+        required.extend(edit["path"] for edit in tests if edit["path"] not in windows)
     if previous:
         activity = task.get("context_activity") or []
         last = activity[-1] if activity else {}
@@ -232,9 +276,9 @@ def _investigation(state, payload, previous):
     return None
 
 
-def lookup_decision(state, budget, roles, payload, previous):
+def lookup_decision(state, budget, roles, payload, previous, *, original_sources=None):
     """Price a repeat separately from the evidence that must be delivered now."""
-    reason = _investigation(state, payload, previous)
+    reason = _investigation(state, payload, previous, original_sources)
     if reason:
         return None, reason
     size = sum(len(row.get("content", "").encode()) for row in payload["sources"].values())

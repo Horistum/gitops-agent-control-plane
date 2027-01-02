@@ -330,6 +330,25 @@ def _repeat_paths(engine, payload, seen):
     return repeated
 
 
+def review_windows_hash(paths, sources):
+    """Bind the intended selectors, before filtering incomplete deliveries."""
+    return fingerprint({q: row.get("excerpt") for q, row in sources.items()
+                        if q.rsplit("#L", 1)[0] in paths})
+
+
+def bind_review_windows(engine, payload):
+    """Only price focused review as complete if every scheduled range survives."""
+    if payload["phase"] != "reviewer" or not coordinated(engine.policy) or not separate(engine.policy):
+        return
+    pending = engine.state.get("pending")
+    if pending and pending.get("kind") == "model":
+        saved = pending["request"]["payload"]["retrieval"].get("change_review", {})
+        if "focused_ranges_hash" not in saved:  # Older reservations must replay byte for byte.
+            return
+    review = payload["retrieval"]["change_review"]
+    review["focused_ranges_hash"] = review_windows_hash(set(review["focused_files"]), payload["sources"])
+
+
 def focus_sources(engine, payload, *, targeted=False):
     """Keep owner inputs, new files, primary first review and explicit reads intact."""
     task = engine.task
@@ -390,6 +409,7 @@ def focus_sources(engine, payload, *, targeted=False):
             from .project_context import compact_memory
             payload["memory"] = compact_memory(payload["memory"], sources)
         review["focused_files"] = reduced
+        bind_review_windows(engine, payload)
         review["source_note"] = ("Excerpts omit unchanged functions. The patch includes all changed originals. "
                                  "If a follow-up is available, request full paths for missing interactions. "
                                  "Otherwise report any essential missing evidence as blocked.")

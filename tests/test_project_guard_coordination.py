@@ -134,6 +134,43 @@ class ReviewBindings(unittest.TestCase):
         severe = dict(old, findings=[dict(old["findings"][0], severity="high")])
         self.assertEqual(len(coordination._cases([("reviewer", old), ("architect_accept", severe)])), 2)
 
+    def test_only_the_same_measured_difference_can_join_independent_directions(self):
+        task = pending()
+        task["guard_checks"][0]["counterexamples"] = ["Publish after the first check."]
+        first = evidence.review(task, review(), batch=True)
+        raw = review()
+        raw["findings"][0] = finding("[G1] Check both late arrivals.")
+        raw["guard_assessments"][0]["reason"] = "Do not forget the valid late control."
+        second = evidence.review(task, raw, batch=True)
+
+        def cases():
+            return coordination._cases([("reviewer", first), ("architect_accept", second)])
+
+        paired, other = cases()
+        self.assertIn("matching malformed hashes", paired["description"])
+        self.assertIn("Publish after", paired["guard_evidence"])
+        extra, = paired["also_cover"]
+        self.assertIn("both late arrivals", extra["description"])
+        self.assertIn("valid late control", extra["guard_evidence"])
+        self.assertNotIn("also_cover", other)
+        self.assertNotIn(task["guard_checks"][0]["receipt"], str(cases()))
+        # A ready reviewer lists no missing AC. The architect disputes the
+        # same behavior explicitly. It still needs only one new method.
+        with patch.dict(first, acceptance_evidence=[]):
+            rows = coordination._cases([("reviewer", first), ("architect_accept", second)],
+                                       acceptance=[dict(id="AC-1", kind="behavior")])
+            self.assertEqual(len([r for r in rows if r.get("also_cover")]), 1)
+        with patch.dict(second["acceptance_evidence"][0], criterion_id="AC-2"):
+            self.assertEqual(len(cases()), 4)
+        for field in ("binding", "target", "receipt"):
+            with patch.dict(second["witness_links"][0], {field: "f"*64}):
+                self.assertEqual(len(cases()), 3)
+        # A nearby description or shared line alone never folds issues.
+        del task["guard_checks"][0]["counterexamples"]
+        first = evidence.review(task, review(), batch=True)
+        second = evidence.review(task, raw, batch=True)
+        self.assertEqual(len(cases()), 3)
+
 
 SOURCE = b'''def inspect(row):
     if row["kind"] != "model" and "dispatch" in row:

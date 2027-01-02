@@ -20,6 +20,7 @@ class ProductionChecks:
     diagnostics: Mapping[str, str]
     execute: Callable
     adapter_digest: str
+    witnesses: tuple[str, ...] = ()
 
     def __post_init__(self):
         labels = dict(self.diagnostics)
@@ -29,10 +30,17 @@ class ProductionChecks:
                        for name, message in labels.items()) or len(" ".join(labels.values())) > 900):
             raise Closed("Invalid production check contract.")
         object.__setattr__(self, "diagnostics", MappingProxyType(labels))
+        if (not isinstance(self.witnesses, tuple) or len(self.witnesses) > 4
+                or not all(isinstance(name, str) and name in labels for name in self.witnesses)
+                or len(set(self.witnesses)) != len(self.witnesses)):
+            raise Closed("Invalid production witness selection.")
 
     @property
     def identity(self):
-        return fingerprint(["production-checks/v1", self.adapter_digest, self.script, dict(self.diagnostics)])
+        contract = ["production-checks/v1", self.adapter_digest, self.script, dict(self.diagnostics)]
+        if self.witnesses:
+            contract.append(list(self.witnesses))
+        return fingerprint(contract)
 
     def observe(self, repo, head, execution, priority):
         """Check repaired cases first. Each case runs once per production observation."""
@@ -41,12 +49,34 @@ class ProductionChecks:
         if not first <= names or execution.get("kind") != "podman":
             return None
         batches = [first, names - first] if first and first != names else [names]
+        return self._run(repo, head, execution, batches)
+
+    def counterexamples(self, repo, trial, head, execution):
+        """Only an isolated difference can disprove a coverage claim.
+
+        A green mutation alone says nothing about equivalence. Run the pinned
+        subset against the mutation, then confirm failures on the exact clean
+        candidate, including the current test additions. No successful outcome
+        here can take the place of a bound independent assertion.
+        """
+        if not self.witnesses:
+            return []
+        if execution.get("kind") != "podman":
+            raise Closed("Production witnesses require Podman.")
+        batches = [set(self.witnesses)]
+        failed = self._run(trial, head, execution, batches)
+        if failed is None or (failed and self._run(repo, head, execution, batches) != []):
+            raise ObservationRejected("Cannot establish a production witness on this candidate.",
+                                      code="CHECKS_UNAVAILABLE")
+        return [self.diagnostics[name] for name in failed]
+
+    def _run(self, repo, head, execution, batches):
         failures = []
         for batch in batches:
             problems = []
             try:
                 passed = self.execute(repo, head, execution, script=self.script, problems=problems,
-                                      only=sorted(batch) if batch != names else None)
+                                      only=sorted(batch) if batch != self.diagnostics.keys() else None)
             except ObservationRejected:
                 # The verifier positively terminated. Preserve bound re-verification.
                 raise ObservationRejected("Production verifier stopped.", code="CHECKS_UNAVAILABLE") from None

@@ -49,7 +49,8 @@ def _guards(engine, navigation=None):
 
 
 def guard_location(row):
-    return {key: row[key] for key in ("path", "line", "call_line", "last_or_line") if key in row}
+    return {key: row[key] for key in ("path", "line", "call_line", "last_or_line", "visibility_line")
+            if key in row}
 
 
 def _repairs(task):
@@ -115,12 +116,23 @@ def classify(task, result, *, module=None):
 
 
 def _row(task, guard, result, identity, policy):
+    if "witness_error" in result:
+        raise Closed("Production witness unavailable. Check the local verifier.", code="CHECKS_UNAVAILABLE")
     prior = _repairs(task).get(guard.get("target"))
     status, failures = classify(task, result, module=prior and prior["module"])
     row = dict(guard_location(guard), status=status, failed=failures, receipt=identity)
     if autonomous(policy):
         row.update(original_sha256=guard["original_sha256"], mutated_sha256=guard["mutated_sha256"],
                    target=guard["target"])
+    if "counterexamples" in result:
+        examples = result["counterexamples"]
+        if (status == "detected" or not coordinated(policy)
+                or not policy["project_workflow"].get("production_checks")
+                or not isinstance(examples, list) or not 1 <= len(examples) <= 4
+                or not all(isinstance(s, str) and s and s.isprintable() for s in examples)
+                or len(" ".join(examples)) > 900):
+            raise Closed("Invalid guard counterexample.")
+        row["counterexamples"] = examples
     return row
 
 
@@ -147,9 +159,28 @@ def step(engine):
     def perform(_):
         trial = _Trial(engine.repo, task["head"], guard)
         try:
-            return engine.verification.observe(trial, task["head"], task["base"], task["spec_hash"])
+            result = engine.verification.observe(trial, task["head"], task["base"], task["spec_hash"])
         except ObservationRejected as exc:
-            return {"verification_error": exc.code or "JUNIT_INVALID"}
+            result = {"verification_error": exc.code or "JUNIT_INVALID"}
+        # An error in a new regression test is not a detection. Recheck a
+        # disputed mutation even when its supplemental suite was inconclusive.
+        prior = _repairs(task).get(guard.get("target"))
+        if coordinated(engine.policy) and engine.policy["project_workflow"].get("production_checks"):
+            status, _ = classify(task, result, module=prior and prior["module"])
+            if status == "detected" or (status == "inconclusive" and not prior):
+                return result
+            from .production_checks import require_driver
+            driver = engine.production_checks
+            require_driver(engine.policy, driver)
+            try:
+                examples = driver.counterexamples(engine.repo, trial, task["head"], engine.verification.config)
+            except ObservationRejected:
+                # Settle a terminated check once. Unknown transport failures
+                # still leave the original pending intent for reconciliation.
+                return {"witness_error": True}
+            if examples:
+                result = dict(result, counterexamples=examples)
+        return result
 
     result = engine.store.effect("guard-check", request, perform)
     rows.append(_row(task, guard, result, engine.store.last_effect_id, engine.policy))
@@ -174,6 +205,8 @@ def report(task):
     for index, row in enumerate(_observations(task), 1):
         rows.append(dict(id=f"G{index}", **guard_location(row),
                          status=row["status"], example_failures=row["failed"][:2]))
+        if row.get("counterexamples"):
+            rows[-1]["counterexamples"] = row["counterexamples"]
         if row.get("target") in repairs:
             rows[-1]["repair_module"] = repairs[row["target"]]["module"]
         if row.get("prior_location"):
@@ -195,6 +228,10 @@ def _resolved(guard, row, tests, allow_gap):
         return False
     if allow_gap and row["status"] == "gap":
         return True
+    if guard.get("counterexamples"):
+        # A witnessed change in public behavior rules out equivalence, even
+        # when both role responses cite a successful control.
+        return False
     if row["test_id"] not in tests:
         return False
     if "repair_module" in guard:
@@ -208,6 +245,8 @@ def _gap(guard, reason):
     if "last_or_line" in guard:
         call = f" on the last OR operand at line {guard['last_or_line']}"
     site = "prior guard location" if guard.get("prior_location") else "isolated guard check"
+    if guard.get("counterexamples"):
+        reason = "Confirmed difference on mutation. " + " ".join(guard["counterexamples"]) + " " + reason
     return dict(kind="testing", severity="medium", description=(
         f"{guard['path']}:{guard['line']} {site}{call} {guard['status']}. " + reason))
 
@@ -364,6 +403,19 @@ def review(task, output, *, batch=False):
                 links = _guard_links(task, output["findings"], gaps)
                 if links:
                     output["guard_links"] = links
+                # Only a measured difference can identify the same obligation
+                # across independent reviews. Neither G numbers nor line
+                # numbers alone establish that two observations are identical.
+                witnesses = []
+                guards = list(_observations(task))
+                for offset, (key, gap) in enumerate(gaps.items(), len(output["findings"])):
+                    guard = guards[int(key[1:]) - 1]
+                    if guard.get("counterexamples") and not guard.get("prior_location"):
+                        pair = guard["target"], guard["receipt"]
+                        witnesses.append(dict(target=pair[0], receipt=pair[1], reminder=offset,
+                                              binding=fingerprint([*pair, gap])))
+                if witnesses:
+                    output["witness_links"] = witnesses
         return dict(output, findings=[*output["findings"], *gaps.values()])
     return output
 
@@ -400,6 +452,8 @@ def require(engine):
     rows = task.get("guard_checks")
     if not isinstance(rows, list) or len(guards) != len(rows):
         raise Closed("Guard checks are missing for this candidate.")
+    if any(row.get("counterexamples") for row in rows):
+        raise Closed("Independent tests missed a verified counterexample.")
     # A previous attempt can contribute an obligation, never positive proof.
     # Reconstruct the prior location even when no current site matches.
     modules = {PurePosixPath(e["path"]).stem for e in task["frozen_tests"].get("edits", [])[1:]}

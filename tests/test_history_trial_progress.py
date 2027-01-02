@@ -11,6 +11,26 @@ from unittest.mock import Mock, patch
 from scripts.history_trials import run as lab
 
 
+class TrialEfficiency(unittest.TestCase):
+    def test_only_a_verified_delivery_with_complete_observations_can_meet_the_target(self):
+        trial = dict(outcome="verified", status="COMPLETED", merge="a"*40, calls=14, unknown=0)
+        call = dict(status="recorded", verdict="ready",
+                    usage=dict(input_tokens=24999, cached_input_tokens=24000, output_tokens=1))
+        turns = [dict(call, verdict="need_context"), *([call]*13)]
+        self.assertEqual(lab.efficiency(trial, turns), dict(
+            target="met", reported_tokens=350000, lookups=1, lookup_tokens=25000))
+        for key, value in (("merge", None), ("outcome", "hold"), ("status", "BLOCKED_POLICY")):
+            self.assertEqual(lab.efficiency(dict(trial, **{key: value}), turns)["target"], "unverified")
+        for usage in (dict(input_tokens=7), dict(output_tokens=0), {}):
+            score = lab.efficiency(trial, [*turns[:-1], dict(call, usage=usage)])
+            self.assertEqual(score, dict(target="unmeasured", reported_tokens=None, lookups=1, lookup_tokens=None))
+        zero = dict(call, usage=dict(input_tokens=0, output_tokens=0))
+        self.assertEqual(lab.efficiency(dict(trial, calls=15), [zero]*15)["target"], "exceeded")
+        self.assertEqual(lab.efficiency(dict(trial, unknown=1), turns)["target"], "unmeasured")
+        turns[-1] = dict(call, usage=dict(input_tokens=25001, output_tokens=0))
+        self.assertEqual(lab.efficiency(trial, turns)["target"], "exceeded")
+
+
 class TrialLog(StringIO):
     def __init__(self):
         super().__init__()

@@ -19,24 +19,29 @@ FIELDS = ("reserved_calls", "recorded_calls", "unknown_outcomes", "not_dispatche
 # Only identifiers cross the container boundary. The controller looks up its
 # own messages, never text or exception details from the candidate.
 DIAGNOSTICS = {
-    "test_selected_receipts_and_binding": "Select before reading receipts; retain identity checks and totals.",
+    "test_selected_receipts_and_binding": "Select before reading receipts. Keep identity checks and totals.",
     "test_verify_payload": "Consumed verify: accept object payload, reject a rehashed list.",
-    "test_partial": "Missing or split usage is partial. Sum observed input and output once.",
-    "test_not_started": "A requestless not_started model is unsent, not unknown or partial.",
-    "test_selected_metadata": "Reject unsafe status and invalid dates. Keep fractional UTC timestamps.",
-    "test_decision_status": "Accept controller statuses including NEEDS_DECISION. Pause is a flag.",
-    "test_legacy_and_binding": "Missing or started dispatch is unknown. Check request fingerprint and run.",
-    "test_requestless": "A legacy model intent with just id and kind counts as unknown.",
+    "test_partial": "Show - and partial for unknown-only or no counters, row and Total.",
+    "test_not_started": "Requestless not_started is unsent and complete.",
+    "test_selected_metadata": "Check status and date. Allow fractional UTC.",
+    "test_decision_status": "Allow NEEDS_DECISION. Pause is a flag.",
+    "test_legacy_and_binding": "Missing or started is unknown. Check fingerprint and run.",
+    "test_requestless": "Legacy model id and kind alone count as unknown.",
     "test_intent_payload": "Allow absent requests, reject explicit null or rehashed list payloads.",
     "test_verify_intent": "A verify intent requires an object payload and no dispatch_state.",
     "test_saved_intent": "Read requestless durable receipts and check the matching kind.",
     "test_codex_details": "Reject detail-only Codex usage, invalid counts and malformed providers.",
-    "test_unsent_receipt": "A not_started model must not have a durable receipt.",
+    "test_unsent_receipt": "Reject receipts for not_started.",
+    "test_late_receipt": "Publish a matching receipt at usage_report entry. Reject not_started, count started once. Test pending and abandoned.",
 }
 DRIVER = """
 import os, sys
 sys.path.insert(0, sys.argv.pop(1))
 forbidden = set(filter(None, sys.argv.pop(1).split(',')))
+late = sys.argv.pop(1)
+stage = os.path.join(os.environ['HOME'], 'staged.json')
+publishing = False
+published = False
 def audit(event, args):
     if event == 'open':
         path, _, flags = args
@@ -44,16 +49,34 @@ def audit(event, args):
             os._exit(91)
         if isinstance(path, (str, bytes)) and any('/'+run+'/receipts/' in os.fsdecode(path) for run in forbidden):
             os._exit(92)
+    elif publishing and event == 'os.rename' and args == (stage, late, -1, -1):
+        return
     elif event.startswith(('socket.', 'subprocess.', 'os.exec', 'os.spawn')) or event in (
             'os.system', 'os.posix_spawn', 'os.fork', 'os.mkdir', 'os.remove', 'os.rename',
             'os.rmdir', 'os.link', 'os.symlink', 'os.chmod', 'os.utime'):
         os._exit(93)
 sys.addaudithook(audit)
 from agent_runtime.project_cli import main
+if late:
+    from agent_runtime.usage import usage_report
+    def publish(frame, event, arg):
+        global publishing, published
+        if event == 'call' and frame.f_code is usage_report.__code__:
+            if published or os.path.lexists(late):
+                os._exit(95)
+            publishing = True
+            try:
+                os.replace(stage, late)
+                published = True
+            finally:
+                publishing = False
+    sys.setprofile(publish)
 try:
     code = main()
 except SystemExit:
     os._exit(94)  # A parser rejection is never evidence of validation.
+if late and not published:
+    os._exit(95)
 sys.exit(code)
 """
 
@@ -81,6 +104,7 @@ class HistoryChecks(unittest.TestCase):
         (self.runs.parent / "project.json").write_text('{"schema":1}', encoding="utf-8")
         self.env = dict(HOME=str(home), XDG_STATE_HOME=str(state), PATH=os.defpath, LC_ALL="C.UTF-8")
         self.hidden = set()
+        self.late = None
 
     def save(self, run, **changes):
         path = self.runs / run["run_id"] / "state.json"
@@ -113,16 +137,30 @@ class HistoryChecks(unittest.TestCase):
         return run
 
     def cli(self, flags, code):
+        late = ""
+        if self.late:
+            target, data = self.late
+            target.unlink(missing_ok=True)
+            late = str(target)
+            stage = Path(self.env["HOME"]) / "staged.json"
+            stage.write_bytes(data)
         command = [sys.executable, "-BIS", "-c", DRIVER, str(Path.cwd()), ",".join(sorted(self.hidden)),
-                   "history", "--product", str(self.product), "--usage", *flags]
+                   late, "history", "--product", str(self.product), "--usage", *flags]
         process = subprocess.run(command, cwd=self.product, env=self.env, stdin=subprocess.DEVNULL,
                                  capture_output=True, text=True, timeout=12)
+        if late and (process.returncode not in (0, 2) or not target.is_file()
+                     or target.read_bytes() != data or stage.exists()):
+            raise RuntimeError("Late receipt injection unavailable")
         self.assertEqual(process.returncode, code)
         self.assertNotIn(MARKER, process.stderr + process.stdout)
         self.assertNotIn("PRIVATE_CANARY", process.stderr + process.stdout)
         self.assertNotIn("Traceback", process.stderr)
         if code:
             self.assertEqual(process.stdout, "")
+            if late:
+                self.assertIn("Stopped.", process.stderr)
+                self.assertNotIn(str(target.parent), process.stderr)
+                self.assertNotIn(target.stem, process.stderr)
         else:
             self.assertEqual(process.stderr, "")
         return process.stdout
@@ -198,6 +236,12 @@ class HistoryChecks(unittest.TestCase):
         absent = self.add("b", 2, "COMPLETED", None)
         self.check([(split, metrics(2, 2, 0, 0, 18, True)), (absent, metrics(1, 1, 0, 0, None, True))],
                    metrics(3, 3, 0, 0, 18, True))
+        missing = metrics(1, 1, 0, 0, None, True)
+        self.check([(absent, missing)], missing, "--status", "COMPLETED")
+        unknown = self.add("c", 1, "FAILED")
+        self.save(unknown, model_calls=1, pending=dict(kind="model", id="a"*64, dispatch_state="dispatched"))
+        count = metrics(1, 0, 1, 0, None, True)
+        self.check([(unknown, count)], count, "--status", "FAILED")
 
     def test_not_started(self):
         unsent = self.add("c", 1, "FAILED")
@@ -318,6 +362,34 @@ class HistoryChecks(unittest.TestCase):
         self.check([(run, recorded)], recorded)
         self.save(run, model_calls=1, pending=dict(intent, dispatch_state="not_started"))
         self.reject()
+
+    def test_late_receipt(self):
+        """Publish after the snapshot, precisely before the second existence check."""
+        run = self.add("a", 1, "RUNNING", dict(input_tokens=13, output_tokens=4))
+        identity, = run["receipts"]
+        path = self.runs / run["run_id"] / "receipts" / (identity + ".json")
+        data = path.read_bytes()
+        run["receipts"].clear()
+        recorded = metrics(1, 1, 0, 0, 17)
+        unsent = metrics(1, 0, 0, 1, None)
+        for field in ("pending", "abandoned_effects"):
+            self.late = None
+            initial = dict(kind="model", id=identity, request=json.loads(data)["request"],
+                           dispatch_state="not_started")
+            self.save(run, **{field: initial if field == "pending" else [initial]})
+            path.unlink()
+            self.check([(run, unsent)], unsent)
+            path.write_bytes(data)
+            self.reject()
+            self.late = path, data
+            for dispatch in ("started", "dispatched", "not_started"):
+                intent = dict(kind="model", id=identity, request=json.loads(data)["request"],
+                              dispatch_state=dispatch)
+                self.save(run, **{field: intent if field == "pending" else [intent]})
+                if dispatch == "not_started":
+                    self.reject()
+                else:
+                    self.check([(run, recorded)], recorded)
 
 
 def main(args):

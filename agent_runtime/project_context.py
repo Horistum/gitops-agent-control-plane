@@ -422,7 +422,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         # another complete review turn. Resolve its import on the original
         # Git inputs before focusing, then price the result like any lookup.
         if len(payload["sources"]) < limits["context_files"]:
-            optional = named_dependency(engine, dict(payload, sources=original_sources))
+            optional = named_dependency(engine, payload, import_sources=original_sources)
     if (phase == "tester" and not previous and original_sources and workflow.get("autonomous_repair") == "v1"):
         from .project_navigation import named_dependency
         optional = named_dependency(engine, payload, import_sources=original_sources)
@@ -555,7 +555,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         # A first review can otherwise spend its only affordable repair on
         # rereading a complete candidate before making any decision.
         from .project_review_plan import lookup_decision
-        bound, why = lookup_decision(state, report, [(phase, current), *floors], payload, previous)
+        bound, why = lookup_decision(state, report, [(phase, current), *floors], payload, previous,
+                                     original_sources=original_sources)
         if bound is not None:
             limit_followups(bound, "coordination")
     reason = "role" if cap and available == cap["remaining"] else "tokens"

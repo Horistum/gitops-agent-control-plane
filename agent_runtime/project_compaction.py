@@ -93,6 +93,13 @@ def compact(engine, payload, previous, original_sources, *, same_head=True):
         if separate(engine.policy):
             from .project_incremental import narrow_review
             narrow_review(engine, candidate, original_sources)
+    elif (phase == "reviewer" and original_sources and repaired(task) and separate(engine.policy)
+          and "change_review" in retrieval):
+        # A lookup about a dependency must not inflate an already focused
+        # test-only review back to whole, unrelated production modules.
+        from .project_incremental import narrow_review
+        retrieval["change_review"] = dict(retrieval["change_review"])
+        narrow_review(engine, candidate, original_sources)
     elif phase != "reviewer":
         _optional(engine, candidate, previous)
         if (same_head and phase in {"tester", "architect_accept"} and original_sources and separate(engine.policy)

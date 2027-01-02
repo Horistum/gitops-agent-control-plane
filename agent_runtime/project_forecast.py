@@ -171,18 +171,20 @@ def _scenarios(state, roles, overhead, output, estimate, budget):
 def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
     """Quote alternative paths, never sum the review plan and full recovery."""
     from .project_review_plan import plan
-    estimate = plan(state, budget, [(r.role, r.base) for r in rows],
-                    current=_next_request(state, replacement, 0) is not None)
+    costs = [(r.role, r.base) for r in rows]
+    current = _next_request(state, replacement, 0) is not None
+    estimate = plan(state, budget, costs, current=current)
     if not estimate:
         return ""
     calls = state["policy"]["limits"]["model_calls"] - state.get("model_calls", 0)
 
     def alternative(name, tokens, route):
         text = f" | {name} ~{tokens} ({route.calls} calls)"
-        if route.headroom < 0:
-            text += f" short ~{-route.headroom} tokens"
+        if tokens > budget["remaining"]:
+            text += f" short ~{tokens - budget['remaining']} tokens"
         if route.calls > calls:
-            text += f" short {route.calls - calls} calls"
+            missing = route.calls - calls
+            text += f" short {missing} {'call' if missing == 1 else 'calls'}"
         if route.short_roles:
             text += " role limits " + ", ".join(route.short_roles)
         return text
@@ -190,6 +192,18 @@ def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
     text = f"one pass ~{estimate.delivery}"
     if estimate.delivery > budget["remaining"]:
         text += f" short ~{estimate.delivery - budget['remaining']} tokens"
+    if (state.get("task") or {}).get("test_repairs"):
+        # The next dispatch has no known quote when displaying a live forecast.
+        # Apply its measured rate too. Never discount the ledger's actual quote.
+        if not current:
+            role, floor = costs[0]
+            costs[0] = role, observed_cost(role, floor, budget["by_role"])
+        room = capacity(state, budget, costs)
+        if room and room.proof_plan:
+            route = room.proof_plan
+            text += alternative("with chief test transfer and fresh reviews", route.tokens, route)
+            if brief:
+                return text
     if estimate.repair:
         text += alternative("with production repair", estimate.repair.tokens, estimate.repair)
         if brief:

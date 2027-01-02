@@ -103,7 +103,8 @@ class EarlyChecks(unittest.TestCase):
         old = self.trial.state()
         for driver in (None, replace(self.driver, script="changed"),
                        replace(self.driver, adapter_digest="f"*64),
-                       replace(self.driver, diagnostics={"new": "Other contract"})):
+                       replace(self.driver, witnesses=()),
+                       replace(self.driver, diagnostics={**self.driver.diagnostics, "new": "Other contract"})):
             with self.assertRaisesRegex(Closed, "original production check"):
                 self.service.tick(production_checks=driver)
             self.assertEqual(self.trial.state(), old)

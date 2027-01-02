@@ -135,7 +135,7 @@ def role_step(engine):
     if reviewed is not None and project_repairs.coordinated(policy):
         from .project_coordination import collect, combine
         if task.get("coverage_review"):
-            output = combine(task, phase, output)
+            output = combine(task, phase, output, acceptance=engine.item()["acceptance"])
         elif routed["phase"] == phase and collect(engine, phase, output):
             return
     blocking = [row for row in output["findings"] if row["severity"] in {"medium", "high", "critical"}]

@@ -175,11 +175,15 @@ def sibling_spans(tree, hunks, lines, appended_test):
     return [(start, end) for start, end, _ in skipped]
 
 
-def _read_before(engine, path, source, seen, prior, parts):
+def _read_before(engine, path, source, seen, prior, parts, *, followup=False):
     """Match one exact recorded view. Never combine fragments from different turns."""
     from .project_focus import _excerpts
 
     sha = source["sha256"]
+    if followup and reviewed(seen, path, sha, parts):
+        # The current turn can already be narrower than the exact parent
+        # receipt. Require every current line in both independently.
+        return prior.get(path) == source or all(prior.get(q) == row for q, row in parts.items())
     if prior.get(path) == source and reviewed(seen, path, sha):
         return True
 
@@ -193,7 +197,7 @@ def _read_before(engine, path, source, seen, prior, parts):
     return matches(parts) or matches(_excerpts(engine, path, source, targeted=True))
 
 
-def review_inputs(engine, payload, originals):
+def review_inputs(engine, payload, originals, *, followup=False):
     """Require a matching checkpoint and exact observations before reusing reads."""
     from .project_focus import _verified_repair
 
@@ -203,8 +207,8 @@ def review_inputs(engine, payload, originals):
     role = payload["phase"]
     if (role not in {"tester", "architect_accept", "reviewer"}
             or not coordinated(engine.policy) or not task.get("review_checkpoint")
-            or task.get("revision_hunks") or task.get("requested_files") or task.get("context_rounds")
-            or payload.get("omitted_paths") or not patch or review.get("truncated") is not False
+            or task.get("revision_hunks") or not patch or review.get("truncated") is not False
+            or not followup and (task.get("requested_files") or task.get("context_rounds") or payload.get("omitted_paths"))
             or review.get("base") != task["base"] or review.get("head") != task["head"]
             or review.get("patch_sha256") != digest(patch.encode())):
         return {}, {}
@@ -232,12 +236,15 @@ def review_inputs(engine, payload, originals):
 
 def narrow_review(engine, payload, originals):
     """Use only current Git sources, without carrying forward a prior verdict."""
-    from .project_focus import _excerpts
+    from .project_focus import _excerpts, bind_review_windows
+    from .project_windows import supplied
 
-    seen, prior = review_inputs(engine, payload, originals)
+    task, role = engine.task, payload["phase"]
+    followup = (role == "reviewer" and task.get("context_rounds") and task.get("requested_files")
+                and task.get("context_activity") and task["context_activity"][-1].get("kind") == "need_context")
+    seen, prior = review_inputs(engine, payload, originals, followup=followup)
     if not prior:
         return
-    task, role = engine.task, payload["phase"]
     review = payload["retrieval"]["change_review"]
     frozen = task["frozen_tests"]
     same = role in {"tester", "architect_accept"}
@@ -248,10 +255,12 @@ def narrow_review(engine, payload, originals):
     if role == "tester":
         references += canonical(task["supplement"]).decode()
     sources = payload["sources"]
-    pinned = explicit(task) | set(engine.policy["test_paths"])
+    pinned = explicit({"context": task.get("context", [])}) | set(engine.policy["test_paths"])
+    requested = task.get("requested_files", [])
     trimmed = []
     for path in review["modified_originals"]:
-        if path in pinned or path not in task["working_set"] or not path.endswith(".py") or "#L" in path:
+        if (path in pinned or path in requested or path not in task["working_set"]
+                or not path.endswith(".py") or "#L" in path):
             continue
         source = originals[path]
         rows = {k: v for k, v in sources.items() if k == path or v.get("excerpt") and k.startswith(path + "#L")}
@@ -259,14 +268,19 @@ def narrow_review(engine, payload, originals):
         if (not parts or len(sources) - len(rows) + len(parts) > engine.policy["limits"]["context_files"]
                 or len(canonical(parts)) + 512 >= len(canonical(rows))):
             continue
-        if not _read_before(engine, path, source, seen, prior, parts):
+        if (any(not supplied(q, parts) for q in requested if q.startswith(path + "#L"))
+                or not _read_before(engine, path, source, seen, prior, parts, followup=followup)):
             continue
         for key in rows:
             del sources[key]
         sources.update(parts)
         trimmed.append(path)
     if trimmed:
+        if followup:
+            from .project_repeats import focus_frozen
+            focus_frozen(engine.policy, task, payload, seen)
         review["focused_files"] = list(dict.fromkeys(review.get("focused_files", []) + trimmed))
+        bind_review_windows(engine, payload)
         if same:
             review["incremental"] = dict(same_head=True, paths=trimmed)
             review["source_note"] = ("Excerpts omit unchanged functions, unrelated dispatch bodies and option "

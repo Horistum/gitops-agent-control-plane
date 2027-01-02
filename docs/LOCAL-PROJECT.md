@@ -588,6 +588,14 @@ This forecast gives optional reads a lower priority than completing
 review and correction. Only the actual request and mandatory reserves
 determine admission. No forecast raises a cap or replaces a test.
 
+After a test correction, the controller also estimates a possible chief
+transfer of one unused production slot. The forecast includes any remaining
+ordinary test repair, a consultation, the additional tester and fresh
+reviews. It checks the aggregate and per-role limits and prices alternative
+routes separately. Optional review lookups yield to a viable correction.
+If another correction cannot fit, the current mandatory review still runs
+when affordable. A forecast neither transfers a slot nor authorizes a merge.
+
 New developer turns retain useful dependency excerpts alongside planned
 edit regions when space permits. A `synthesis turn` asks the developer to
 finish or identify a blocker after repeated overlapping reads have delivered
@@ -676,6 +684,24 @@ of the repaired candidate and intact independent tests before using excerpts.
 Critical work, truncated patches and unsupported syntax keep the normal
 source selection. Source limits apply throughout. Missing essential
 evidence still calls for a lookup or a block.
+
+For a coordinated follow-up the controller checks the intended production
+ranges, blob hashes and line content against Git. A complete authored test
+body may exclude a known generated adapter. A truncated range or a missing
+requested line retains the ordinary lookup rules. Optional reads can include
+small imported reader methods called by the API in the objective. A partial
+answer to an omitted dependency keeps its original omission visible.
+
+On coordinated Python tasks the mutation sampler can prioritize up to two
+possible timing gaps within its existing limit, after previously disputed
+targets. A `visibility_line` identifies an earlier presence check that could
+mask a later rejection. The tester should vary when a file becomes visible
+and compare a valid arrival with the disputed one. This static hint supplies
+no execution evidence. A pinned production driver can designate up to four
+checks to compare surviving mutations against a clean snapshot. Only the
+same measured target and receipt under the same criteria can combine two
+different review directions into one test obligation. The tester receives
+both descriptions. Every changed candidate still requires fresh evidence.
 
 With delivery economy, direct Codex can receive a small sibling module
 imported by a supplied Python file when the objective names its API.

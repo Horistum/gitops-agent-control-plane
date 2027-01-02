@@ -29,8 +29,9 @@ containing Codex CLI 0.180.0 with `CODEX_BIN` if needed.
 ```
 
 The launcher checks its own revision, stable Python 3.15 and Codex
-login. It creates a separate detached controller, runs its self-test,
-pulls the pinned Podman image if missing and checks the product without
+login. It creates a separate detached controller and runs its self-test
+and offline timing, cost and review regressions using trusted fixtures.
+It pulls the pinned Podman image if missing and checks the product without
 generation. Append `--start` to the **bash** invocation for one live
 trial with the same checks, up to 20 calls, 450,000 admission tokens
 and permission for a verified private merge. This can consume provider
@@ -42,6 +43,16 @@ context totals and usage when results are available. In `results.json`,
 a turn's `lookup_reason` explains an available follow-up and `lookup_limit`
 identifies a restriction. `secondary_matches` counts extra search locations.
 Neither an allowed follow-up nor a search match proves a file was read.
+
+The `efficiency` entry measures a single trial. The comparison target is
+at most 14 reservations and 350,000 reported input plus output tokens.
+Cached input is included once. Lookup tokens are the subset spent on
+`need_context` replies. A verified delivery with complete counters records
+`met` or `exceeded`. A verified delivery with incomplete counters records
+`unmeasured`. All other outcomes record `unverified`, even when inexpensive.
+The benchmark has no effect on admission, retries, approvals or the trial
+exit code. Compare fresh trials on the same product and report the full
+cost of any continuations.
 
 ## Early production verification
 
@@ -75,6 +86,33 @@ one existing production repair. It cannot grant extra calls, tokens, file
 access or approval. A manually approved run can finish its normal merge
 and postmerge stages with the same controller. Only the local trial driver
 can attest to a verified trial.
+
+### Late receipts and incomplete totals
+
+The driver stages a valid receipt in its temporary directory. In a separate
+CLI process a profile hook publishes it atomically at entry to `usage_report`.
+The hook neither changes the function's result nor relies on a delay.
+The driver checks the published bytes and allows only that rename during
+the hook. If the hook misses its boundary the observation is unavailable.
+
+Both pending and abandoned intents use the following matrix in text and JSON.
+
+| Dispatch state | Receipt visible | Required result |
+|---|---|---|
+| `not_started` | Never | One unsent, no tokens, complete |
+| `not_started` | Before inspection or at the boundary | Exit 2, empty stdout, sanitized error |
+| `started` or `dispatched` | At the boundary | Exactly one recorded call |
+
+Separate filtered cases require a dash and a partial marker on both the
+row and total for an unknown call or a recorded call without counters.
+An unsent-only control must remain complete.
+
+These two checks also run on an isolated mutation that survives the
+independent suite. If the mutation fails, a fresh clean snapshot of the
+same head must pass the subset. The controller records only trusted labels.
+A demonstrated difference requires independent test coverage even if both
+reviews claim equivalence. Successful external checks alone cannot close a
+gap. A disputed site with an inconclusive recheck retains the same comparison.
 
 ## Compare a retained candidate and a diagnostic patch offline
 

@@ -227,6 +227,9 @@ def print_status(root, *, historical=False, limits=None):
         counts = {name: sum(row["status"] == name for row in checks)
                   for name in ("detected", "survived", "inconclusive")}
         rows.append(("Guard checks", " | ".join(f"{key} {count}" for key, count in counts.items())))
+        missed = sum(bool(row.get("counterexamples")) for row in checks)
+        if missed:
+            rows.append(("Proven test gaps", f"{missed} mutations changed observed behavior | see agentctl diff"))
         if (task.get("frozen_tests") or {}).get("guard_repairs") and task.get("phase") != "independent_verify":
             from .project_evidence import report as guard_report
             unmatched = sum(1 for row in guard_report(task) if row.get("prior_location"))

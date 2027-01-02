@@ -32,7 +32,13 @@ def _proof_findings(result):
     """Bind the reviewer and its measured guard to one method, keeping both reasons."""
     repairs = {(row["target"], row["receipt"]) for row in result.get("guard_repairs", [])}
     findings = result["findings"]
-    linked, reminders = {}, set()
+    linked, reminders, witnesses = {}, set(), {}
+    for link in result.get("witness_links", []):
+        pair = link["target"], link["receipt"]
+        reminder = link["reminder"]
+        if (pair in repairs and 0 <= reminder < len(findings)
+                and link["binding"] == fingerprint([*pair, findings[reminder]])):
+            witnesses[reminder] = pair
     for link in result.get("guard_links", []):
         pair = link["target"], link["receipt"]
         report, reminder = link["finding"], link["reminder"]
@@ -40,14 +46,22 @@ def _proof_findings(result):
                 and link["binding"] == fingerprint([*pair, findings[report], findings[reminder]])):
             linked[report] = findings[reminder]["description"]
             reminders.add(reminder)
+            if reminder in witnesses:
+                witnesses[report] = witnesses[reminder]
     for index, finding in enumerate(findings):
         if index not in reminders and finding["severity"] in {"medium", "high", "critical"}:
-            yield dict(finding, guard_evidence=linked[index]) if index in linked else finding
+            row = dict(finding)
+            if index in linked:
+                row["guard_evidence"] = linked[index]
+            if index in witnesses:
+                row["_witness"] = witnesses[index]
+            yield row
 
 
-def _cases(results):
-    """Deduplicate identical findings only. An AC number does not identify a defect."""
-    seen, rows = set(), []
+def _cases(results, *, acceptance=()):
+    """Keep distinct findings separate. One measured behavior can share one paired test."""
+    seen, rows, measured = set(), [], {}
+    behavior = sorted(r["id"] for r in acceptance if r["kind"] == "behavior")
     for role, result in results:
         gaps = _gaps(result)
         affected = sorted({row["criterion_id"] for row in gaps})
@@ -63,13 +77,23 @@ def _cases(results):
                 pairs.append((dict(kind="evidence", severity="medium", description=evidence),
                               [gap["criterion_id"]]))
         for finding, ids in pairs:
+            witness = finding.pop("_witness", None)
+            if witness and not ids:
+                # Match attach(): an optimistic opinion has no explicit gap.
+                # A measured reminder belongs to the behavior criteria.
+                ids = behavior
             # Whitespace can be the disputed input. Do not normalize examples.
-            key = (finding["kind"], finding["severity"], finding["description"],
+            key = (witness, finding["kind"], finding["severity"], finding["description"],
                    finding.get("guard_evidence"),
                    finding.get("gap_evidence"), tuple(ids))
             if key not in seen:
                 seen.add(key)
+                if witness and (witness, tuple(ids)) in measured:
+                    measured[witness, tuple(ids)].setdefault("also_cover", []).append(dict(role=role, **finding))
+                    continue
                 rows.append(dict(id=f"Q{len(rows)+1}", role=role, criteria=ids, **finding))
+                if witness:
+                    measured[witness, tuple(ids)] = rows[-1]
     return rows
 
 
@@ -215,7 +239,7 @@ def collect(engine, role, output):
             or any(row["severity"] != "medium" for row in findings)):
         return False
     result = {key: output[key] for key in ("summary", "findings", "acceptance_evidence",
-                                          "verdict", "guard_repairs", "guard_links") if key in output}
+                                          "verdict", "guard_repairs", "guard_links", "witness_links") if key in output}
     checkpoint = _checkpoint(engine) if mixed else task["review_checkpoint"]
     batch = dict(checkpoint=checkpoint, review=result, binding=fingerprint([checkpoint, result]))
     if not _affordable(engine, batch):
@@ -225,7 +249,7 @@ def collect(engine, role, output):
     return True
 
 
-def combine(task, role, output):
+def combine(task, role, output, *, acceptance=()):
     """An agreeing second review never cancels a first review's blocking finding."""
     batch = task.get("coverage_review")
     if not batch:
@@ -246,11 +270,12 @@ def combine(task, role, output):
             kind="correctness", severity="medium", description=output["summary"])])
     merged = dict(output, findings=[*review["findings"], *output["findings"]],
                   summary=review["summary"][:900] + "\n" + output["summary"][:900],
-                  coordinated_cases=_cases([("reviewer", review), (role, output)]))
+                  coordinated_cases=_cases([("reviewer", review), (role, output)], acceptance=acceptance))
     if (production_required(review) and output["verdict"] in {"ready", "fix"}
             and all(f["kind"] in {"correctness", "testing", "evidence"} for f in _blocking(output))):
         merged["mixed_review"] = True
     merged.pop("guard_links", None)  # Positions were local to each independent review.
+    merged.pop("witness_links", None)
     merged["acceptance_evidence"] = [*_gaps(review), *output["acceptance_evidence"]]
     guards = {r["target"]: r for result in (review, output) for r in result.get("guard_repairs", [])}
     if guards:
