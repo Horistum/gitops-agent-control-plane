@@ -12,6 +12,23 @@ Tags use `vMAJOR.MINOR.PATCH`, exactly matching the tested distribution version.
 Do not restart numbering merely because a repository becomes public. A merged
 source revision is not a claim that a GitHub release or registry upload exists.
 
+## Unreleased changes
+
+- This source revision adds the packaged owner pilot, an opt-in loopback
+  reasoning command and an interactive project setup command. The source
+  and installed launchers share their command implementations.
+- Completed and cancelled runs reject changes to their outcome. A repeated
+  cancel on a cancelled run is idempotent. Pause and continue remain available
+  for backup and maintenance. Replanning and replacement calls respect the
+  remaining lifetime budget.
+- A completed decision presents the latest verified archived candidate.
+  Its head can differ from the merge revision in status. Approval actions now
+  appear in the action list. Reload decision hashes before acting.
+- Runtime bytes changed. Settle active effects with the original runtime,
+  back up the paused run and follow the [upgrade procedure](OPERATIONS.md).
+  Recommission workers bound to the old runtime. No portable core, provider
+  protocol, release tag or production deployment is changed by this PR.
+
 ## Compatibility and support
 
 Patch releases fix compatible defects, packaging and documentation. Minor

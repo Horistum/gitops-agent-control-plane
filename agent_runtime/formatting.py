@@ -1,6 +1,7 @@
 """Human-readable projections; JSON remains the status/decision default."""
 from .diagnostics import safe_text
-from .explain import evidence_summary
+from .explain import evidence_summary, launcher
+from .recovery import TERMINAL
 
 
 def _text(value):
@@ -37,15 +38,20 @@ def decision_table(value):
     rows = [("Run", value["run_id"]), ("Status", value["status"]), ("Paused", value["paused"]),
             ("Phase", value["phase"]), ("Item", item.get("id")), ("Attempt", value["attempt"]),
             ("Risk", value["risk"]), ("Base", value["base"]), ("Head", value["head"]),
+            ("Merge commit", value.get("merge_sha")),
             ("Reason", diagnostic.get("message") or value.get("reason")), ("Error code", diagnostic.get("code")),
             ("Diagnostic ID", diagnostic.get("id")), ("Approvable", value["approvable"]),
             ("Approval purpose", value.get("approval_purpose")),
             ("Binding", value["binding"]), ("Decision hash", value["decision_hash"]),
             ("Pending effect", value["pending_effect"]),
-            ("Owner actions", ", ".join(value["actions"]) or "none")]
+            ("Maintenance" if value["status"] in TERMINAL else "Owner actions",
+             ", ".join(value["actions"]) or "none")]
     lines = [table(rows)]
+    if value.get("archived"):
+        lines.append("\nShowing the last completed candidate and its verification history.")
     if value.get("approval_findings"):
-        lines.append("\nThis item requires owner approval of the exact candidate after severe findings.")
+        lines.append("\nSevere findings required owner approval of this candidate." if value.get("archived") else
+                     "\nThis item requires owner approval of the exact candidate after severe findings.")
         for record in value["approval_findings"]:
             lines.append("  " + _text(
                 f"Attempt {record['attempt']} / {record['phase']} / {', '.join(record['severities'])} "
@@ -60,7 +66,8 @@ def decision_table(value):
         lines.append("\nEvidence (complete details remain in --format json):")
         for name, proof in value["evidence"].items():
             lines.append("  " + name + ": " + evidence_summary(name, proof))
-    lines.append("\nUse agent-control explain for conditions and exact recovery commands.")
+    if value["status"] not in TERMINAL:
+        lines.append("\nUse " + " ".join(launcher()) + " explain for conditions and exact recovery commands.")
     return "\n".join(lines)
 
 
@@ -78,6 +85,8 @@ def explain_text(value):
     else:
         lines.append("No automatic recovery is recommended. Inspect the cause and the conditional actions below."
                      if status["status"] not in {"COMPLETED", "CANCELLED"} else "No recovery action is needed.")
+    if value.get("resume_command"):
+        lines += ["To run until the next stop", "  " + value["resume_command"]]
     lines += ["  " + step for step in value["guidance"]]
     if diagnostic.get("details"):
         lines += ["", "Failure details", table([(str(k), v) for k, v in diagnostic["details"].items()])]
@@ -89,7 +98,13 @@ def explain_text(value):
     if value["pending_receipt"]:
         receipt = value["pending_receipt"]
         lines += ["", table([("Receipt", receipt["path"]), ("Present", receipt["present"])]), receipt["note"]]
-    lines += ["", "Owner actions and conditions"]
+    if value.get("attempts"):
+        lines += ["", "Recent archived attempts"]
+        for row in value["attempts"]:
+            lines.append("  " + _text(row["item"]) + " / " + _text(row["attempt"]) + "  " +
+                         row["status"] + "  merge " + _text(row["merge_sha"]) +
+                         "  tests passed " + _text(row["tests_passed"]))
+    lines += ["", "Maintenance" if status["status"] in TERMINAL else "Owner actions and conditions"]
     for row in value["actions"]:
         lines += [row["id"] + (" (conditional)" if row["enabled"] else " (unavailable)") + ": " + row["description"],
                   "  " + row["condition"], "  " + row["command"]]
@@ -107,7 +122,9 @@ def explain_text(value):
               + " | ID " + _text(row.get("id")) for row in value["diagnostics"]["events"]]
     lines += ["", table([("Reserved calls", value["usage"]["reserved_calls"]),
                          ("Recorded calls", value["usage"]["recorded_calls"]),
-                         ("Unknown outcomes", value["usage"]["unknown_outcomes"])])]
+                         ("Unknown outcomes", value["usage"]["unknown_outcomes"]),
+                         ("Not dispatched", value["usage"].get("not_dispatched")),
+                         ("Calls without usage", value["usage"].get("calls_without_usage"))])]
     for warning in value["warnings"]:
         lines.append("Observation unavailable: " + warning)
     lines += ["", value["observation_note"]]

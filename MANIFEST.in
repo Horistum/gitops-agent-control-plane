@@ -1,17 +1,20 @@
-include LICENSE NOTICE TRADEMARKS.md *.md pyproject.toml MANIFEST.in .gitignore
+include LICENSE NOTICE TRADEMARKS.md *.md pyproject.toml MANIFEST.in .gitignore .gitattributes
+recursive-include agent_pilot *.py *.json
 include requirements*.txt
 include CONTROL-CORE.lock.json PORTABLE-ORIGINS.json
 recursive-include control_plane_core *.py *.md *.json
 recursive-include agent_worker *.py *.md *.json
 recursive-include agent_runtime *.py
+recursive-include experiments *.py
 recursive-include reference_runtime *.py
 recursive-include docs *.md
-include docs/media/agentctl-tour.gif docs/media/social-preview.png
+include docs/media/agentctl-tour.gif docs/media/scale-to-zero.gif docs/media/social-preview.png
 recursive-include config *.json
 recursive-include schemas *.json *.md
 recursive-include examples *
 recursive-include scripts *.py *.sh agentctl
 recursive-include tests *.py
+include .github/.python-version
 recursive-include .github *.md *.yml *.json CODEOWNERS
 include validation/README.md
 prune .git

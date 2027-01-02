@@ -226,13 +226,51 @@ class OperationalRuntimeTests(unittest.TestCase):
         action(engine.root,'pause')
         with self.assertRaises(Exception):upgrade(engine.root,suspend=True)
 
+    def test_suspended_upgrade_clears_retired_stop_but_preserves_log_and_receipts(self):
+        from agent_runtime.actions import upgrade
+        from agent_runtime.diagnostics import recent_events
+
+        def block_plan(payload, result, _call):
+            if payload["phase"] == "architect":
+                result.update(verdict="blocked", summary="Plan missing context.")
+
+        engine = self.start(InProcessProvider(block_plan))
+        held = self.drive(engine)
+        self.assertEqual(held["reason"], "Plan missing context.")
+        event_id = held["diagnostic"]["id"]
+        receipts = engine.state["receipts"]
+        self.assertTrue(receipts)
+        saved = {path: path.read_bytes() for path in (engine.root / "receipts").glob("*.json")}
+        self.assertTrue(saved)
+
+        action(engine.root, "pause")
+        upgrade(engine.root, suspend=True)
+        paused = Store(engine.root).state
+        self.assertTrue(paused["paused"])
+        self.assertNotIn("reason", paused)
+        self.assertNotIn("diagnostic", paused)
+        self.assertEqual(paused["receipts"], receipts)
+        self.assertEqual({path: path.read_bytes() for path in saved}, saved)
+        self.assertIn(event_id, [event["id"] for event in recent_events(engine.root)["events"]])
+        resumed = action(engine.root, "continue")
+        self.assertEqual((resumed["status"], resumed["phase"]), ("RUNNING", "reconcile"))
+        self.assertIsNone(resumed["reason"])
+        self.assertIsNone(resumed["diagnostic"])
+        self.assertEqual(resumed["model_calls"], held["model_calls"])
+
     def test_budget_exhaustion_cannot_be_reset_by_replan(self):
         self.policy['limits']['model_calls']=1
         provider=InProcessProvider();engine=self.start(provider)
         result=self.drive(engine)
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)
-        action(engine.root,'replan')
+        from agent_runtime.service import RunService
+        before = (engine.root / "state.json").read_bytes()
+        self.assertFalse(result["recovery"]["replan"])
+        self.assertNotIn("replan", RunService(engine.root).decision()["actions"])
+        with self.assertRaisesRegex(Closed, "budget"):
+            action(engine.root, "replan")
+        self.assertEqual((engine.root / "state.json").read_bytes(), before)
         result=self.drive(Controller(engine.root,reasoning=provider))
         self.assertEqual(result['status'],'BLOCKED_POLICY',result)
         self.assertEqual(len(provider.calls),1)

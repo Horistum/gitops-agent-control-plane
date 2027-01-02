@@ -82,6 +82,14 @@ class OperationalPathTests(unittest.TestCase):
                 return result
         self.fail("Run did not reach a decision")
 
+    def test_changed_paths_include_both_sides_of_a_rename(self):
+        repo = GitRepository(self.config["product"], "main")
+        base = repo.resolve("main")
+        repo.text("config", "diff.renames", "true")
+        repo.text("mv", "app.py", "other name.py")
+        repo.text("commit", "-qm", "Rename without changing contents")
+        self.assertCountEqual(repo.changed(base, repo.resolve("main")), ["app.py", "other name.py"])
+
     def test_preview_counts_changes_to_all_categories_on_exact_base(self):
         self.config.update(allowed_paths=["*.py"], protected_paths=["*.py"],
                            test_paths=["*.py"], critical_paths=["*.py"])

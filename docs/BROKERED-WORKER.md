@@ -8,7 +8,7 @@ The worker has no command, test execution, web, MCP, app, goal, subagent, plugin
 
 ## Pin and anonymous capability check
 
-Codex 0.153.4 does not expose the exec-only `--ignore-user-config` and `--ignore-rules` options on app-server. The worker uses actual advertised `app-server --strict-config --stdio` flags, rejects configuration/instruction/plugin ingress in its dedicated home, and checks every capability override through `config/read` before dispatch. Managed permission requirements must allow the named profile.
+Neither Codex 0.153.4 nor 0.180.0 exposes the exec-only `--ignore-user-config` and `--ignore-rules` options on app-server. The worker uses actual advertised `app-server --strict-config --stdio` flags, rejects configuration/instruction/plugin ingress in its dedicated home, and checks every capability override through `config/read` before dispatch. Managed permission requirements must allow the named profile.
 
 The following command generates the experimental official schema, checks its digest, initializes an anonymous app-server, and verifies effective configuration and permissions. It does not read authentication or create threads/turns:
 
@@ -18,7 +18,21 @@ python -m agent_worker.capabilities --codex codex \
   --expected-schema-sha256 2af3f81b7de53f1b1bc7ce6e7349288b200ecf6f6c59405d632cf6ca1d5be1d0
 ```
 
-The reviewed schema bundle contains 416 files. Dynamic tools are experimental; a different CLI/schema needs explicit review. The anonymous capability command was exercised against the actual pinned binary. Controlled subprocess fixtures test dispatch, retrieval, revisions, histories, errors and crash boundaries. Neither is evidence that a live provider turn passed on a deployment host.
+The 0.153.4 bundle contains 416 files. For 0.180.0 set both the expected
+version and schema pin together in the check and in the profile below.
+
+| CLI version | Schema files | SHA-256 |
+| --- | ---: | --- |
+| `codex-cli 0.153.4` | 416 | `2af3f81b7de53f1b1bc7ce6e7349288b200ecf6f6c59405d632cf6ca1d5be1d0` |
+| `codex-cli 0.180.0` | 501 | `774e9f02543e5a153e5d31843476cd290151e089d35e7568ad2669913696637d` |
+
+The newer configuration must also expose empty `PreModelRequest` and
+`PostModelRequest` lists. Unexpected or nonempty hooks fail the check.
+Run `python3 -S scripts/check_codex_cli.py 0.180.0` with the matching CLI
+on PATH to reproduce the anonymous checks and the direct adapter's loopback
+success and HTTP 429 cases. This cannot replace the worker smoke attestation.
+
+Dynamic tools are experimental. A different CLI or schema needs explicit review. The anonymous capability command was exercised against the actual pinned binary. Controlled subprocess fixtures test dispatch, retrieval, revisions, histories, errors and crash boundaries. Neither is evidence that a live provider turn passed on a deployment host.
 
 ## Configuration and commissioning
 

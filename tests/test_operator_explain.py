@@ -4,6 +4,7 @@ import http.client
 import io
 import itertools
 import json
+import os
 from pathlib import Path
 import shlex
 import tempfile
@@ -13,6 +14,7 @@ from unittest.mock import patch
 
 from control_plane_core import required_reviews, workflow_transition
 from agent_runtime.actions import action, upgrade
+from agent_runtime.backup import backup, restore
 from agent_runtime.cli import main
 from agent_runtime.controller import Controller
 from agent_runtime.diagnostics import record
@@ -67,6 +69,8 @@ class OperatorExplainTests(unittest.TestCase):
         self.assertEqual(shlex.split(report["next_action"]["command"]),
                          ["agent-control", "tick", "--state", str(engine.root)])
         self.assertEqual(report["usage"]["reserved_calls"], 0)
+        self.assertEqual(shlex.split(report["resume_command"]),
+                         ["agent-control", "resume", "--state", str(engine.root)])
 
     def test_default_json_remains_and_human_formats_expose_result_and_exact_binding(self):
         engine = self.start()
@@ -141,7 +145,12 @@ class OperatorExplainTests(unittest.TestCase):
         retry = next(row for row in report["actions"] if row["id"] == "retry-effect")
         self.assertFalse(retry["enabled"])
         self.assertIn("No model-call budget remains", retry["condition"])
+        self.assertNotIn("retry-effect", report["decision"]["actions"])
         self.assertIsNone(report["next_action"])
+        before = (engine.root / "state.json").read_bytes()
+        with self.assertRaisesRegex(Closed, "budget"):
+            action(engine.root, "retry-effect", engine.state["pending"]["id"])
+        self.assertEqual((engine.root / "state.json").read_bytes(), before)
         store = Store(engine.root)
         store.state["goal"]["objective"] = "Changed saved authority"
         store.save()
@@ -208,6 +217,17 @@ class OperatorExplainTests(unittest.TestCase):
         engine = self.start(approval=True); self.drive(engine)
         service = RunService(engine.root); report = service.explain()
         self.assertEqual(report["next_action"]["id"], "approve")
+        self.assertEqual(report["decision"]["actions"].count("approve"), 1)
+        self.assertEqual([row["id"] for row in report["actions"]].count("approve"), 1)
+        self.assertIsNone(report["resume_command"])
+        with patch.dict(os.environ, {"AGENT_CONTROL_LAUNCHER": "checkout"}):
+            checkout = service.explain()
+            output = self.cli("decision", "--state", str(engine.root), "--format", "table")
+            self.assertIn("./scripts/agentctl run explain", output)
+            self.assertIn("approve", next(line for line in output.splitlines() if line.startswith("Owner actions")))
+            self.assertEqual(shlex.split(checkout["next_action"]["command"]),
+                             ["./scripts/agentctl", "run"] + shlex.split(report["next_action"]["command"])[1:])
+            self.assertEqual(checkout["decision"], report["decision"])
         self.assertIn("Negative control", report["evidence_summaries"]["independent_baseline"])
         record(engine.root, engine.state, exc=Closed("a later observation"), operation="test")
         # A read-only ref observation is not part of the approval decision hash.
@@ -234,6 +254,80 @@ class OperatorExplainTests(unittest.TestCase):
         self.assertIn(b"return 2", engine.repo.read(product["base_ref_sha"], "app.py"))
         self.assertEqual((self.product / "app.py").read_bytes(), original)
         self.assertIsNone(report["next_action"])
+        service = RunService(engine.root)
+        archived = engine.state["archive"][-1]
+        decision = report["decision"]
+        self.assertTrue(decision["archived"])
+        self.assertEqual(decision["item"]["id"], report["status"]["item"])
+        self.assertEqual(decision["reviews"], archived["role_results"])
+        for name in ("head", "base", "merge_sha", "attempt", "risk"):
+            self.assertEqual(decision[name], archived[name])
+        self.assertEqual(decision["evidence"]["postmerge_evidence"], archived["postmerge_evidence"])
+        self.assertTrue(decision["evidence"]["goal_evidence"]["passed"])
+        self.assertEqual(report["attempts"][0]["tests_passed"], 2)
+        self.assertEqual(report["attempts"][0]["status"], "COMPLETED")
+        with patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="color.ui",
+                        GIT_CONFIG_VALUE_0="always"):
+            diff = service.diff(decision["decision_hash"])["diff"]
+        self.assertIn("+    return 2", diff)
+        self.assertTrue(diff.endswith("\n"))
+        self.assertNotIn("\x1b", diff)
+        self.assertFalse(decision["approvable"])
+        self.assertIsNone(decision["binding"])
+        self.assertIsNone(decision["approval_purpose"])
+        self.assertIsNone(report["resume_command"])
+        self.assertEqual(decision["actions"], ["pause"])
+        self.assertEqual([row["id"] for row in report["actions"] if row["enabled"]], ["pause"])
+        rendered = self.cli("decision", "--state", str(engine.root), "--format", "table")
+        self.assertIn(archived["merge_sha"], rendered)
+        self.assertIn("postmerge_evidence", rendered)
+        self.assertIn("TASK1:test_value", rendered)
+        before = (engine.root / "state.json").read_bytes()
+        for name in ("cancel", "replan", "approve", "approve-work", "reverify", "reconcile"):
+            with self.subTest(name=name), self.assertRaisesRegex(Closed, "already ended"):
+                service.act(name, decision["decision_hash"])
+        self.assertEqual((engine.root / "state.json").read_bytes(), before)
+        self.assertEqual(engine.repo.resolve("main"), archived["merge_sha"])
+        # Backup and upgrade require pausing even after successful delivery.
+        service.act("pause", decision["decision_hash"])
+        with self.assertRaisesRegex(Closed, "changed"):
+            service.diff(decision["decision_hash"])
+        backup(engine.root, self.root / "done.zip")
+        restored = self.root / "restored"
+        restore(self.root / "done.zip", restored)
+        self.assertTrue(upgrade(restored)["paused"])
+        self.assertEqual(action(restored, "continue")["status"], "COMPLETED")
+        self.assertEqual(RunService(restored).decision()["evidence"], decision["evidence"])
+
+    def test_owner_replan_limit_and_cancel_are_final_across_restarts(self):
+        def blocked(payload, output, _):
+            if payload["phase"] == "architect":
+                output["working_set"] = ["tools/test.py"]
+
+        engine = self.start()
+        engine.reasoning = InProcessProvider(blocked)
+        service = RunService(engine.root)
+        for attempt in (1, 2, 3):
+            self.assertEqual(self.drive(engine)["status"], "BLOCKED_POLICY")
+            report = service.explain()
+            self.assertEqual(report["decision"]["attempt"], attempt)
+            self.assertEqual("replan" in report["decision"]["actions"], attempt < 3)
+            self.assertEqual(report["status"]["recovery"]["replan"], attempt < 3)
+            if attempt < 3:
+                service.act("replan", report["decision"]["decision_hash"])
+        with self.assertRaisesRegex(Closed, "replan budget"):
+            action(engine.root, "replan")
+        self.assertEqual(action(engine.root, "cancel")["status"], "CANCELLED")
+        before = (engine.root / "state.json").read_bytes()
+        report = service.explain(limit=2)
+        self.assertEqual([row["attempt"] for row in report["attempts"]], [2, 3])
+        self.assertTrue(all(row["status"] == "RETIRED" for row in report["attempts"]))
+        self.assertIsNone(report["decision"]["head"])
+        self.assertEqual(report["decision"]["actions"], ["pause"])
+        self.assertEqual(action(engine.root, "cancel")["status"], "CANCELLED")
+        with self.assertRaisesRegex(Closed, "already ended"):
+            action(engine.root, "replan")
+        self.assertEqual((engine.root / "state.json").read_bytes(), before)
 
     def test_missing_sections_cannot_hide_cause_and_logs_are_bounded(self):
         engine = self.start(); engine.tick()

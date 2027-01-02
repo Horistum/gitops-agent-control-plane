@@ -77,9 +77,15 @@ def recovery_steps(code, state):
     pending = state.get("pending") or {}
     if code == "APPROVAL_REQUIRED" and (state.get("task") or {}).get("approval_purpose") == "work-plan":
         return ["Review the accepted plan, test scenarios and working files; use approve-work for this exact work binding. Merge approval remains a separate decision."]
+    if code == "CODEX_DATA_ONLY_VIOLATION" and not pending:
+        return ["The entire response was discarded. Inspect the event category and provider setup "
+                "before choosing a permitted recovery action."]
     if code == "AUTHORITY_CHANGED":
         return ["Restore the exact authorized policy and goal snapshot, or prepare a separately authorized run. Do not rewrite its hash."]
     if code == "RUNTIME_CHANGED":
+        if pending:
+            return ["Use the original controller to inspect and resolve this pending effect. "
+                    "An upgrade is unavailable until it is resolved."]
         steps = ["Pause this run with the installed controller; pause does not accept the new runtime."] if not state.get("paused") else []
         return steps + ["Resolve pending effects using the original runtime, if present. Then use upgrade at a quiescent boundary.",
                         "Upgrade requires no active task, or --suspend for an eligible unchanged held attempt. Continue only after the upgrade succeeds."]
@@ -102,6 +108,9 @@ def recovery_steps(code, state):
     if code in {"PROCESS_OUTPUT_LIMIT", "PROCESS_TIMEOUT", "VERIFICATION_RESULT_TOO_LARGE"} and not pending:
         return ["Inspect the verifier limits and reduce output or split the suite. A rejected observation cannot prove success. Reverify only when offered and the external cause has been resolved."]
     hints = {
+        "PLANNING_BLOCKED": "Inspect agentctl context --role architect and the findings in agentctl diff. "
+                            "Resolve the planning blocker before an authorized replan.",
+        "TEST_PROPOSAL_BLOCKED": "No test proposal was accepted. Inspect agentctl context for missing test inputs before replanning.",
         "REASONING_EXECUTABLE_UNAVAILABLE": "Restore the executable named by the saved reasoning argv and check its path and execute permission; then run one tick.",
         "CREDENTIALS_UNAVAILABLE": "Restore the configured credential source or broker, run doctor, then run one tick. No model call was reserved during preparation.",
         "MODEL_BUDGET_EXHAUSTED": "The owner must decide whether to authorize further work. Replan does not reset this run's lifetime budget.",
@@ -196,14 +205,21 @@ def record(root, state, **kwargs):
     return value
 
 
+def runtime_mismatch(state, current_hash):
+    message = ("Runtime changed. Use the original controller to resolve the pending effect before any upgrade."
+               if state.get("pending") else "Runtime changed. Pause before an explicit quiescent upgrade.")
+    return Closed(message, code="RUNTIME_CHANGED",
+                  details={"saved_runtime_hash": state.get("runtime_hash"), "current_runtime_hash": current_hash})
+
+
 def current_diagnostic(state):
     """Read-only observation, including drift before Controller can be built."""
-    from .store import runtime_fingerprint
-    if state.get("policy_hash") != fingerprint({"policy": state.get("policy"), "goal": state.get("goal")}):
+    from .store import authority_hash, runtime_fingerprint
+    if state.get("policy_hash") != authority_hash(state.get("policy"), state.get("goal"),
+                                                  state.get("external_budget", False)):
         exc = Closed("Saved authority snapshot changed", code="AUTHORITY_CHANGED")
-    elif state.get("runtime_hash") != runtime_fingerprint():
-        exc = Closed("Runtime changed; pause, then use the explicit quiescent upgrade command", code="RUNTIME_CHANGED",
-                     details={"saved_runtime_hash": state.get("runtime_hash"), "current_runtime_hash": runtime_fingerprint()})
+    elif state.get("runtime_hash") != (current_hash := runtime_fingerprint()):
+        exc = runtime_mismatch(state, current_hash)
     else:
         return state.get("diagnostic")
     value = describe(state, exc=exc, operation="observe")

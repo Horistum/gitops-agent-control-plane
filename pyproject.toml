@@ -19,6 +19,7 @@ classifiers = [
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.15",
   "Operating System :: POSIX :: Linux",
   "Topic :: Software Development :: Quality Assurance",
 ]
@@ -32,15 +33,18 @@ Changelog = "https://github.com/Horistum/gitops-agent-control-plane/blob/main/do
 Security = "https://github.com/Horistum/gitops-agent-control-plane/security/policy"
 
 [project.scripts]
+agentctl = "agent_runtime.project_cli:main"
 agent-control = "agent_runtime.cli:main"
 agent-reasoning-openai = "agent_runtime.openai_adapter:main"
+agent-reasoning-local = "agent_runtime.local_adapter:main"
 agent-reasoning-anthropic = "agent_runtime.anthropic_adapter:main"
 agent-verify-adapter = "agent_runtime.adapter_check:main"
 
 [tool.setuptools.packages.find]
-include = ["control_plane_core*", "agent_worker*", "agent_runtime*", "reference_runtime*"]
+include = ["control_plane_core*", "agent_worker*", "agent_runtime*", "reference_runtime*", "agent_pilot"]
 namespaces = false
 
 [tool.setuptools.package-data]
+agent_pilot = ["goal.json", "proposals.json", "product/replicas.py", "product/deploy/*.json", "product/tests/test_existing.py", "product/tools/test.py"]
 control_plane_core = ["*.md", "*.json"]
 agent_worker = ["*.md", "*.json"]

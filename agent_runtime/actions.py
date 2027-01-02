@@ -6,13 +6,45 @@ import uuid
 
 from control_plane_core import fingerprint, require_merge_identity, retirement, upgrade_boundary
 from .controller import Controller
-from .authorization import risk_exceeded
 from .decisions import approval_binding, decision_document, work_binding
 from .discovery import remember_discovery
 from .io import Closed, locked
 from .store import Store, runtime_fingerprint, validate_authority
 from .observations import status_document
-from .recovery import task_recovery
+from .recovery import (TERMINAL, can_cancel_pending_model, pending_model_frame, require_model_budget,
+                       require_replan, reset_technical_recovery)
+
+
+def _abandon_model(engine, binding, *, retry):
+    """Keep unknown calls charged. An exact durable result always wins over abandonment."""
+    state = engine.state
+    pending = state.get("pending")
+    if (not pending or pending["kind"] != "model" or pending["id"] != binding
+            or (retry and pending.get("dispatch_state") == "not_started")):
+        raise Closed("Only an explicitly named indeterminate model call may be retired")
+    holder, restored = pending_model_frame(state, binding)
+    ledger = engine.store.token_budget
+    if "tokens" in engine.policy["limits"]:
+        ledger.check_run(state)
+    path = engine.root / "receipts" / (binding + ".json")
+    if not path.exists():
+        engine.store.recover_model_receipt(binding, getattr(engine.reasoning, "recover_completed", None))
+    if path.exists() or path.is_symlink():
+        raise Closed("A recorded model result must be reconciled, not repeated or abandoned")
+    if retry:
+        require_model_budget(state)
+        cooldown = getattr(engine.reasoning, "cooldown", None)
+        if cooldown is not None:
+            cooldown.check()
+        holder.clear()
+        holder.update(restored)
+        state["effect_epoch"] += 1
+        state["status"] = "RUNNING"
+    elif pending["dispatch_state"] == "not_started" and ledger is not None and ledger.pending(binding):
+        # A crash can land after token reservation but before dispatch.
+        ledger.release(binding)
+    state.setdefault("abandoned_effects", []).append(pending)
+    state["pending"] = None
 
 
 def close_unmerged(engine):
@@ -68,6 +100,9 @@ def retire_attempt(engine):
             state.setdefault("carried_tests", {})[task["id"]] = task["frozen_tests"]
         state.setdefault("carried_risks", {})[task["id"]] = task["risk"]
         if name == "replan":
+            if task.get("supplement") or task.get("check_boundaries"):
+                state.setdefault("carried_checks", {})[task["id"]] = {
+                    k: task[k] for k in ("supplement", "check_boundaries") if k in task}
             count = state.setdefault("owner_replans", {}).get(task["id"], 0)
             state["owner_replans"][task["id"]] = count + 1
     if not task and name == "replan":
@@ -79,8 +114,10 @@ def retire_attempt(engine):
     state.pop("owner_intent")
 
 
-def action(root, name, binding=None, *, decision_hash=None, reason=""):
+def action(root, name, binding=None, *, decision_hash=None, reason="", hunks=()):
     root = root.resolve()
+    if hunks and name not in {"revise", "revise-effect", "restore"}:
+        raise Closed("Hunk selection only applies to candidate corrections.")
     with locked(root):
         # Pause is a stop-only owner action. Do not instantiate a controller
         # whose changed executable identity prevents reaching the upgrade gate.
@@ -94,17 +131,21 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
         if not isinstance(reason, str) or len(reason) > 1000:
             raise Closed("Owner reason must be a bounded string")
         before = status_document(state)
+        if state["status"] in TERMINAL:
+            if name == "cancel" and state["status"] == "CANCELLED":
+                return before  # A repeated cancellation is a read, not another retirement.
+            if name not in {"pause", "continue"}:
+                raise Closed("This run has already ended")
         if ((state.get("technical_recovery") or {}).get("exhausted")
                 and name not in {"continue", "pause", "cancel"}):
             raise Closed("Technical retry budget exhausted; continue the exact episode before another recovery action")
         if name == "pause":
             state["paused"] = True
         elif name == "continue":
-            from .recovery import reset_technical_recovery
-            reset_technical_recovery(state)
+            if state["status"] not in TERMINAL:
+                reset_technical_recovery(state)
             state["paused"] = False
         elif name in {"approve", "approve-work"}:
-            document = decision_document(state)
             work = name == "approve-work"
             purpose = "work-plan" if work else "candidate-merge"
             required = "work_approval_required" if work else "approval_required"
@@ -115,11 +156,17 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
                     or binding != task.get(required) or not binding
                     or not document["approvable"] or binding != current):
                 raise Closed("Approval must name the exact current " + ("work-plan" if work else "candidate") + " binding and purpose")
-            if decision_hash is not None and decision_hash != document["decision_hash"]:
-                raise Closed("Displayed decision changed; reload before approving")
+            if not work:
+                from .lifecycle import require_merge_evidence
+                require_merge_evidence(engine)
             task["work_approval" if work else "approval"] = binding
             task["phase"] = task["resume_phase"]
             state["status"] = "RUNNING"
+        elif name in {"revise", "revise-effect", "restore"}:
+            if decision_hash is None:
+                raise Closed("Request changes against the exact displayed decision.")
+            from .project_revision import revise_candidate
+            revise_candidate(engine, name, binding, reason, hunks)
         elif name == "retry":
             raise Closed("This hold is not retryable: generic retry is retired. Use an offered bound reverify or explicit technical continue.")
         elif name == "reverify":
@@ -135,43 +182,37 @@ def action(root, name, binding=None, *, decision_hash=None, reason=""):
         elif name == "reconcile-effect":
             engine.reconcile_model(binding)
         elif name == "retry-effect":
-            pending = state.get("pending")
-            if (not pending or pending["kind"] != "model" or pending["id"] != binding
-                    or pending.get("dispatch_state") == "not_started"):
-                raise Closed("Only an explicitly named indeterminate model call may be retried")
-            engine.store.recover_model_receipt(binding, getattr(engine.reasoning, "recover_completed", None))
-            if (root / "receipts" / (binding + ".json")).exists():
-                raise Closed("A recorded model result must be reconciled, not repeated")
-            state.setdefault("abandoned_effects", []).append(pending)
-            state["pending"] = None
-            state["effect_epoch"] += 1
-            state["status"] = "RUNNING"
-            if task and task["phase"] == "await_human":
-                task["phase"] = task["resume_phase"]
+            _abandon_model(engine, binding, retry=True)
         elif name in {"replan", "cancel"}:
-            if (name == "replan" and ((task or {}).get("merge_sha")
-                    or state.get("projection", {}).get("satisfied"))):
-                raise Closed("Merged work cannot be replanned. Review the merged revision and its evidence.")
-            if name == "replan" and risk_exceeded(state):
-                raise Closed("Replanning cannot lower risk above the hard goal ceiling", code="RISK_CEILING")
             if state.get("owner_intent") not in {None, name}:
                 raise Closed("Reconcile the existing owner intent first")
+            local_stop = name == "cancel" and can_cancel_pending_model(state)
+            if local_stop:
+                if decision_hash is None:
+                    raise Closed("Cancelling with a pending model call requires the exact decision hash")
+                if binding is None:
+                    binding = document["pending_effect"]
+                _abandon_model(engine, binding, retry=False)
             if state.get("pending") and not (state.get("owner_intent") == name
                     and state["pending"]["kind"] == "close-pr"):
                 raise Closed("Reconcile pending effects before retiring an attempt")
-            if task and name == "replan" and state.get("owner_replans", {}).get(task["id"], 0) >= 2:
-                raise Closed("Owner replan budget exhausted")
-            if not task and name == "replan" and state["model_calls"] >= engine.policy["limits"]["model_calls"]:
-                raise Closed("Model call budget exhausted; discovery replan cannot reset it", code="MODEL_BUDGET_EXHAUSTED")
+            # A previously committed intent may have to finish a PR close.
+            if name == "replan" and not state.get("owner_intent"):
+                require_replan(state)
             state["owner_intent"] = name
-            engine.store.save()
+            # A local terminal stop has no external effect. Commit it with
+            # the abandoned reservation and owner record in a single save.
+            if not local_stop:
+                engine.store.save()
             retire_attempt(engine)
         else:
             raise Closed("Unknown owner action")
-        if name in {"approve", "approve-work", "reverify", "reconcile", "reconcile-effect", "retry-effect"}:
+        if name in {"approve", "approve-work", "reverify", "reconcile", "reconcile-effect", "retry-effect",
+                    "revise", "revise-effect", "restore"}:
             state.pop("reason", None)
             state.pop("diagnostic", None)
         state.setdefault("human_actions", []).append({"action": name, "binding": binding,
+            **({"hunks": list(hunks)} if hunks else {}),
             "decision_hash": document["decision_hash"], "authority": "local-owner",
             "action_id": uuid.uuid4().hex, "at": datetime.now(timezone.utc).isoformat(),
             "reason": reason, "before": {key: before[key] for key in ("status", "phase", "head")},
@@ -197,6 +238,8 @@ def upgrade(root, *, suspend=False):
             state["archive"].append(result["previous"])
             state["attempts"][task["id"]] = result["next_attempt"]
             state.update(task=None, discovery=None, phase="reconcile", status="RUNNING")
+            state.pop("reason", None)
+            state.pop("diagnostic", None)
         if not task:
             remember_discovery(state)
         state["runtime_hash"] = runtime_fingerprint()

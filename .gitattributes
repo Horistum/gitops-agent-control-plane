@@ -1,0 +1,6 @@
+# The recorded sample binds exact Git bytes, including line endings on WSL.
+agent_pilot/*.py text eol=lf
+agent_pilot/*.json text eol=lf
+agent_pilot/product/** text eol=lf
+scripts/agentctl text eol=lf
+scripts/*.sh text eol=lf

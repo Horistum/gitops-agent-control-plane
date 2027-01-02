@@ -46,10 +46,20 @@ def runtime_fingerprint():
     return fingerprint(files)
 
 
+def authority_hash(policy, goal, external_budget=False):
+    # Keep the original identity byte-for-byte for all pre-existing runs.
+    snapshot = {"policy": policy, "goal": goal}
+    if external_budget is not False:
+        snapshot["external_budget"] = external_budget
+    return fingerprint(snapshot)
+
+
 def validate_authority(state):
     from .contracts import validate_configuration
     validate_configuration(state["policy"], state["goal"])
-    if state["policy_hash"] != fingerprint({"policy": state["policy"], "goal": state["goal"]}):
+    external = state.get("external_budget", False)
+    if (type(external) is not bool or (external and "tokens" in state["policy"]["limits"])
+            or state["policy_hash"] != authority_hash(state["policy"], state["goal"], external)):
         raise Closed("Saved authority snapshot changed", code="AUTHORITY_CHANGED")
 
 
@@ -63,6 +73,7 @@ class Store:
         if state is None:
             hydrate(self.root, self.state)
         self.last_effect_id = None
+        self.token_budget = None  # Optional shared ledger, under the caller's writer lock.
         self.after_receipt = lambda _: None  # Fault-injection seam; never policy input.
 
     def save(self, *, reserve=0):
@@ -94,6 +105,39 @@ class Store:
             raise Closed("Effect receipt provenance or content differs")
         return value
 
+    def require_token_budget(self):
+        if self.token_budget is None and (self.state.get("external_budget")
+                or "tokens" in self.state.get("policy", {}).get("limits", {})):
+            raise Closed("Run requires its token budget. Resume with the owning controller.",
+                         code="TOKEN_BUDGET_REQUIRED")
+
+    def _model_admission(self, identity, payload, pending):
+        self.require_token_budget()
+        if self.token_budget is None:
+            return None
+        from .reasoning import provider_request
+        envelope = provider_request({**payload, "effect_id": identity})
+        args = (identity, payload["phase"], envelope)
+        if self.token_budget.check(*args):
+            return args
+        # A crash can leave a token reservation between the two checkpoints.
+        # Reuse it only with matching, durable proof that dispatch never began.
+        if pending and pending.get("dispatch_state") == "not_started" and self.token_budget.pending(identity):
+            return None
+        raise Closed("Token reservation already used without a matching unstarted intent")
+
+    def _settle_model(self, identity, result):
+        if self.token_budget is None:
+            return
+        if not isinstance(result, dict):
+            raise Closed("Model receipt output must be an object")
+        # Adapters project provider-specific details out of portable usage.
+        # Protocol failures can lack either or both counters.
+        usage = result.get("usage", {})
+        if not isinstance(usage, dict):
+            raise Closed("Model receipt usage must be an object")
+        self.token_budget.record(identity, usage)
+
     def recover_model_receipt(self, identity, recover):
         """Promote an exact completed worker journal without provider preparation."""
         pending = self.state.get("pending") or {}
@@ -109,19 +153,20 @@ class Store:
                 or any(request.get(key) != value for key, value in expected.items())):
             raise Closed("Worker recovery request authority or attempt differs")
         path = self.root / "receipts" / (identity + ".json")
-        if path.exists():
-            return self.read_receipt(identity)
-        if identity in self.state.get("receipts", {}):
-            raise Closed("Recorded effect receipt is missing; restore it instead of repeating the effect", code="RECEIPT_MISSING")
-        if not callable(recover):
-            return None
-        result = recover({**request["payload"], "effect_id": identity})
-        if result is None:
-            return None
-        if not isinstance(result, dict):
-            raise Closed("Recovered worker receipt output must be an object")
-        _record_result(path, request, result)
-        return self.read_receipt(identity)
+        if not path.exists():
+            if identity in self.state.get("receipts", {}):
+                raise Closed("Recorded effect receipt is missing; restore it instead of repeating the effect", code="RECEIPT_MISSING")
+            if not callable(recover):
+                return None
+            result = recover({**request["payload"], "effect_id": identity})
+            if result is None:
+                return None
+            if not isinstance(result, dict):
+                raise Closed("Recovered worker receipt output must be an object")
+            _record_result(path, request, result)
+        value = self.read_receipt(identity)
+        self._settle_model(identity, value["output"])
+        return value
 
     def _request(self, kind, payload):
         task = self.state.get("task") or {}
@@ -167,9 +212,11 @@ class Store:
             # output. Reject before preparation, reservation or dispatch.
             if _size(request) + 512 > MAX_RECEIPT_BYTES:
                 raise Closed("Effect request exceeds durable receipt limit", code="RECEIPT_LIMIT")
-            if not pending:
-                if kind == "model" and self.state["model_calls"] >= self.state["policy"]["limits"]["model_calls"]:
+            if kind == "model":
+                if not pending and self.state["model_calls"] >= self.state["policy"]["limits"]["model_calls"]:
                     raise Closed("Model call budget exhausted", code="MODEL_BUDGET_EXHAUSTED")
+                reservation = self._model_admission(identity, payload, pending)
+            if not pending:
                 # No provider can be called during preparation. Resolve credentials
                 # before reserving; a receipt replay never needs current credentials.
                 if prepare is not None:
@@ -191,6 +238,9 @@ class Store:
             elif kind == "model" and prepare is not None:
                 prepare()
             if kind == "model":
+                # The durable intent precedes the ledger. Both precede dispatch.
+                if reservation and not self.token_budget.reserve(*reservation):
+                    raise Closed("Token reservation changed during admission")
                 self.state["pending"]["dispatch_state"] = "dispatched"
                 self.save()
             try:
@@ -199,10 +249,14 @@ class Store:
                 if kind == "model":
                     self.state["pending"]["dispatch_state"] = "not_started"
                     self.save()
+                    if self.token_budget is not None:
+                        self.token_budget.release(identity)
                 raise
             value = _record_result(receipt, request, result)
             result = value["output"]
             self.after_receipt(identity)
+        if kind == "model":
+            self._settle_model(identity, result)
         if not pending or pending["id"] == identity:
             self.state["pending"] = None
         self.state.setdefault("receipts", {})[identity] = {"kind": kind, "output_hash": fingerprint(result)}

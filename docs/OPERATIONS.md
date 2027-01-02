@@ -1,5 +1,9 @@
 # Run the operational controller
 
+For one local goal with CLI approval and export, start with the
+[project guide](LOCAL-PROJECT.md). This page describes explicit policies
+and the advanced local and GitHub workflows.
+
 Use Linux or WSL, Python 3.11+, Git, a trusted JSON command provider and rootless Podman.
 Codex CLI is an optional alternative provider.
 Podman needs local cgroup v2 with systemd and delegated CPU, memory and PID
@@ -23,14 +27,16 @@ entrypoint are available; neither requires a hosted service.
    checks executable availability, not model authentication or quota.
    For Codex, copy `policy.codex.example.json` instead and configure a dedicated
    authenticated `codex_home`. That optional transport retains its existing
-   ChatGPT login contract and capability checks against Codex 0.153.4.
+   ChatGPT login contract. CI exercises Codex CLI 0.153.4 and 0.180.0 using
+   a loopback Responses fixture and empty homes. See [account observations and
+   recovery](LOCAL-PROJECT.md#check-a-codex-limit) for an interrupted local run.
 4. Prepare the product's build image and dependencies before the run. Pin the
    image by a locally available repository digest. Execution never pulls images
    or enables the container network. For a Python-only experiment, for example:
 
    ```bash
-   podman pull docker.io/library/python:3.12-slim
-   podman image inspect docker.io/library/python:3.12-slim --format '{{index .RepoDigests 0}}'
+   podman pull docker.io/library/python:3.15-slim
+   podman image inspect docker.io/library/python:3.15-slim --format '{{index .RepoDigests 0}}'
    ```
 
 5. Provide the controller's GitHub credential through the configured environment
@@ -86,6 +92,21 @@ the recovery verbs and state layout; the [phase map](WORKFLOW.md) shows the grap
 
 ## Provider protocol and local operation
 
+The direct Codex CLI reports token counts in the JSONL `turn.completed`
+event. In `agent-control usage`, the portable totals contain input, output
+and cached input tokens. Additional CLI counters `cache_write_input_tokens`
+and `reasoning_output_tokens` are available per call under
+`provider.codex_usage_details`. They are never added to those totals.
+The reader also accepts the older direct CLI receipts with these counters
+inside `usage` and leaves the original files unchanged. Command adapters and
+brokered workers retain their own contracts.
+
+If an older run reported a usage error after a completed model turn, check
+`status` and the pending effect before taking any action. An observation
+failure alone does not justify redispatching the model. Use a fresh state
+directory for an independent trial with a new controller revision. Follow
+the upgrade procedure below for existing runs.
+
 `reasoning.kind=command` invokes the owner-provided `argv` in an empty directory
 with an allowlisted environment. Stdin contains `{instructions,input,output_schema}`;
 The legacy protocol (absent `protocol`, or `protocol=1`) returns one role JSON
@@ -102,6 +123,47 @@ executes real tests and merges into `<state>/product.git`; the original checkout
 stays intact. GitHub publication and CI-specific criteria are unavailable in this
 mode. Inspect/fetch the resulting commits from the run-owned repository. Local
 execution is not a sandbox for untrusted generated code.
+
+## Optional token limits
+
+Set the optional top-level policy property `"context_mode": "indexed"`
+to search literal content, paths and Python symbols on the selected Git
+revision. It reports bounded call and import hints and excerpts. Dynamic
+dispatch may not be visible. The runtime keeps required source files,
+explicit requests, summaries and hashes. Request an older optional file
+again to see its content. Without this setting the original search and
+context retention rules apply. This option is independent of token limits.
+
+For a new run, add a `tokens` object inside the policy's existing `limits`.
+This example sets a lifetime allowance of 320,000 input and output tokens
+combined, with separate allowances for the developer and tester.
+
+```json
+{
+  "total": 320000,
+  "limits": {"developer": 64000, "tester": 70000},
+  "overhead": 10000,
+  "output_reserve": 2000
+}
+```
+
+All four fields are required. Use integer counts. A zero allowance disables
+dispatch in that scope. Roles omitted from the inner `limits` share the total.
+The existing `model_calls` limit also applies.
+
+Before dispatch the controller reserves one token per three UTF-8 bytes of
+the serialized role request, rounded up, plus `overhead` and `output_reserve`.
+It increases the overhead estimate when observed input exceeds the estimate.
+This controls admission only. A response can exceed its reservation. An
+overrun stops further calls in the affected scope. Missing counters retain
+their estimates, explicit zero counts release them, and cached input is
+counted once. An uncertain dispatch stays charged even after an explicit retry.
+
+`agent-control usage --state RUN` includes `token_budget` for these runs.
+Check `charged`, `estimated_tokens`, `remaining`, `overrun` and `by_role`.
+The private `token-budget.json` is part of the backup and must accompany a
+restored run. Embeddings that start with `external_budget=True` supply their
+own shared ledger instead and must resume through the owning controller.
 
 ## Owner decisions and recovery
 
@@ -191,6 +253,23 @@ agent-control resume --state /absolute/agent-runs/my-goal
 
 `upgrade --suspend` is limited to a held unchanged attempt with no PR, merge,
 checkpoint or pending effect. It cannot migrate an in-flight candidate by relabeling it.
+For example, after a planning hold in a local project with no edits, use
+the run directory printed by `agentctl status`. Check the run ID, the stop
+reason and the absence of an outstanding call first. Keep both controller
+versions available. Choose a new private backup filename outside the run.
+
+```bash
+"$old_controller/scripts/agentctl" run pause --state "$run" &&
+"$old_controller/scripts/agentctl" run backup --state "$run" --output "$backup" &&
+"$new_controller/scripts/agentctl" run upgrade --state "$run" --suspend &&
+"$new_controller/scripts/agentctl" run continue --state "$run"
+```
+
+This archives the held attempt and returns the same run to `reconcile`.
+The original goal, receipts, spent budget and diagnostic history remain.
+The archived stop is no longer an active failure. Inspect `status` and
+`budget` with the new controller in the product checkout. Only when ready
+to request another model call, use `agentctl resume --one`.
 
 ## Reproducible fixture demonstrations and development checks
 

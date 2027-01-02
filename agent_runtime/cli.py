@@ -32,9 +32,18 @@ def drive(engine, steps, poll):
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["pilot"]:
+        from agent_pilot.cli import main as pilot
+        return pilot(argv[1:])
+    if argv[:1] == ["init"]:
+        from .onboarding import main as init
+        return init(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__,
-        epilog="Unsure which recovery command applies? Start with agent-control explain --state RUN.")
+        epilog="Use explain --state RUN to find the next step.")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("pilot", help="Run the offline sample, review a candidate or prepare a provider trial.")
+    sub.add_parser("init", help="Prepare a private policy and goal for your Git product.")
     for name in ("start", "doctor", "plan"):
         p = sub.add_parser(name, help=COMMAND_HELP[name], description=COMMAND_HELP[name])
         p.add_argument("--policy", type=Path, required=True)
@@ -80,10 +89,10 @@ def main(argv=None):
             p.add_argument("--reason", default="")
         if name == "upgrade":
             p.add_argument("--suspend", action="store_true")
-        if name in {"approve", "approve-work", "reverify"}:
+        if name in {"approve", "approve-work", "reverify", "replan", "cancel"}:
             p.add_argument("--decision-hash")
         if name == "review":
-            p.add_argument("--port", type=int, default=8765)
+            p.add_argument("--port", type=int, default=8765, help="Local port, or 0 to choose a free port")
             p.add_argument("--token-env", default="AGENT_REVIEW_TOKEN")
     p = sub.add_parser("schema")
     p.add_argument("name", choices=["policy", "goal", *ROLE_SCHEMAS])
@@ -142,8 +151,8 @@ def main(argv=None):
                 print({"status": status_table, "decision": decision_table, "explain": explain_text}[args.command](value))
         elif args.command == "review":
             from .review import create_server
-            if not 1 <= args.port <= 65535:
-                raise Closed("Review port must be 1..65535")
+            if not 0 <= args.port <= 65535:
+                raise Closed("Review port must be 0..65535")
             with create_server(args.state, os.environ.get(args.token_env, ""), port=args.port) as server:
                 print(f"Review: http://127.0.0.1:{server.server_port}", flush=True)
                 try:

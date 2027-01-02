@@ -197,7 +197,7 @@ class GitHub:
         if not checks_ok or not {"pull_request", "deletion", "non_fast_forward"} <= types:
             raise Closed("Required server-side PR, strict trusted checks and no-bypass governance absent")
 
-    def prepare_merge(self, number, base, head, *, fresh=False):
+    def prepare_merge(self, number, base, head, *, fresh=False, before_write=None):
         """Check readiness before reserving a write. Only the returned call can send it."""
         pull = self.pull(number)
         if not isinstance(pull, dict) or type(pull.get("number")) is not int or pull["number"] != number:
@@ -222,11 +222,13 @@ class GitHub:
             raise ExternalPending("Exact candidate checks are not successful")
 
         def submit():
+            if before_write is not None:
+                before_write()
             result = self.api(self.prefix + f"/pulls/{number}/merge", "PUT", {"sha": head, "merge_method": "merge"})
             if result.get("merged") is not True:
                 raise Unavailable("Merge outcome not confirmed; reconcile pull request")
             return sha(result["sha"])
         return submit
 
-    def merge(self, number, base, head):
-        return self.prepare_merge(number, base, head)()
+    def merge(self, number, base, head, *, before_write=None):
+        return self.prepare_merge(number, base, head, before_write=before_write)()

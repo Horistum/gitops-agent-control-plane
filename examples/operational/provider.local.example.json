@@ -1,0 +1,15 @@
+{
+  "reasoning": {
+    "kind": "command",
+    "protocol": 2,
+    "model": "replace-with-the-model-id",
+    "argv": ["agent-reasoning-local", "--port", "8080"],
+    "check_argv": ["agent-reasoning-local", "--port", "8080", "--check"],
+    "timeout": 330,
+    "codex_home": ""
+  },
+  "execution": {
+    "kind": "podman",
+    "image": "docker.io/library/python@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

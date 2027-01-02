@@ -23,15 +23,7 @@
   ],
   "required_checks": [
     {
-      "context": "validate-reference-py3.11",
-      "app_id": 15368
-    },
-    {
-      "context": "validate-reference-py3.12",
-      "app_id": 15368
-    },
-    {
-      "context": "validate-reference-py3.13",
+      "context": "validate-reference",
       "app_id": 15368
     },
     {

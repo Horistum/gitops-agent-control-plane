@@ -59,6 +59,85 @@ ROLE_SCHEMAS = {
     **{name: obj(COMMON) for name in ("chief_plan", "reviewer", "challenge_review", "architect_accept", "chief_accept")},
 }
 
+# Local direct providers can use narrower proposals. The independent tester
+# still creates complete files. Do not overload the legacy 'content' string.
+SCOPED_SCHEMAS = {
+    "architect": obj({**ROLE_SCHEMAS["architect"]["properties"],
+                      "anchors": array(obj({"path": text(500, 1), "original": text(8000)}), 64)}),
+    "developer": obj({**COMMON, "replacements": array(obj({
+        "id": text(16, 16), "content": text(1_000_000), "delete_file": {"type": "boolean"}}), 64)}),
+}
+
+
+def response_schema(payload):
+    phase = payload["phase"]
+    retrieval = payload.get("retrieval", {})
+    if phase == "chief_plan" and "architect_consultation" in retrieval:
+        routes = retrieval["architect_consultation"]["routes"]
+        return obj(dict(verdict=enum("blocked", *sorted(routes)), summary=text(1200, 1), risk=RISK,
+                        requested_files=array(text(500, 1), 3),
+                        requested_searches=array(text(1), 0), requested_facts=array(text(1), 0)))
+    schemas = SCOPED_SCHEMAS if retrieval.get("edit_protocol") == "regions/v1" else ROLE_SCHEMAS
+    fields = dict(schemas[phase]["properties"])
+    if retrieval.get("independent_checks"):
+        fields["data_boundary"] = enum("internal", "external", "stored")
+        if phase == "tester":
+            from .project_checks import VARIANTS
+            check = retrieval["independent_checks"]
+            strict = check.get("quality_control") == "v2"
+            choices = dict(VARIANTS)
+            if strict and "malformed_variants" in check:
+                choices["malformed"] = check["malformed_variants"]
+            kinds = tuple(choices)
+            if (strict or "supplement" in check) and check.get("required"):
+                available = check["required"] + check.get("additional_if_data", [])
+                kinds = sorted({entry["kind"] for entry in available})
+                choices["revision"] = check.get("revision_variants", VARIANTS["revision"])
+            variants = [v for k in kinds for v in choices[k]]
+            # A feature missing from the base may fail every variant. Keep
+            # the previous request shape for existing and pending v1 turns.
+            maximum = max(len(choices[k]) for k in kinds) if strict else 3
+            # One helper per required pair, even for a multi-criterion
+            # supplement. The total binding contract still caps the suite.
+            count = 32
+            if check.get("evidence_review"):
+                count = max(count, len(check.get("required", [])) + len(check.get("additional_if_data", [])))
+            fields["probes"] = array(obj({"criterion_id": text(128, 1),
+                "kind": enum(*kinds),
+                "helper": text(100, 1), "base_failures": array(enum(*variants), maximum)}), min(count, 256))
+            if check.get("cases"):
+                ids = [row["id"] for row in check["cases"]]
+                fields["coverage_links"] = array(obj(dict(id=enum(*ids), test=text(500, 1))), len(ids))
+            if "test_correction" in retrieval:
+                # The controller owns the single draft path and appends the generated probes.
+                del fields["edits"]
+                fields["corrections"] = array(obj({"original": text(4000, 1),
+                                                    "replacement": text(8000)}), 16)
+        elif phase not in {"architect", "test_design"}:
+            check = retrieval["independent_checks"]
+            count = len(check.get("observed", [])) if check.get("evidence_review") else 0
+            fields["checked_probes"] = array(text(500, 1), min(256, max(128, count)))
+            guards = check.get("guard_checks", [])
+            pending = [row["id"] for row in guards if row["status"] != "detected"]
+            if pending:
+                statuses = ["gap", "covered"]
+                if any(row.get("repair_module") and row["id"] in pending for row in guards):
+                    statuses.append("equivalent")
+                fields["guard_assessments"] = array(obj({"id": enum(*pending), "status": enum(*statuses),
+                    "test_id": text(500), "reason": text(500, 1)}), len(pending))
+    final = ((phase in {"test_design", "tester"} and retrieval.get("final_test_turn"))
+             or (phase == "architect" and retrieval.get("final_architect_turn")))
+    if final or (retrieval.get("delivery_economy") == "v1" and retrieval.get("context_followups_remaining") == 0):
+        # A final review must still be able to require a repair or replan.
+        fields["verdict"] = enum("ready", "blocked") if final else enum("ready", "fix", "replan", "blocked")
+        for key in ("requested_files", "requested_searches", "requested_facts"):
+            # A blocked correction can refer specific missing evidence for one
+            # controller decision. This never reopens ordinary retrieval.
+            allow = phase == "developer" and key == "requested_files" and retrieval.get("can_request_evidence")
+            fields[key] = dict(fields[key], maxItems=3 if allow else 0)
+    return obj(fields)
+
+
 PROVIDER_RESPONSE_SCHEMA = obj({
     "schema": {"type": "string", "const": "command-reasoning/v2"},
     "result": {"type": "object"},
@@ -97,6 +176,28 @@ POLICY_SCHEMA = obj({
 })
 POLICY_SCHEMA["properties"]["adaptive_agent_graph"] = {"type": "boolean"}
 POLICY_SCHEMA["properties"]["path_syntax"] = enum(LEGACY, SEGMENTS)
+TOKEN_SCHEMA = obj({
+    "total": integer(0, 10**12),
+    "limits": {"type": "object", "properties": {role: integer(0, 10**12) for role in ROLE_SCHEMAS},
+               "additionalProperties": False},
+    "overhead": integer(0, 10**12),
+    "output_reserve": integer(1, 10**12),
+})
+POLICY_SCHEMA["properties"]["limits"]["properties"]["tokens"] = TOKEN_SCHEMA
+POLICY_SCHEMA["properties"]["context_mode"] = enum("indexed")
+# Project CLI options are bound to the reviewed policy. An indexed advanced
+# run need not adopt project-specific test rules or prompt layout.
+PROJECT_WORKFLOW = obj({"review_code": {"type": "boolean"}})
+PROJECT_WORKFLOW["properties"]["draft_digest"] = text(64, 64)
+PROJECT_WORKFLOW["properties"]["independent_checks"] = enum("unittest/v1")
+PROJECT_WORKFLOW["properties"]["architect_consultation"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["quality_control"] = enum("v2")
+PROJECT_WORKFLOW["properties"]["delivery_economy"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["evidence_review"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["autonomous_repair"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["coordinated_review"] = enum("v1")
+PROJECT_WORKFLOW["properties"]["production_checks"] = text(64, 64)
+POLICY_SCHEMA["properties"]["project_workflow"] = PROJECT_WORKFLOW
 CREDENTIAL_SCHEMA = {"type": "object", "properties": {
     "kind": enum("env", "command"), "name": text(128, 1), "argv": ARGV,
     "reference": text(1000, 1), "timeout": integer(1, 60)},
@@ -123,10 +224,55 @@ GOAL_SCHEMA = obj({"schema": {"type": "integer", "const": 1}, "id": text(128, 1)
                    "machine_conditions": array({"type": "object"}, 256)})
 
 
+def supplement_slots(policy):
+    """Reserve literal paths up front. A path never increases the repair allowance."""
+    factor = 2 if policy.get("project_workflow", {}).get("evidence_review") else 1
+    return max(1, min(4, factor * policy["limits"]["repairs"]))
+
+
 def validate_configuration(policy, goal):
     validate_instance(policy, POLICY_SCHEMA)
     validate_instance(goal, GOAL_SCHEMA)
+    if "tokens" in policy["limits"]:
+        # JSON Schema also admits integral floats. Durable ledger counters
+        # require the same exact integer representation as provider usage.
+        tokens = policy["limits"]["tokens"]
+        counts = (tokens["total"], tokens["overhead"], tokens["output_reserve"], *tokens["limits"].values())
+        if any(type(n) is not int for n in counts):
+            raise Closed("Token limits must use integer counters")
     validate_patterns(policy)
+    workflow = policy.get("project_workflow", {})
+    quality = workflow.get("quality_control") == "v2"
+    if "production_checks" in workflow and (workflow.get("autonomous_repair") != "v1"
+            or policy["publication"]["kind"] != "local"
+            or any(c not in "0123456789abcdef" for c in workflow["production_checks"])):
+        raise Closed("Production checks require a pinned local autonomous project.")
+    if "coordinated_review" in workflow and workflow.get("autonomous_repair") != "v1":
+        raise Closed("Coordinated review requires autonomous repair.")
+    if "autonomous_repair" in workflow and workflow.get("evidence_review") != "v1":
+        raise Closed("Autonomous repair requires evidence review.")
+    if "evidence_review" in workflow and (workflow.get("delivery_economy") != "v1"
+            or policy["reasoning"]["kind"] != "codex" or policy["reasoning"].get("worker") is not None
+            or policy["execution"]["kind"] != "podman"):
+        raise Closed("Evidence review requires direct Codex, Podman and delivery economy.")
+    if "delivery_economy" in workflow and not quality:
+        raise Closed("Delivery economy requires quality control v2.")
+    if quality and workflow.get("architect_consultation") != "v1":
+        raise Closed("Quality control requires bounded chief consultation.")
+    if workflow.get("architect_consultation") and not workflow.get("independent_checks"):
+        raise Closed("Chief consultation requires independent project checks.")
+    if workflow.get("independent_checks"):
+        from .project_context import is_project
+        from .project_edits import scoped_provider
+        tests = policy["test_paths"]
+        maximum = 1 + supplement_slots(policy) if quality else 2
+        if (not is_project({"policy": policy, "goal": goal}) or not scoped_provider(policy)
+                or not 2 <= len(tests) <= maximum or len(set(tests)) != len(tests)
+                or (quality and len({Path(p).stem for p in tests}) != len(tests))
+                or any(not Path(p).stem.isidentifier() or not p.endswith(".py") for p in tests)):
+            if quality:
+                raise Closed(f"Independent checks need 2 to {maximum} distinct local test modules.")
+            raise Closed("Independent unittest checks need two distinct local project test paths.")
     from .credentials import validate_provider_credentials, validate_reference
     validate_provider_credentials(policy["reasoning"])
     if "worker" in policy["reasoning"]:

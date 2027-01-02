@@ -15,9 +15,10 @@ class RunService:
     def __init__(self, root):
         self.root = Path(root).resolve()
 
-    def tick(self):
+    def tick(self, *, production_checks=None):
         try:
-            return {"outcome": "observed", "state": Controller(self.root).tick()}
+            engine = Controller(self.root, production_checks=production_checks)
+            return {"outcome": "observed", "state": engine.tick()}
         except Busy:
             return {"outcome": "busy", "retryable": True}
 
@@ -45,15 +46,22 @@ class RunService:
     def approve_work(self, binding, decision_hash):
         return action(self.root, "approve-work", binding, decision_hash=decision_hash)
 
-    def act(self, name, decision_hash, *, binding=None, reason=""):
-        return action(self.root, name, binding, decision_hash=decision_hash, reason=reason)
+    def act(self, name, decision_hash, *, binding=None, reason="", hunks=()):
+        return action(self.root, name, binding, decision_hash=decision_hash, reason=reason, hunks=hunks)
 
-    def diff(self, decision_hash):
+    def diff(self, decision_hash, *, include_paths=False):
         from .git import GitRepository
         state = Store(self.root).state
         decision = decision_document(state)
         if not decision["head"] or decision_hash != decision["decision_hash"]:
             raise Closed("Displayed decision changed; reload before reading diff")
         repo = GitRepository(self.root / "product.git", state["policy"]["base_branch"])
-        return {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
-                "diff": repo.text("diff", "--no-ext-diff", "--no-textconv", decision["base"], decision["head"], "--")}
+        # A product's attributes can mark source files as binary. Reviewers
+        # must see the actual text changes even when that driver is selected.
+        patch = repo.command("diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv",
+                             decision["base"], decision["head"], "--")
+        result = {"decision_hash": decision_hash, "base": decision["base"], "head": decision["head"],
+                  "diff": patch.stdout.decode("utf-8")}
+        if include_paths:
+            result["paths"] = repo.changed(decision["base"], decision["head"])
+        return result

@@ -100,9 +100,9 @@ def inspect_cli(argv=("codex",), expected_version=None, expected_schema=None):
         schema_hash = fingerprint(records)
         if expected_schema is not None and schema_hash != expected_schema:
             raise WorkerError("Installed Codex app-server schema differs from reviewed pin")
-        from .transport import CONFIG, _Connection, json_value, validate_config, validate_permissions
+        from .transport import _Connection, json_value, validate_config, validate_permissions, worker_config
         probe_argv = list(argv) + ["app-server", "--strict-config", "--stdio"]
-        for key, value in CONFIG.items():
+        for key, value in worker_config(version).items():
             probe_argv += ["-c", key + "=" + json_value(value)]
         Path(env["CODEX_HOME"]).mkdir(exist_ok=True)
         connection = _Connection(probe_argv, root, env,
@@ -111,7 +111,7 @@ def inspect_cli(argv=("codex",), expected_version=None, expected_schema=None):
             connection.request("initialize", {"clientInfo": {"name": "worker_capability", "version": "1"},
                 "capabilities": {"experimentalApi": True}})
             connection.send({"method": "initialized", "params": {}})
-            validate_config(connection.request("config/read", {"includeLayers": False}))
+            validate_config(connection.request("config/read", {"includeLayers": False}), version)
             validate_permissions(connection.request("permissionProfile/list", {"cwd": str(root)}))
         finally:
             connection.close()

@@ -12,6 +12,17 @@ from .io import Closed, digest, run
 from .paths import LEGACY, may_write, valid_path
 
 
+EXCERPT_LINES = 400
+EXCERPT = re.compile(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)")
+
+
+class RejectedEdit(Closed):
+    """A path-specific refusal before any write, suitable for bounded feedback."""
+    def __init__(self, path, constraint):
+        self.path, self.constraint = path, constraint
+        super().__init__(f"Edit exceeds {constraint}: {path}")
+
+
 def safe_path(path):
     if not valid_path(path):
         raise Closed("Unsafe repository path")
@@ -99,11 +110,11 @@ class GitRepository:
         tree = self.tree(revision)
         result, used = {}, 0
         for query in paths:
-            match = re.fullmatch(r"(.+)#L([1-9][0-9]*)-L([1-9][0-9]*)", query)
+            match = EXCERPT.fullmatch(query)
             path = match[1] if match else query
             safe_path(path)
-            if match and not int(match[2]) <= int(match[3]) <= int(match[2]) + 399:
-                raise Closed("Requested excerpt must contain at most 400 ordered lines")
+            if match and not int(match[2]) <= int(match[3]) < int(match[2]) + EXCERPT_LINES:
+                raise Closed(f"Requested excerpt must contain at most {EXCERPT_LINES} ordered lines")
             if path not in tree:
                 result[query] = {"missing": True}
                 continue
@@ -121,6 +132,9 @@ class GitRepository:
                 if match:
                     lines = content.splitlines(keepends=True)
                     start, end = int(match[2]), int(match[3])
+                    if start > len(lines):
+                        result[query] = dict(info, omitted=True, reason="past_end", total_lines=len(lines))
+                        continue
                     content = "".join(lines[start - 1:end])
                     info["excerpt"] = {"start": start, "end": min(end, len(lines)), "total_lines": len(lines)}
                 if used + len(content.encode()) > maximum:
@@ -189,9 +203,9 @@ class GitRepository:
         for row in edits:
             path = row["path"]
             if not may_write(path, allowed=allowed, protected=protected, path_syntax=path_syntax):
-                raise Closed("Edit exceeds path authority: " + path)
+                raise RejectedEdit(path, "path authority")
             if working_set is not None and path not in working_set:
-                raise Closed("Edit exceeds architect working set: " + path)
+                raise RejectedEdit(path, "architect working set")
             old = self.read(parent, path)
             if additions_only and (old is not None or row["delete"]):
                 raise Closed("Independent tester may only add new files")
@@ -212,7 +226,10 @@ class GitRepository:
             for row in edits:
                 path = row["path"]
                 if row["delete"]:
-                    self.text("update-index", "--force-remove", "--", path, env=env)
+                    # A bare run repository has no worktree for --force-remove.
+                    # Mode zero removes exactly this path from the private index.
+                    removal = ("0 " + "0" * 40 + "\t" + path + "\0").encode()
+                    self.text("update-index", "-z", "--index-info", data=removal, env=env)
                 else:
                     blob = self.text("hash-object", "-w", "--stdin", data=row["content"].encode())
                     mode = tree.get(path, ("100644", ""))[0]
@@ -234,12 +251,16 @@ class GitRepository:
         return commit
 
     def changed(self, base, head):
-        return [safe_path(x.decode()) for x in self.command("diff", "--name-only", "-z", sha(base), sha(head)).stdout.split(b"\0") if x]
+        # A move affects both paths, including the removed source. Do not let
+        # rename heuristics hide it from policy checks or the owner review.
+        names = self.command("diff", "--name-only", "-z", "--no-renames", "--no-ext-diff",
+                             "--no-textconv", sha(base), sha(head), "--").stdout
+        return [safe_path(path.decode()) for path in names.split(b"\0") if path]
 
     def parents(self, commit):
         return self.text("show", "-s", "--format=%P", sha(commit)).split()
 
-    def merge_local(self, base, head, effect):
+    def merge_local(self, base, head, effect, *, before_write=None):
         current = self.resolve(self.branch)
         if current != base:
             require_merge_identity(base, head, self.parents(current))
@@ -248,6 +269,8 @@ class GitRepository:
             return current
         self.text("merge-base", "--is-ancestor", sha(base), sha(head))
         merge = self._commit_tree(self.text("rev-parse", head + "^{tree}"), [base, head], effect)
+        if before_write is not None:
+            before_write()
         self.text("update-ref", "refs/heads/" + self.branch, merge, base)
         require_merge_identity(base, head, self.parents(merge))
         return merge

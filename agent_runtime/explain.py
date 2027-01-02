@@ -5,14 +5,18 @@ are deliberately outside its hash; every action still rechecks the saved state.
 """
 from __future__ import annotations
 
-import shlex
+import os
 import re
+import shlex
 
-from control_plane_core import CoreError, fingerprint, graph_level, upgrade_boundary, workflow_transition
+from control_plane_core import CoreError, fingerprint, graph_level, upgrade_boundary
 from .decisions import decision_document
+from .cooldown import COOLDOWN_FILE, Cooldown
 from .diagnostics import recent_events, recovery_steps, safe_text
 from .io import Closed
-from .observations import status_document
+from .observations import attempt_history, status_document
+from .planning import replan_minimum, workflow_path
+from .recovery import TERMINAL
 from .usage import usage_report
 
 COMMAND_HELP = {
@@ -60,22 +64,6 @@ PHASE_LABELS = {
 }
 
 
-def workflow_path(*, risk="low", adaptive=True, critical=False, challenge=False):
-    """Derive the normal route from the actual reducer, never a second graph."""
-    frame = {"phase": "baseline", "risk": risk, "adaptive": adaptive,
-             "critical": critical, "challenge": challenge}
-    phases = []
-    for _ in range(64):
-        phase = frame["phase"]
-        if phase in phases:
-            raise Closed("Workflow route unexpectedly loops")
-        phases.append(phase)
-        if phase == "done":
-            return phases
-        frame = workflow_transition(frame, {"kind": "advance"})
-    raise Closed("Workflow route exceeds presentation limit")
-
-
 def workflow_document(state):
     task = state.get("task")
     if not task:
@@ -99,13 +87,27 @@ def workflow_document(state):
             "note": "Required normal route, not a completion percentage. Repairs, escalation and holds can revisit phases."}
 
 
+def launcher():
+    """Only choose between known program names. Never interpolate shell input."""
+    return ["./scripts/agentctl", "run"] if os.environ.get("AGENT_CONTROL_LAUNCHER") == "checkout" else ["agent-control"]
+
+
 def _command(root, name, *args):
-    return shlex.join(["agent-control", name, "--state", str(root), *args])
+    return shlex.join([*launcher(), name, "--state", str(root), *args])
 
 
 def evidence_summary(name, proof):
     if name == "independent_baseline":
-        return "Negative control observation; expected failures may be required. Inspect the bound test identities."
+        junit = proof.get("junit", {}) if isinstance(proof, dict) else {}
+        failed = junit.get("failed_identities", [])
+        if failed:
+            return ("Negative control on original code. Failed assertions " + str(len(failed)) +
+                    " (" + safe_text(", ".join(failed[:3]), limit=250) + ").")
+        return "Negative control observation. Inspect the bound test identities."
+    if isinstance(proof, dict) and proof.get("passed") is True and proof.get("junit"):
+        junit = proof["junit"]
+        return (f"Passed. Tests executed {len(junit.get('executed_identities', []))}, "
+                f"skipped {len(junit.get('skipped_identities', []))}, CLI cases {len(proof.get('cli', {}))}.")
     passed = proof.get("passed") if isinstance(proof, dict) else None
     return "Passed" if passed is True else "Failed" if passed is False else "Recorded; inspect the observations"
 
@@ -126,7 +128,13 @@ def action_guidance(store, decision):
                    "present": (root / "receipts" / (pending["id"] + ".json")).is_file(),
                    "note": "Presence only; reconciliation validates the exact request and receipt."}
     actions = []
-    for name in decision["actions"] + ([decision["approval_action"]] if decision["approvable"] else []):
+    names = list(decision["actions"])
+    remaining = state["policy"]["limits"]["model_calls"] - state["model_calls"]
+    minimum = replan_minimum(state) if "replan" in names else 0
+    if "reconcile-effect" in names and "retry-effect" not in names:
+        # Keep the explanation for a disabled replacement outside the executable action list.
+        names.append("retry-effect")
+    for name in names:
         args = []
         condition = "The controller rechecks the current state before executing."
         enabled = True
@@ -143,6 +151,12 @@ def action_guidance(store, decision):
                     condition = "A receipt is present; reconcile it instead of repeating the call."
                 elif not enabled:
                     condition = "No model-call budget remains. Retrying cannot reset it."
+                elif state["policy"]["reasoning"]["kind"] == "codex" and not state.get("external_budget"):
+                    try:
+                        Cooldown(root / COOLDOWN_FILE).check()
+                    except Closed as exc:
+                        enabled = False
+                        condition = str(exc) + ". A replacement may incur a second charge."
         elif name in {"approve", "approve-work"}:
             args = ["--binding", decision["binding"], "--decision-hash", decision["decision_hash"]]
             condition = ("Review the plan, test scenarios and working files before authorizing work."
@@ -150,16 +164,27 @@ def action_guidance(store, decision):
         elif name == "reverify":
             args = ["--binding", decision["reverification_binding"], "--decision-hash", decision["decision_hash"]]
             condition = "Re-observe this exact failed verification after correcting its external cause. All lifetime budgets and old receipts are preserved."
-        elif name == "replan":
-            condition = "Inspect the failure and correct its cause first. The model budget is not reset."
+        elif name in {"replan", "cancel"}:
+            args = ["--decision-hash", decision["decision_hash"]]
+            condition = ("Inspect the failure and correct its cause first. The model budget is not reset."
+                         if name == "replan" else "Retire only the work shown in this decision.")
+            if name == "cancel" and unstarted:
+                condition = "Permanently stop this local run. The reserved call was not dispatched."
+            elif name == "cancel" and receipt:
+                enabled = not receipt["present"]
+                condition = ("Permanently stop this local run. The unknown call remains charged."
+                             if enabled else "A receipt is present. Reconcile it before cancelling.")
+            if name == "replan" and remaining < minimum:
+                condition = (f"Insufficient budget to finish after replan. Remaining model calls: {remaining}. "
+                             f"Minimum needed: {minimum}. Replanning preserves the lifetime limit.")
         elif name == "continue":
             condition = ("Explicitly renews this exhausted technical retry episode while preserving its pending effect and lifetime budgets."
                          if technical_continue else "Only removes pause. A hold still requires its own recovery action.")
         elif name == "reconcile":
             condition = "Resume only the recorded replay-safe non-model effect; then run one tick."
-        if state["status"] in {"COMPLETED", "CANCELLED"}:
-            enabled = False
-            condition = "This run is terminal; no recovery step is required."
+        if state["status"] in TERMINAL:
+            condition = ("Maintenance only. Pause for backup or upgrade. The final result is unchanged."
+                         if name == "pause" else "Maintenance only. Unpause without restarting this finished run.")
         actions.append({"id": name, "label": name, "description": COMMAND_HELP[name],
                         "command": _command(root, name, *args), "condition": condition, "enabled": enabled})
 
@@ -186,23 +211,23 @@ def action_guidance(store, decision):
                                      else "May execute work and reserve a model call within the authorized budget."})
 
     preferred = None
-    if state["status"] not in {"COMPLETED", "CANCELLED"}:
-        if code == "RUNTIME_CHANGED":
+    if code == "RUNTIME_CHANGED":
+        if not pending:
             preferred = "upgrade" if state["paused"] else "pause"
-        elif code != "AUTHORITY_CHANGED":
-            if technical_continue:
-                preferred = "continue"
-            elif pending and not unstarted:
-                # Never recommend another paid dispatch as the default recovery.
-                preferred = "reconcile-effect" if pending["kind"] == "model" else "reconcile"
-            elif decision["approvable"]:
-                preferred = decision["approval_action"]
-            elif state["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
-                preferred = "continue" if state["paused"] else "tick"
-            elif state["status"] == "FAILED":
-                preferred = "reverify"
-            elif code in {"DISCOVERY_NOT_SELECTED", "CONTEXT_LIMIT"}:
-                preferred = "replan"
+    elif state["status"] not in TERMINAL and code != "AUTHORITY_CHANGED":
+        if technical_continue:
+            preferred = "continue"
+        elif pending and not unstarted:
+            # Never recommend another paid dispatch as the default recovery.
+            preferred = "reconcile-effect" if pending["kind"] == "model" else "reconcile"
+        elif decision["approvable"]:
+            preferred = decision["approval_action"]
+        elif state["status"] in {"RUNNING", "WAITING_EXTERNAL"}:
+            preferred = "continue" if state["paused"] else "tick"
+        elif state["status"] == "FAILED":
+            preferred = "reverify"
+        elif code in {"DISCOVERY_NOT_SELECTED", "CONTEXT_LIMIT"} and remaining >= minimum:
+            preferred = "replan"
     recommendation = next((row for row in actions if row["id"] == preferred and row["enabled"]), None)
     return actions, recommendation, receipt
 
@@ -239,13 +264,17 @@ def explanation_document(store, limit=10):
     try:
         usage = usage_report(store)
         usage = {key: usage[key] for key in ("reserved_calls", "recorded_calls", "unknown_outcomes",
-                                           "not_dispatched", "reported_tokens", "calls_without_usage", "billing_ready")}
+                                           "not_dispatched", "reported_tokens", "calls_without_usage", "billing_ready",
+                                           "ci_wait_seconds", "recorded_input_bytes")}
     except Exception as exc:
         usage = {"reserved_calls": state["model_calls"], "recorded_calls": None, "unknown_outcomes": None}
         warnings.append("Receipt-derived usage unavailable: " + safe_text(exc))
     history = state.get("history", [])
     timeline = [{"sequence": i + 1, **row} for i, row in enumerate(history) if i >= len(history) - limit]
+    can_resume = state["status"] == "RUNNING" and (next_action or {}).get("id") == "tick"
     return {"schema": 1, "run_id": state["run_id"], "revision": state.get("revision", 0),
+            "attempts": attempt_history(state, limit),
+            "resume_command": _command(store.root.resolve(), "resume") if can_resume else None,
             "summary": safe_text(message), "phase_label": PHASE_LABELS.get(status["phase"], status["phase"]),
             "status": status, "decision": decision, "diagnostic": diagnostic,
             "next_action": next_action, "guidance": guidance, "actions": actions, "pending_receipt": receipt,

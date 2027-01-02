@@ -116,6 +116,15 @@ class RetainedEvidenceTests(unittest.TestCase):
         self.engine = Controller(self.engine.root, reasoning=InProcessProvider())
         self.assertEqual(self.drive()["status"], "COMPLETED")
         self.assertEqual(self.engine.state["criteria_head"], self.repo.resolve("main"))
+        from agent_runtime.service import RunService
+        service = RunService(self.engine.root)
+        report = service.explain()
+        self.assertEqual([row["item"] for row in report["attempts"]], ["TASK-1", "TASK-2"])
+        self.assertEqual([row["tests_passed"] for row in report["attempts"]], [2, 3])
+        self.assertEqual(report["decision"]["item"]["id"], "TASK-2")
+        diff = service.diff(report["decision"]["decision_hash"])["diff"]
+        self.assertIn("a/other.py", diff)
+        self.assertNotIn("a/app.py", diff)
 
     def test_stale_candidate_cannot_be_merged_even_if_review_already_passed(self):
         self.start()

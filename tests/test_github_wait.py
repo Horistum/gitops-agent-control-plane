@@ -113,6 +113,30 @@ class MergeReadinessTests(unittest.TestCase):
         self.assertEqual(self.engine.tick()["phase"], "postmerge")
         self.assertEqual(self.peer.merges, 1)
 
+    def test_evidence_lost_during_remote_checks_stops_before_put(self):
+        key = self.engine.task["proof_receipts"]["reviewer"]
+        path = self.run_dir / "receipts" / (key + ".json")
+        backup = path.with_suffix(".offline")
+        checks = self.github.checks
+        calls = self.engine.state["model_calls"]
+
+        def after_check(head):
+            result = checks(head)
+            path.rename(backup)
+            return result
+
+        with patch.object(self.github, "checks", side_effect=after_check):
+            self.engine.tick()
+        self.assertTrue(self.engine.state["paused"])
+        self.assertEqual(self.engine.state["pending"]["kind"], "merge")
+        self.assertEqual(self.peer.merges, 0)
+        backup.rename(path)
+        action(self.run_dir, "continue")
+        self.restart()
+        self.assertEqual(self.engine.tick()["phase"], "postmerge")
+        self.assertEqual(self.peer.merges, 1)
+        self.assertEqual(self.engine.state["model_calls"], calls)
+
     def test_move_between_candidate_gate_and_readiness_has_no_pending_write(self):
         original_pull = self.github.pull
 

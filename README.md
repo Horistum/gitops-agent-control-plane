@@ -2,31 +2,87 @@
 
 **AI writes the code. You control what gets merged.**
 
+Choose a model, limit which files it can edit and require an independent
+test to fail on the original code, pass on the fix and pass again on the merge.
+Use your own project for live work or [try deterministic fixtures](#try-it-locally)
+offline without a provider.
+
 [**Try the interactive demo on Horistum.com**](https://www.horistum.com/section/technology/) | [Run locally](#try-it-locally) | [How it works](#how-it-works)
 
-![Offline terminal tour. A greeting passes checks on the merged commit. An edit to a protected file is blocked before a candidate is created.](docs/media/agentctl-tour.gif)
+## Work on your own repository
 
-Choose a model, limit which files it can edit and require an independent
-test to fail on the original code, pass on the fix and pass again on the
-merged commit. If a later task skips an earlier regression test, delivery stops.
+On Linux or WSL, use the [project CLI](docs/LOCAL-PROJECT.md) with a clean
+product checkout, Codex CLI and rootless Podman. This example assumes Python
+sources in `src`, unittest discovery in `tests` and a prepared Python image.
+Substitute your editable paths and goal. No experiment scripts are required.
+
+```bash
+export PATH="$HOME/gitops-agent-control-plane/scripts:$PATH"
+cd "$HOME/projects/my-product"
+agentctl init --allow src
+agentctl doctor
+agentctl run "Keep an explicit zero replica count when reading a manifest." \
+  --keep "An absent replica count still defaults to one."
+```
+
+For [unattended development](docs/LOCAL-PROJECT.md#run-in-the-background),
+add `--background` to the initial run. The worker keeps going after terminal
+exit, waits at owner decisions and continues after approval. Use
+`agentctl status`, `agentctl pause` and `agentctl continue` from the same
+project. The host must stay running.
+
+Preview [token estimates](docs/TOKEN-PLANNING.md) with `agentctl run "goal" --dry-run`.
+After initialization, `agentctl limits` can check the Codex account online without
+a model turn. Compare calls, context requests and reported tokens by role with
+`agentctl context --summary` during or after a run.
+
+Use `--review-code` to inspect `agentctl diff` before spending a tester call.
+To undo an unrelated change, use `agentctl restore --hunk ID` with the
+displayed ID. For a model correction, use `agentctl revise "Describe the correction" --hunk ID`.
+Both require confirmation and fresh verification on resume.
+To accept the reviewed candidate at the owner decision,
+run `agentctl approve`. In foreground mode, follow with `agentctl resume` to verify the private merge.
+Use `agentctl export review/result` to create a new local branch without
+changing your working files. [Custom runners, budgets and recovery](docs/LOCAL-PROJECT.md).
+
+For a larger Python suite, repeat [`--test-pattern`](docs/LOCAL-PROJECT.md#select-unittest-files)
+on `agentctl init` to select test files. The new independent test is included automatically.
+Find recent results with `agentctl history --limit 5`. For an interrupted run,
+check `agentctl status` and [recovery options](docs/LOCAL-PROJECT.md#recover-and-continue)
+before spending more.
 
 ## Try it locally
 
-From a trusted checkout on Linux with Python 3.11+, Bash and Git, run two
-**deterministic fixtures** in temporary repositories. No API key, account,
-container image or product checkout is required.
+A preview environment asks for zero replicas. A bug in a manifest reader returns
+one. Decide whether to merge the fix after the controller rejects a proposal that
+also changes production. Run this in a trusted checkout on Linux or WSL with
+Python 3.11+, Bash and Git.
 
 ```bash
-./scripts/agentctl tour
+./scripts/agentctl pilot --review
 ```
 
-| What the proposal does | What the controller observes |
-| --- | --- |
-| Adds a greeting function | **COMPLETED** after independent probes pass on the exact local merge |
-| Also tries to edit protected policy | **BLOCKED_POLICY** before creating a candidate or merging anything |
+The example uses **recorded proposals and deterministic fixtures**. It runs the
+operational controller, Git and tests on your machine, with no paid calls or
+cluster access. The corrected candidate needs your approval. Type `approve` to
+verify the local merge or `reject` to leave the branch unchanged.
 
-The tour removes its temporary repositories. Use `./scripts/agentctl demo happy-path`
-to inspect the patch, verification results and event log under `.demo/runs/`.
+| What you want to do | From the checkout | After installing this revision |
+| --- | --- | --- |
+| Review and decide in the terminal | `./scripts/agentctl pilot --review` | `agent-control pilot --review` |
+| [Review in a browser](examples/scale-to-zero/README.md#review-in-a-browser) with a private token | `./scripts/agentctl pilot --web` | `agent-control pilot --web` |
+| Replay both cases unattended | `./scripts/agentctl pilot` | `agent-control pilot` |
+| [Prepare explicit policy files](docs/PROJECT-SETUP.md) | `./scripts/agentctl run init` | `agent-control init` |
+
+[Inspect the history or try your own model](examples/scale-to-zero/README.md).
+Use `--keep NEW_DIR` to save private evidence. The animation shows the unattended
+variant. Its two runs use independent local repositories.
+
+![The regression fails on the original code and passes on the fix. The deliberate extra production edit is blocked.](docs/media/scale-to-zero.gif)
+
+The shorter [greeting tour](docs/media/agentctl-tour.gif) runs with
+`./scripts/agentctl tour`. Use `./scripts/agentctl demo happy-path` to keep the
+reference fixture results in `.demo/runs/`.
 
 ### Preview a real policy offline
 
@@ -84,6 +140,8 @@ integration separately on your own workload. See the [pilot checklist](docs/FIRS
 and [deployment scope](docs/HOSTING.md).
 
 ## Run on your product
+
+For a single local goal, use the [project CLI](docs/LOCAL-PROJECT.md). The following commands cover advanced policies and remote publication.
 
 Python 3.11+, Git, your trusted reasoning adapter and a prepared rootless Podman
 image are required for the command/GitHub profile. Supply a clean product checkout, exact path

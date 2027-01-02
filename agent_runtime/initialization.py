@@ -11,11 +11,13 @@ from .io import Closed, atomic_json, read_json
 from .store import runtime_fingerprint
 
 
-def initialize(root, policy, goal):
+def initialize(root, policy, goal, *, external_budget=False):
     product = Path(policy["product"]).resolve()
     source = GitRepository(product, policy["base_branch"])
     expected = {"schema": 1, "product": str(product), "policy": policy, "goal": goal,
                 "base": source.resolve(policy["base_branch"]), "runtime_hash": runtime_fingerprint()}
+    if external_budget:
+        expected["external_budget"] = True
     marker = root / "initialization.json"
     if marker.exists():
         intent = read_json(marker)

@@ -3,14 +3,46 @@ set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python3}"
-export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+# Never import product code while launching the controller from a product checkout.
+export PYTHONPATH="$ROOT"
+export PYTHONSAFEPATH=1
+export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
   cat <<'EOF'
 Usage: scripts/agentctl <command> [args...]
 
-  run <start|resume|status|doctor|...>  Run the operational controller
+  init --allow PATH      Configure a local product once (also accepts directories)
+       --test-pattern GLOB  Select unittest filenames. Repeat to combine patterns.
+       --role-tokens ROLE=N  Cap a role within --tokens. Repeat for more roles.
+  doctor                 Check the provider and run original tests without generation
+  run "goal"             Deliver a bounded change in a private local repository
+       --keep "behavior"   Require tests preserving existing behavior (repeatable)
+       --background        Run unattended, waiting for required decisions (also on resume)
+       --review-code       Stop before independent testing to inspect or revise
+       --coordinate        Combine review findings and permit one chief-authorized repair transfer
+       --from-run ID       Reuse a previous source diff as a draft in a fresh run
+  recover ID --correct DEFECT  Recheck a cancelled candidate and its tests in a fresh run
+  status | usage | history    Inspect runs, costs and next steps
+       usage --repairs [--json]  Group reported tokens by attempt, repair and role
+       history --status STATUS --limit N --json    Filter recent runs (repeat --status)
+       history --usage       Compare consumption and selected totals
+  context [--role ROLE]  Inspect requested, delivered and omitted sources per turn
+       --summary         Compare calls, lookups and token counts without paths
+  budget [--tokens TOTAL]   Inspect or increase this run's token budget
+  revise "feedback" [--hunk ID]   Request a correction within the plan
+  restore [--hunk ID]    List or undo chosen source changes without a model
+  limits | status --limits    Query current Codex limits without generation
+  diff | approve | reject     Review and decide in the terminal
+  pause | continue          Stop between steps or lift an owner pause
+  resume | retry | replan | cancel    Continue or recover a run
+       approve --full | retry --full   Include the full patch before confirmation
+       retry --wait            Wait, check limits online and ask for consent
+  export NEW_BRANCH      Bring a verified result into the product without switching
+  run <start|resume|status|doctor|...>  Advanced controller with explicit inputs
   tour                   See one verified merge and one blocked edit offline
+  pilot [--review|--web] Try a blocked edit, correction and owner decision offline
+  local-adapter          Connect a command/v2 request to a loopback model server
   demo [scenario|all]    Run showcase scenarios
   loop [scenario]        Run fixture control loop (default autonomous-two-item)
   conformance            Run all conformance scenarios
@@ -59,10 +91,42 @@ main() {
       usage
       ;;
     run)
-      exec "$PYTHON" -S -m agent_runtime "$@"
+      # Preserve the explicit-state API. Use run -- "status" for a one-word
+      # goal that happens to be an existing controller command.
+      case "${1:-}" in
+        start|doctor|plan|resume|serve|backup|restore|registry|status|tick|decision|explain|usage|diagnostics|review|pause|continue|approve|approve-work|retry-effect|reconcile-effect|retry|reverify|reconcile|replan|cancel|upgrade|schema|init|pilot)
+          export AGENT_CONTROL_LAUNCHER=checkout
+          exec "$PYTHON" -S -m agent_runtime "$@" ;;
+        *) exec "$PYTHON" -S -m agent_runtime.project_cli run "$@" ;;
+      esac
+      ;;
+    status|usage|limits|history|context|budget|recover|revise|restore|diff|approve|reject|resume|pause|continue|retry|replan|cancel|doctor|export)
+      exec "$PYTHON" -S -m agent_runtime.project_cli "$command" "$@"
+      ;;
+    local-adapter)
+      exec "$PYTHON" -B -P -S -m agent_runtime.local_adapter "$@"
+      ;;
+    init)
+      # Keep the original setup interface for existing scripts and piped answers.
+      for flag in "$@"; do
+        case "$flag" in
+          --output|--output=*|--source|--source=*|--objective|--objective=*|--non-interactive)
+            export AGENT_CONTROL_LAUNCHER=checkout
+            exec "$PYTHON" -S -m agent_runtime init "$@" ;;
+        esac
+      done
+      if [[ $# -eq 0 && ! -t 0 ]]; then
+        export AGENT_CONTROL_LAUNCHER=checkout
+        exec "$PYTHON" -S -m agent_runtime init
+      fi
+      exec "$PYTHON" -S -m agent_runtime.project_cli init "$@"
       ;;
     tour)
       exec "$PYTHON" -B -S "$ROOT/scripts/tour.py" "$@"
+      ;;
+    pilot)
+      export AGENT_CONTROL_LAUNCHER=checkout
+      exec "$PYTHON" -I -B -S "$ROOT/scripts/scale_pilot.py" "$@"
       ;;
     demo)
       run_demo "$@"

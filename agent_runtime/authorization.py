@@ -17,8 +17,11 @@ def work_critical_paths(state):
 
 def work_binding(state):
     task = state["task"]
+    policy = _policy(state)
+    if "edit_regions" in task:
+        policy["edit_regions"] = task["edit_regions"]
     return work_authorization({**task, "plan": task.get("plan", []), "working_files": task.get("working_set", []),
-        "scenarios": task.get("test_design", [])}, policy=_policy(state), goal=state["goal"],
+        "scenarios": task.get("test_design", [])}, policy=policy, goal=state["goal"],
         critical_paths=work_critical_paths(state))
 
 

@@ -51,6 +51,8 @@ class WorkAuthorizationRuntimeTests(unittest.TestCase):
         self.assertNotIn("developer", [call["phase"] for call in provider.calls])
         document = decision_document(engine.state)
         self.assertEqual(document["work_plan"]["working_files"], ["app.py"])
+        self.assertIn("approve-work", document["actions"])
+        self.assertNotIn("approve", document["actions"])
         self.assertEqual(RunService(engine.root).explain()["next_action"]["id"], "approve-work")
         work = held["approval"]
         engine = self.authorize(engine)
@@ -60,6 +62,9 @@ class WorkAuthorizationRuntimeTests(unittest.TestCase):
         self.assertEqual(engine.task["work_approval"], work)
         self.assertEqual(work_binding(engine.state), work)
         self.assertNotEqual(held["approval"], work)
+        actions = decision_document(engine.state)["actions"]
+        self.assertIn("approve", actions)
+        self.assertNotIn("approve-work", actions)
         self.assertNotEqual(engine.task["head"], engine.task["base"])
         engine = self.authorize(engine, "approve")
         result = self.drive(engine)
