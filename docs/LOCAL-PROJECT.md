@@ -364,7 +364,22 @@ and tokens for the work after the decision. Estimates include required checks
 and observed role costs. The comparison is omitted if adding it could crowd
 out a route. A cheaper remedy is appropriate only if it resolves the blocker.
 
-If the developer blocks while correcting a reviewed defect, the chief can
+For coordinated low- and medium-risk corrections, the controller first
+looks up a disputed Python operation and its conditional reader in the
+candidate's own imports. These optional Git excerpts share a 12,000-byte
+allowance. This applies to failed owner checks and to later source repairs.
+
+If the final developer response identifies missing evidence with exact
+`path.py#L10-L40` locations, the controller can return the same charged
+correction directly to the developer once per attempt. It checks the
+blocked receipt, candidate, scope, frozen evidence and actual Git lines.
+Only up to three distinct read-only sibling modules and 24,000 bytes
+qualify. At least one range must add evidence. The return is an ordinary
+priced call with no further lookups. A repeat refusal on the same head
+stops. `context --summary` shows prepared, ready and blocked returns,
+and trial turns mark them with `lookup_limit=repair_read`.
+
+For other eligible blockers while correcting a reviewed defect, the chief can
 identify a needed contract and return the same correction to that developer
 once. This works even on the last production repair. The controller checks
 the candidate, planned regions, remaining proof obligations and frozen test
@@ -585,7 +600,11 @@ test allowance of up to 24,000 bytes. Once a test proposal exists the
 forecast uses its actual content, counting earlier frozen modules once.
 The label `proposed tests included` means verification is still pending.
 This forecast gives optional reads a lower priority than completing
-review and correction. Only the actual request and mandatory reserves
+review and correction. Once an edit plan exists, the forecast can also
+show a production correction with one evidence retry or a chief-guided
+return. These are alternative estimates. The controller protects an
+affordable return before spending spare capacity on repeated lookups.
+Only the actual request and mandatory reserves
 determine admission. No forecast raises a cap or replaces a test.
 
 After a test correction, the controller also estimates a possible chief
@@ -1080,7 +1099,12 @@ fields `reserved_calls`, `recorded_calls`, `unknown_outcomes`,
 selected runs. Observed input and output count once. Missing values are
 `null` (a dash in text) when neither was reported. Explicit zero survives.
 Uncertain calls or incomplete observations mark totals as partial. An
-unsent call alone does not. Invalid selected evidence causes exit 2 with
+unsent call alone does not. A legacy unsent intent without a request
+counts even with a token budget. History validates the ledger and leaves
+the role unattributed when the intent precedes reservation. A supplied
+request in consumed metadata must match its durable identity. Standalone
+`usage` retains its existing role requirements.
+Invalid selected evidence causes exit 2 with
 empty stdout and a generic message, without disclosing private records.
 
 If a controller upgrade or an exhausted call limit prevents continuation,

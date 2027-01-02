@@ -107,7 +107,22 @@ Separate filtered cases require a dash and a partial marker on both the
 row and total for an unknown call or a recorded call without counters.
 An unsent-only control must remain complete.
 
-These two checks also run on an isolated mutation that survives the
+### Legacy reservations and consumed requests
+
+The early checks also exercise six budgeted runs. A pending or abandoned
+`not_started` intent can precede a ledger entry, hold a reservation or
+already have a released reservation. The driver first supplies a request
+and then removes only that field. Both outputs must show one unsent call
+per run, no reported tokens and complete accounting. The ledger bytes
+must remain unchanged. A missing ledger, a wrong checksum or a recorded
+charge contradicting an unsent intent must fail privately.
+
+A second check uses matching consumed metadata and durable receipts for
+both a model and a verification effect. It changes only the optional
+metadata request to null, a list or another well-formed request. Each
+corruption must produce exit 2 with empty stdout and sanitized diagnostics.
+
+These four checks also run on an isolated mutation that survives the
 independent suite. If the mutation fails, a fresh clean snapshot of the
 same head must pass the subset. The controller records only trusted labels.
 A demonstrated difference requires independent test coverage even if both

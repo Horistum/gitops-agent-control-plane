@@ -54,7 +54,8 @@ def repair_state(state, task, *, production):
     return dict(state, task=projected)
 
 
-def _advice(state, task, role):
+def advice_size(state, task, role):
+    """Project one referral with bounded source context, before a concrete issue exists."""
     from .project_consult import CONSULT_BYTES, can_consult
 
     policy = state["policy"]
@@ -94,7 +95,7 @@ def _proof_work(state, roles):
     # chief decision on the exact same candidate as if it were possible.
     eligible = returns if left else [role for role, _ in roles]
     advice = next((offer for role in reversed(eligible) if role in REVIEW_ROLES
-                   and (offer := _advice(state, projected, role))), None)
+                   and (offer := advice_size(state, projected, role))), None)
     if not advice:
         return None
     work = [(role, len(canonical(reserve_request(amended, role)))) for role in returns]
@@ -139,7 +140,7 @@ def _repair_work(state, roles):
     work = [(role, len(canonical(reserve_request(amended, role)))) for role in steps]
     # One potential advice call is distinct from an obligatory chief_plan.
     # An active consultation already has its own admission and return route.
-    return repairs, tests, work, _advice(state, task, next_review)
+    return repairs, tests, work, advice_size(state, task, next_review)
 
 
 def recovery_estimate(minimum, row):

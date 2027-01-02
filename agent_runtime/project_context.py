@@ -22,6 +22,7 @@ TEST_ROLES = {"test_design", "tester"}
 LOOKUP_LIMITS = {
     "rounds": "role round limit",
     "chief": "single return with chief guidance",
+    "repair_read": "one correction with verified Git excerpts",
     "stalled": "no further retrieval progress",
     "synthesis": "requested evidence already supplied",
     "overlap": "repeated direct reads with only small search additions",
@@ -386,6 +387,8 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
         elif phase == "architect":
             retrieval["final_architect_turn"] = retrieval[key] == 0
 
+    from .project_repair_reads import attach
+    direct_read = phase == "developer" and attach(engine, payload)
     if autonomous:
         limit_followups(retrieval[key])
     frame = engine.task or state.get("discovery") or {}
@@ -426,7 +429,7 @@ def protect_delivery(engine, payload, previous, *, original_sources=None):
     if (phase == "tester" and not previous and original_sources and workflow.get("autonomous_repair") == "v1"):
         from .project_navigation import named_dependency
         optional = named_dependency(engine, payload, import_sources=original_sources)
-    elif (phase == "developer" or (phase == "test_design" and not previous)
+    elif ((phase == "developer" and not direct_read) or (phase == "test_design" and not previous)
             or (economy and phase in {"architect", "tester"} and not previous)):
         from .project_handoff import developer_evidence, shared_sources
         limit_followups(retrieval[key])  # Include the final-turn flag when sizing optional data.

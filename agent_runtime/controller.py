@@ -290,6 +290,8 @@ class Controller:
         project = is_project(self.state)
         payload = self.model_payload(phase, task, previous, extra)
         result = self.dispatch_model(payload)
+        if payload["retrieval"].get("lookup_limit") == "repair_read":
+            task["repair_read"]["consumed"] = True
         task["turn"] = task.get("turn", 0) + 1
         final_plan = payload["retrieval"].get("final_architect_turn")
         final_turn = (payload["retrieval"].get("delivery_economy") == "v1"

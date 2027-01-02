@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 
+from agent_runtime import PROFILE
 from scripts.history_trials.run import production_driver
 
 
@@ -75,7 +76,7 @@ def main():
 '''
 
 
-class OfflineChecks(unittest.TestCase):
+class CliPeer(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -84,7 +85,8 @@ class OfflineChecks(unittest.TestCase):
         package.mkdir()
         repo = Path(__file__).resolve().parents[1]
         (package / "__init__.py").write_text(
-            f"import sys\nsys.path.append({str(repo)!r})\n__path__.append({str(repo / 'agent_runtime')!r})\n")
+            f"import sys\nsys.path.append({str(repo)!r})\n__path__.append({str(repo / 'agent_runtime')!r})\n"
+            f"PROFILE = {PROFILE!r}\n")
         self.cli = package / "project_cli.py"
         self.driver = production_driver()
 
@@ -96,6 +98,8 @@ class OfflineChecks(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, {0: "HISTORY_SUBSET_PASSED " + name + "\n", 1: name + "\n", 2: ""}[code])
 
+
+class OfflineChecks(CliPeer):
     def test_isolated_late_visibility_guard_and_unavailable_injection(self):
         name = "test_late_receipt"
         self.check(name, CLI, 0)

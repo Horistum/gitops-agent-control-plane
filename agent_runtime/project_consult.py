@@ -62,6 +62,8 @@ def _recovery_retry(state, role):
 
 
 def can_consult(policy, task, phase):
+    if phase == "developer" and task.get("repair_read") and task["repair_read"]["head"] == task.get("head"):
+        return False
     earlier = [row for row in task.get("consultations", []) if row["role"] == phase]
     if earlier:
         # A second referral requires progress and a distinct cause. The

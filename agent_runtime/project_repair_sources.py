@@ -86,13 +86,13 @@ def sibling_paths(engine, working):
     head = sha(engine.task["head"])
     roots = {PurePosixPath(p).parent for p in working if p.endswith((".py", ".pyi"))}
     tests = {PurePosixPath(p).parent for p in policy["test_paths"]} - {PurePosixPath(".")}
-    excluded = policy["protected_paths"] + policy["test_paths"]
+    excluded = policy["protected_paths"] + policy["test_paths"] + policy.get("critical_paths", [])
     paths = []
     for path in sorted(repo.tree(head)):
         name = PurePosixPath(path)
         if (name.parent in roots and name.suffix in {".py", ".pyi"} and not name.name.startswith("test_")
                 and not name.stem.endswith("_test")
-                and not any(p.startswith(".") for p in name.parts) and valid_path(path)
+                and not any(p.startswith(".") or p in {"test", "tests"} for p in name.parts) and valid_path(path)
                 and not any(name.is_relative_to(folder) for folder in tests)
                 and not _matches(path, excluded, policy["path_syntax"]) and len(path.encode()) <= 500):
             paths.append(path)
@@ -127,10 +127,22 @@ def repair_sources(engine, payload):
     sources = payload["sources"]
     limits = engine.policy["limits"]
     slots = min(MAX_SITES, limits["context_files"] - len(sources))
-    space = min(MAX_BYTES, limits["context_bytes"] - sum(
-        len(row.get("content", "").encode()) for row in [*regions, *sources.values()]))
+    room = limits["context_bytes"] - sum(
+        len(row.get("content", "").encode()) for row in [*regions, *sources.values()])
+    if slots <= 0 or room <= 0:
+        return {}
+    from . import project_repair_dependencies
+    context = project_repair_dependencies.dependencies(
+        engine, regions, sources, feedback, slots, min(room, project_repair_dependencies.MAX_BYTES))
+    pending = engine.state.get("pending")
+    # Old requests contained field examples only. Reconstruct their exact
+    # selection from Git if no new definition was admitted on the first pass.
+    if context and (not pending or pending["kind"] != "model"
+                    or not context.keys().isdisjoint(pending["request"]["payload"]["sources"])):
+        return context
+    space = min(MAX_BYTES, room)
     fields = _fields(feedback, regions)
-    if not fields or slots <= 0 or space <= 0:
+    if not fields:
         return {}
     candidates = []
     for path, row in _siblings(engine, regions, fields).items():

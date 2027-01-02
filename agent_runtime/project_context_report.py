@@ -274,7 +274,7 @@ def _summary(rows):
     if findings:
         print("Review findings across calls |",
               " | ".join(f"{key} {sum(row[key] for row in findings)}" for key in ("product", "proof", "advisory")))
-    for reason in ("stalled", "synthesis", "overlap", "coordination"):
+    for reason in ("stalled", "synthesis", "overlap", "coordination", "repair_read"):
         decisions = [r for r in rows if r.get("lookup_limit") == reason
                      and (reason != "coordination" or r["followups_remaining"] == 0)]
         if decisions:

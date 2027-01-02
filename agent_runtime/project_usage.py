@@ -3,6 +3,8 @@ from datetime import datetime
 import json
 import re
 
+from control_plane_core import fingerprint
+
 from .contracts import ROLE_SCHEMAS
 from .io import Closed
 from .project_repairs import separate
@@ -60,7 +62,12 @@ def history_row(store):
     if state["status"] not in STATUSES or not isinstance(stamp, str) or not STAMP.fullmatch(stamp):
         raise Closed("Invalid history metadata.")
     datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-    report = usage_report(_HistoryEvidence(store))
+    # Store.read_receipt binds the durable request to the same identity.
+    # Compare canonical fingerprints, since Python considers False equal to 0.
+    for identity, entry in state.get("receipts", {}).items():
+        if "request" in entry and fingerprint(entry["request"]) != identity:
+            raise Closed("History request differs from the consumed receipt.")
+    report = usage_report(_HistoryEvidence(store), history=True)
     tokens, partial = reported(report)
     return {"run_id": state["run_id"], "updated_at": stamp, "status": state["status"],
             **{name: report[name] for name in COUNTS}, "reported_tokens": tokens, "partial": partial}

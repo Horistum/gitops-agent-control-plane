@@ -204,6 +204,13 @@ def _review_forecast(state, budget, rows, replacement=None, *, brief=False):
             text += alternative("with chief test transfer and fresh reviews", route.tokens, route)
             if brief:
                 return text
+    if estimate.evidence_retry:
+        text += alternative("with production repair and evidence retry", estimate.evidence_retry.tokens,
+                            estimate.evidence_retry)
+        if brief:
+            return text
+        text += alternative("with production repair and chief-guided return", estimate.chief_retry.tokens,
+                            estimate.chief_retry)
     if estimate.repair:
         text += alternative("with production repair", estimate.repair.tokens, estimate.repair)
         if brief:

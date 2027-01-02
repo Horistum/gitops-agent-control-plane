@@ -238,7 +238,7 @@ class TokenBudget:
         # A long-lived controller may predate an owner decision between ticks.
         self._limit = _run_limit(state, self._policy)
 
-    def observed(self, state, calls, uncertain):
+    def observed(self, state, calls, uncertain, *, history=False):
         """Project the receipt snapshot without including concurrent later calls."""
         entries = self._read()
         visible = {}
@@ -255,12 +255,30 @@ class TokenBudget:
             if key not in entries or entries[key]["status"] == "not_dispatched":
                 raise Closed("Missing uncertain token reservation", code="TOKEN_LEDGER_MISMATCH")
             visible[key] = dict(entries[key], status="pending", usage={})
+        unattributed = 0
         for intent in [*state.get("abandoned_effects", []), state.get("pending")]:
-            # This intent can precede token admission.
-            if intent and intent["kind"] == "model" and intent["id"] not in visible:
+            if not intent or intent["kind"] != "model" or intent["id"] in visible:
+                continue
+            key = intent["id"]
+            entry = entries.get(key)
+            if history and entry and entry["status"] == "recorded":
+                raise Closed("Unsent reservation has a recorded charge", code="TOKEN_LEDGER_MISMATCH")
+            if history and intent.get("dispatch_state") == "not_started" and "request" not in intent:
+                if not entry:
+                    # The intent predates admission. There is no role to infer
+                    # and no token charge, only an unstarted reservation.
+                    unattributed += 1
+                    continue
+                role = entry["role"]
+            else:
                 role = intent["request"]["payload"]["phase"]
-                visible[intent["id"]] = {"role": role, "status": "not_dispatched", "usage": {}}
-        return self._report(visible)
+                if history and entry and entry["role"] != role:
+                    raise Closed("Token reservation role differs", code="TOKEN_LEDGER_MISMATCH")
+            visible[key] = {"role": role, "status": "not_dispatched", "usage": {}}
+        report = self._report(visible)
+        report["reserved"] += unattributed
+        report["not_dispatched"] += unattributed
+        return report
 
     def pending(self, key):
         return self._read().get(_name(key), {}).get("status") == "pending"

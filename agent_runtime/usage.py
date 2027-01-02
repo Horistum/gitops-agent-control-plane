@@ -129,7 +129,7 @@ def model_observations(store):
             yield key, request, None, "not_dispatched" if dispatch == "not_started" else status
 
 
-def usage_report(store):
+def usage_report(store, *, history=False):
     """Read operational accounting from a single snapshot without rewriting evidence."""
     state = store.state
     policy = state.get("policy", {})
@@ -146,7 +146,10 @@ def usage_report(store):
     observations = {name: 0 for name in TOKEN_FIELDS}
     for identity, request, result, status in model_observations(store):
         if status == "not_dispatched":
-            if budgeted and (request is None or not request["payload"].get("phase")):
+            # Only aggregate history can count a legacy intent without attributing
+            # a role. A supplied request still needs its budgeted phase.
+            legacy_unsent = history and request is None
+            if budgeted and not legacy_unsent and (request is None or not request["payload"].get("phase")):
                 raise Closed("Missing token reservation role")
             unstarted.append({"effect_id": identity, "status": status})
             continue
@@ -171,7 +174,7 @@ def usage_report(store):
     if budgeted:
         from .token_budget import TokenBudget
         ledger = TokenBudget.for_run(store.root, state)
-        extra["token_budget"] = ledger.observed(state, calls, uncertain)
+        extra["token_budget"] = ledger.observed(state, calls, uncertain, history=history)
     return {"schema": 1, "run_id": state["run_id"], "revision": state.get("revision", 0), "reserved_calls": reserved,
         "completed_items": len(state.get("completed", [])),
         "owner_actions": dict(Counter(entry["action"] for entry in actions)),

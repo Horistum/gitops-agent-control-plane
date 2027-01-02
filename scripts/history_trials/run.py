@@ -53,13 +53,13 @@ ACCEPT = ('With --usage apply the existing exact status union, ordering and limi
           'and corrupt evidence. Assert exit status before parsing JSON so unsupported options fail by '
           'assertion on the base.')
 BOUNDARIES = (
-    " Preserve NEEDS_DECISION, other actual run statuses and historical timestamps. Reject invalid status "
-    "and date separately. Legacy pending and abandoned intents may omit request. Only not_started counts "
-    "as unsent and cannot have a receipt, even one first visible at usage_report entry. "
-    "Count a matching late receipt for started or dispatched once. Without one, missing dispatch or started "
-    "is unknown. Exercise partial with null tokens on both text row and Total. "
-    "Only model intents carry dispatch_state. Validate every supplied request including verify: object "
-    "payload, run, kind and fingerprint. Use balanced reservations and valid controls. Preserve historical "
+    " Preserve statuses including NEEDS_DECISION and historical timestamps. Validate both separately. "
+    "Pending and abandoned intents may omit request even with a token budget. Validate the ledger. Only "
+    "not_started is unsent and must reject any receipt, even one first visible at usage_report entry. "
+    "Count matching late receipts once for started or dispatched. Without one, missing dispatch or started "
+    "is unknown. Test partial with null tokens on row and Total. Only model intents carry dispatch_state. "
+    "Check object payload, run, kind and fingerprint of each supplied request including consumed metadata "
+    "and verify. Use balanced valid controls. Preserve historical "
     "Codex details. Print counts in order, then tokens and partial or *.")
 STRATEGIES = (
     "",
@@ -85,7 +85,8 @@ def production_driver():
     directory = Path(__file__).parent
     return ProductionChecks((directory / "history_checks.py").read_text(encoding="utf-8"),
                             DIAGNOSTICS, external_checks, digest((directory / "gates.py").read_bytes()),
-                            witnesses=("test_late_receipt", "test_partial"))
+                            witnesses=("test_late_receipt", "test_partial", "test_budgeted_unsent",
+                                       "test_consumed_requests"))
 
 
 def configure(project, args, index):

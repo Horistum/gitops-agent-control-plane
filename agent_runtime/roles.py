@@ -142,6 +142,10 @@ def role_step(engine):
     if output["verdict"] == "blocked":
         # A severe finding remains on the approval record. Only a bounded
         # repair route may take an eligible blocker back to work.
+        if phase == "developer" and is_project(engine.state):
+            from .project_repair_reads import offer
+            if offer(engine, output):
+                return
         if project_consult.request(engine, phase, output["summary"], review=output):
             return
         blocker = None

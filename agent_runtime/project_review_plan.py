@@ -6,12 +6,12 @@ to a speculative repair scenario. Never add both estimates to the ledger.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from . import project_repairs
 from .change_review import MAX_PATCH
 from .io import canonical, digest
-from .project_capacity import observed_cost, repair_state
+from .project_capacity import advice_size, observed_cost, repair_state
 from .project_context import PLAN_SEED_BYTES, reserve_request
 from .project_test_sources import SEED_BYTES
 from .project_windows import supplied
@@ -37,6 +37,8 @@ class ReviewPlan:
     repair: RepairQuote | None = None
     mixed: RepairQuote | None = None
     lookup_tokens: int = 0
+    evidence_retry: RepairQuote | None = None
+    chief_retry: RepairQuote | None = None
 
 
 def _quote(role, floor, balances, window):
@@ -110,8 +112,15 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
     delivery = normal.total()
     single = ReviewPlan(delivery, 0, len(roles), budget["remaining"] - delivery, ())
     occupied = max(1, len(frozen.get("edits", []))) + bool(task.get("supplement"))
-    if (task.get("coverage_review") or not {"reviewer", "architect_accept"} <= estimates.keys()
-            or len(policy["test_paths"]) <= occupied):
+    if task.get("coverage_review") or not {"reviewer", "architect_accept"} <= estimates.keys():
+        return single
+    reasoning = policy.get("reasoning", {})
+    planned = (task.get("edit_regions") and project_repairs.separate(policy)
+               and policy["project_workflow"].get("delivery_economy") == "v1"
+               and reasoning.get("kind") == "codex" and reasoning.get("worker") is None)
+    active_repair = (planned and roles[0][0] == "developer" and task.get("supplement")
+                     and task.get("repairs") and task["supplement"].get("unfixed_head") == task.get("head"))
+    if not active_repair and len(policy["test_paths"]) <= occupied:
         return single
 
     def quote(costs, calls):
@@ -133,7 +142,9 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
                                    settings["output_reserve"])
         return _quote(role, floor, balances, size)
 
-    repair = mixed = None
+    initial = (not frozen and planned and not project_repairs.repaired(task)
+               and roles[0][0] in {"test_design", "developer", "tester"})
+    reviewing = frozen and "tester" not in estimates and roles[0][0] == "reviewer"
     if frozen and "tester" not in estimates:
         # A first test was written without seeing its own source. Its mean
         # cost alone can be lower than just reopening the suite and contract.
@@ -141,33 +152,64 @@ def plan(state, budget, roles, *, current=False, source_bytes=0):
         if proof is None:
             return single
         estimates["tester"] = projected_cost(proof, "tester", test_window)
-        if roles[0][0] == "reviewer" and project_repairs.available(policy, task, "developer"):
-            # The ordinary tail already includes acceptance. Only an advisory
-            # opinion on the old head adds a second architect acceptance call.
-            amended = repair_state(state, task, production=True)
-            direct = normal.copy()
-            direct["developer"] += projected_cost(amended, "developer", window + MAX_PATCH)
-            direct["tester"] += projected_cost(amended, "tester", test_window)
-            direct["reviewer"] += estimates["reviewer"]
-            repair = quote(direct, len(roles) + 3)
-            if policy["project_workflow"].get("architect_consultation") == "v1":
-                direct["architect_accept"] += estimates["architect_accept"]
-                mixed = quote(direct, len(roles) + 4)
-    if "tester" not in estimates or not project_repairs.available(policy, task, "tester"):
-        return ReviewPlan(delivery, 0, single.calls, single.headroom, (), repair, mixed)
-    alternate = normal.copy()
-    for role in ("architect_accept", "tester", "reviewer"):
-        alternate[role] += estimates[role]
+    if "tester" not in estimates:
+        return single
+
     # Keep one batched dependency read for each implementation role still
     # ahead of this turn. These roles have no automatic read after a return.
-    calls = len(roles) + 3
+    alternate = normal.copy()
+    calls = len(roles)
     for role in ("test_design", "developer"):
         if role in estimates and roles[0][0] != role:
             alternate[role] += estimates[role]
             calls += 1
-    joint = quote(alternate, calls)
-    return ReviewPlan(delivery, joint.tokens, joint.calls, joint.headroom, joint.short_roles,
-                      repair, mixed, joint.lookup_tokens)
+    alternate["reviewer"] += estimates["reviewer"]
+    alternate["architect_accept"] += estimates["architect_accept"]
+    calls += 3  # Supplemental tester and both fresh opinions.
+    if len(policy["test_paths"]) > occupied and project_repairs.available(policy, task, "tester"):
+        proof = alternate.copy()
+        proof["tester"] += estimates["tester"]
+        joint = quote(proof, calls)
+        single = replace(single, coordinated=joint.tokens, calls=calls, headroom=joint.headroom,
+                         short_roles=joint.short_roles, lookup_tokens=joint.lookup_tokens)
+
+    # A test-only first opinion can become a production defect at acceptance.
+    # Price that path as soon as the edit plan exists. A direct correction
+    # skips the old candidate's acceptance, never the fresh one.
+    if (initial or reviewing) and project_repairs.available(policy, task, "developer"):
+        amended = repair_state(state, task, production=True)
+        if amended is None:
+            return single
+        developer = projected_cost(amended, "developer", window + MAX_PATCH)
+        alternate["developer"] += developer
+        alternate["tester"] += (projected_cost(amended, "tester", test_window)
+                                if frozen else estimates["tester"])
+        direct = alternate.copy()
+        direct["architect_accept"] -= estimates["architect_accept"]
+        single = replace(single, repair=quote(direct, calls))
+        if policy["project_workflow"].get("architect_consultation") != "v1":
+            return single
+        calls += 1
+        single = replace(single, mixed=quote(alternate, calls))
+    elif active_repair:
+        # This source repair is already in delivery. Do not price it twice.
+        alternate, calls, developer = normal.copy(), len(roles), estimates["developer"]
+    else:
+        return single
+
+    # A direct evidence retry and a chief-guided return are alternatives.
+    # Each adds just one developer response to the same charged correction.
+    advice = advice_size(state, task, "developer") if planned else None
+    if not advice:
+        return single
+    role, size = advice
+    settings = limits["tokens"]
+    overhead = budget.get("calibrated_overhead", settings["overhead"])
+    cost = admission_estimate(size, overhead, settings["output_reserve"])
+    alternate["developer"] += developer
+    retry = quote(alternate, calls + 1)
+    alternate[role] += observed_cost(role, cost, balances)
+    return replace(single, evidence_retry=retry, chief_retry=quote(alternate, calls + 2))
 
 
 def _review_windows(state, payload, originals, sources):
@@ -289,5 +331,12 @@ def lookup_decision(state, budget, roles, payload, previous, *, original_sources
     # Preserve a production fix and a proof-only cycle as alternative outcomes
     # of this review. Never add them together or decline the actual review.
     routes = ([route] if route.coordinated else []) + ([route.repair] if route.repair else [])
+    # Preserve the most complete affordable return, falling back to a
+    # cheaper path when the chief or the extra developer turn cannot fit.
+    if route.evidence_retry:
+        for extra in (route.chief_retry, route.evidence_retry, route.mixed):
+            if extra and extra.calls <= spare and extra.headroom >= 0 and not extra.short_roles:
+                routes.append(extra)
+                break
     bound = min(0 if r.short_roles else min(spare - r.calls, r.lookup_tokens // roles[0][1]) for r in routes)
     return max(0, bound), "surplus"

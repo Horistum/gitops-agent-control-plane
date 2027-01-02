@@ -19,20 +19,22 @@ FIELDS = ("reserved_calls", "recorded_calls", "unknown_outcomes", "not_dispatche
 # Only identifiers cross the container boundary. The controller looks up its
 # own messages, never text or exception details from the candidate.
 DIAGNOSTICS = {
-    "test_selected_receipts_and_binding": "Select before reading receipts. Keep identity checks and totals.",
-    "test_verify_payload": "Consumed verify: accept object payload, reject a rehashed list.",
-    "test_partial": "Show - and partial for unknown-only or no counters, row and Total.",
-    "test_not_started": "Requestless not_started is unsent and complete.",
+    "test_selected_receipts_and_binding": "Select before reading receipts. Check IDs and totals.",
+    "test_verify_payload": "Consumed verify requires object payload.",
+    "test_consumed_requests": "Check supplied consumed model/verify requests against receipts.",
+    "test_partial": "Show - and partial for unknown/no counters on row and Total.",
+    "test_not_started": "Requestless not_started is unsent.",
+    "test_budgeted_unsent": "Check usage_report and TokenBudget.observed. Requestless not_started is unsent. Validate ledger.",
     "test_selected_metadata": "Check status and date. Allow fractional UTC.",
     "test_decision_status": "Allow NEEDS_DECISION. Pause is a flag.",
-    "test_legacy_and_binding": "Missing or started is unknown. Check fingerprint and run.",
-    "test_requestless": "Legacy model id and kind alone count as unknown.",
-    "test_intent_payload": "Allow absent requests, reject explicit null or rehashed list payloads.",
-    "test_verify_intent": "A verify intent requires an object payload and no dispatch_state.",
-    "test_saved_intent": "Read requestless durable receipts and check the matching kind.",
-    "test_codex_details": "Reject detail-only Codex usage, invalid counts and malformed providers.",
-    "test_unsent_receipt": "Reject receipts for not_started.",
-    "test_late_receipt": "Publish a matching receipt at usage_report entry. Reject not_started, count started once. Test pending and abandoned.",
+    "test_legacy_and_binding": "Missing/started is unknown. Check hash and run.",
+    "test_requestless": "Model id and kind alone mean unknown.",
+    "test_intent_payload": "Allow absent requests, reject null or list payloads.",
+    "test_verify_intent": "Verify requires object payload and no dispatch_state.",
+    "test_saved_intent": "Check requestless durable receipts and kind.",
+    "test_codex_details": "Reject detail-only Codex usage, invalid counts and providers.",
+    "test_unsent_receipt": "No receipts for not_started.",
+    "test_late_receipt": "Late receipt at usage_report entry (pending or abandoned). Reject not_started, count started once.",
 }
 DRIVER = """
 import os, sys
@@ -81,9 +83,12 @@ sys.exit(code)
 """
 
 
+def canonical(data):
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
 def fingerprint(data):
-    raw = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(raw.encode()).hexdigest()
+    return hashlib.sha256(canonical(data)).hexdigest()
 
 
 def metrics(reserved, recorded, unknown, unsent, tokens, partial=False):
@@ -157,10 +162,10 @@ class HistoryChecks(unittest.TestCase):
         self.assertNotIn("Traceback", process.stderr)
         if code:
             self.assertEqual(process.stdout, "")
+            self.assertNotIn(self.env["HOME"], process.stderr)
+            self.assertNotRegex(process.stderr, r"[a-f0-9]{64}")
             if late:
                 self.assertIn("Stopped.", process.stderr)
-                self.assertNotIn(str(target.parent), process.stderr)
-                self.assertNotIn(target.stem, process.stderr)
         else:
             self.assertEqual(process.stderr, "")
         return process.stdout
@@ -231,6 +236,27 @@ class HistoryChecks(unittest.TestCase):
         self.save(first)
         self.reject("--status", "RUNNING")
 
+    def test_consumed_requests(self):
+        run = self.add("a", 1, "COMPLETED")
+        for kind in ("model", "verify"):
+            payload = dict(phase="tester") if kind == "model" else {}
+            request = dict(kind=kind, run_id=run["run_id"], payload=payload, turn=0)
+            output = dict(usage=dict(input_tokens=2, output_tokens=3)) if kind == "model" else dict(passed=True)
+            identity = self.consume(run, request, output)
+            run["receipts"][identity]["request"] = request
+        run["model_calls"] = 1
+        self.save(run)
+        counts = metrics(1, 1, 0, 0, 5)
+        self.check([(run, counts)], counts)
+        for entry in run["receipts"].values():
+            # Keep the original file, identity, kind, output hash and counts.
+            request = entry["request"]
+            for bad in (None, [MARKER], dict(request, turn=1)):
+                entry["request"] = bad
+                self.save(run)
+                self.reject()
+            entry["request"] = request
+
     def test_partial(self):
         split = self.add("a", 3, "RUNNING", {"input_tokens": 11}, {"output_tokens": 7})
         absent = self.add("b", 2, "COMPLETED", None)
@@ -252,6 +278,59 @@ class HistoryChecks(unittest.TestCase):
         absent = self.add("b", 2, "COMPLETED", None)
         self.check([(split, metrics(2, 2, 0, 0, 18, True)), (absent, metrics(1, 1, 0, 0, None, True)),
                     (unsent, metrics(1, 0, 0, 1, None))], metrics(4, 3, 0, 1, 18, True))
+
+    def test_budgeted_unsent(self):
+        """A not_started snapshot may precede, hold or have released its reservation."""
+        settings = dict(total=50000, limits={}, output_reserve=2000, overhead=100)
+        ledgers, runs = {}, []
+        for field in ("pending", "abandoned_effects"):
+            for status in (None, "pending", "not_dispatched"):
+                run = self.add("abcdef"[len(runs)], 6 - len(runs), "RUNNING")
+                run["policy"]["limits"] = dict(tokens=settings)
+                run["model_calls"] = 1
+                request = dict(kind="model", run_id=run["run_id"], payload=dict(phase="tester"))
+                key = fingerprint(request)
+                intent = dict(kind="model", id=key, dispatch_state="not_started", request=request)
+                run[field] = intent if field == "pending" else [intent]
+                document = dict(schema=1, policy=dict(settings, scope=run["run_id"]), entries={})
+                if status:
+                    # The reservation binds the provider input, not the effect envelope.
+                    provider_input = dict(effect_id=key, phase="tester")
+                    document["entries"][key] = dict(
+                        role="tester", request_hash=fingerprint(provider_input),
+                        size=len(canonical(provider_input)), status=status,
+                        output_reserve=settings["output_reserve"], usage={})
+                document["checksum"] = fingerprint(document)
+                path = self.runs / run["run_id"] / "token-budget.json"
+                ledgers[path] = canonical(document) + b"\n"
+                path.write_bytes(ledgers[path])
+                runs.append((run, intent))
+        counts = metrics(1, 0, 0, 1, None)
+        for legacy in (False, True):
+            for run, intent in runs:
+                if legacy:
+                    del intent["request"]
+                self.save(run)
+            self.check([(run, counts) for run, _ in runs], metrics(6, 0, 0, 6, None))
+            self.assertEqual({p: p.read_bytes() for p in ledgers}, ledgers)
+        # A legacy projection must still open and validate the original ledger.
+        for path in (next(iter(ledgers)), next(reversed(ledgers))):
+            bad = json.loads(ledgers[path])
+            if bad["entries"]:
+                # An internally valid ledger can contradict an unsent intent.
+                del bad["checksum"]
+                entry, = bad["entries"].values()
+                entry["status"] = "recorded"
+                bad["checksum"] = fingerprint(bad)
+                path.write_bytes(canonical(bad) + b"\n")
+                self.reject()
+                bad = json.loads(ledgers[path])
+            bad["checksum"] = "0"*64
+            path.write_bytes(canonical(bad) + b"\n")
+            self.reject()
+            path.unlink()
+            self.reject()
+            path.write_bytes(ledgers[path])
 
     def test_selected_metadata(self):
         run = self.add("a", 1, "RUNNING")

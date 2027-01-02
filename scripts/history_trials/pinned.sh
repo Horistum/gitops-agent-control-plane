@@ -60,7 +60,7 @@ git checkout -q --detach "$rev"
 echo "Controller $PWD"
 echo "Log $work/progress.log"
 ./scripts/agentctl self-test </dev/null
-echo "Offline regressions | receipt timing, incomplete totals, review evidence and capacity"
+echo "Offline regressions | ledger consistency, receipt timing, proof, repair evidence and capacity"
 "$py" -IBS -c '
 import sys, unittest
 from pathlib import Path
@@ -69,7 +69,9 @@ sys.path[:0] = [str(root), str(root / "tests")]
 unittest.main(module=None)
 ' test_history_trial_visibility test_project_visibility test_project_proof_capacity \
   test_project_review_windows test_project_guard_coordination.ReviewBindings \
-  test_production_witnesses.WitnessContracts test_history_trial_progress.TrialEfficiency </dev/null
+  test_production_witnesses.WitnessContracts test_history_trial_progress.TrialEfficiency \
+  test_history_trial_ledger test_project_history_ledger test_project_repair_dependencies \
+  test_project_repair_margin test_project_repair_reads </dev/null
 image=$("$py" -BS -c 'from agent_runtime.project import DEFAULT_IMAGE; print(DEFAULT_IMAGE)')
 podman image exists "$image" || podman pull "$image" </dev/null
 args=(--source "$product" --base "$base" --attempts 1 --calls 20 --tokens 450000)
